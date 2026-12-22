@@ -1,12 +1,9 @@
 //! Macros screen — name rail + compact chip-flow step editor for named macros.
 //!
-//! The Dioxus build split this into three components whose state lived in
-//! per-instance signals: the screen, a `MacroEditor` holding the rename draft,
-//! and one `StepChip` per step holding its own `editing` flag and its own
-//! `KeyPicker`. GPUI has ONE view. The key picker, the rename draft, and the
-//! delay field are entities this view owns, so "which chip is open" and "what
-//! will the next pick do" are fields here instead of state scattered across the
-//! chips — which also means only one chip edits at a time.
+//! The screen is ONE view. The key picker, the rename draft, and the delay field
+//! are entities this view owns, so "which chip is open" and "what will the next
+//! pick do" are fields here instead of state scattered across the chips — which
+//! also means only one chip edits at a time.
 //!
 //! Editing is optimistic everywhere: the store is written first, then the whole
 //! macro is pushed with `SaveMacro` (a blind by-name upsert daemon-side, which
@@ -210,9 +207,8 @@ pub struct Macros {
 impl Macros {
     pub fn new(store: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         // Everything on screen (the rail, the step flow, the loaded-set) is
-        // daemon-owned, so one observer covers the view. It also carries the two
-        // jobs the Dioxus build did in `use_effect`s: the body prefetch and the
-        // rename-draft re-seed.
+        // daemon-owned, so one observer covers the view. It also carries the body
+        // prefetch and the rename-draft re-seed.
         cx.observe_in(&store, window, |this, _, window, cx| {
             this.prefetch_selected(cx);
             this.reseed_name(window, cx);

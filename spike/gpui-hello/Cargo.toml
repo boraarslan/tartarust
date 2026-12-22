@@ -1,5 +1,4 @@
-# Phase 0 spike (docs/GPUI_MIGRATION.md): prove GPUI renders under the
-# headless cage harness. Exact pins — gpui is pre-1.0 and breaks often.
+# Spike: prove GPUI renders under the headless cage harness. Exact pins — gpui is pre-1.0 and breaks often.
 [package]
 name = "gpui-hello"
 version = "0.0.0"

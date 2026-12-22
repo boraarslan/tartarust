@@ -12,7 +12,7 @@ description = "GPUI desktop UI for the Tartarus Pro (Synapse-style, original dar
 [dependencies]
 # `bundle` = the shared profile export/import file logic (TOML encode + parse).
 tartarust-ipc = { workspace = true, features = ["bundle"] }
-# Exact pin: gpui is pre-1.0 and breaks between versions (docs/GPUI_MIGRATION.md).
+# Exact pin: gpui is pre-1.0 and breaks between versions.
 # Default features already cover Linux: font-kit + wayland + x11.
 gpui = "=0.2.2"
 # Interactive primitives (input, slider, switch, dropdown, modal) — the

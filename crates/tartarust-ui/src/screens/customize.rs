@@ -15,11 +15,10 @@
 //! (`SetBind`) once a real value is chosen (value-less Hypershift / Disable
 //! commit immediately).
 //!
-//! Under Dioxus this was five components, each reading the global store and
-//! holding its own signals. GPUI wants one view: [`Customize`] owns every piece
-//! of editor state — the pending type, the one shared picker, the launch field —
-//! while the keypads take their binds and selection as plain values and hand
-//! interactions back through callbacks.
+//! The screen is one view: [`Customize`] owns every piece of editor state — the
+//! pending type, the one shared picker, the launch field — while the keypads
+//! take their binds and selection as plain values and hand interactions back
+//! through callbacks.
 
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -127,9 +126,7 @@ impl Kind {
     }
 }
 
-/// What the one shared [`KeyPicker`] is currently picking for. The Dioxus
-/// picker owned its trigger and its open flag, so the chord's `adding` bool and
-/// the mouse editor's picker were separate instances; the ported picker is a
+/// What the one shared [`KeyPicker`] is currently picking for. The picker is a
 /// panel the parent shows and anchors, so a single flag says both whether it is
 /// open and where the pick goes.
 #[derive(Clone, Copy, PartialEq, Eq)]

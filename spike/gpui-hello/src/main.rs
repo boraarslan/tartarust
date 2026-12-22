@@ -1,5 +1,5 @@
-//! Phase 0 spike: GPUI hello-world + gpui-component Input + font-stack check,
-//! rendered under the headless cage harness (docs/GPUI_MIGRATION.md §7).
+//! Spike: GPUI hello-world + gpui-component Input + font-stack check, rendered
+//! under the headless cage harness.
 
 use gpui::{
     div, prelude::*, px, rgb, size, App, Application, Bounds, Context, Entity, SharedString,

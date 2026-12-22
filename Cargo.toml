@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
-# spike/ holds throwaway GPUI validation crates (docs/GPUI_MIGRATION.md Phase 0)
-# with their own lockfiles — deliberately outside the workspace.
+# spike/ holds throwaway GPUI validation crates with their own lockfiles —
+# deliberately outside the workspace.
 exclude = ["spike"]
 members = [
     "crates/tartarust-protocol",
@@ -37,7 +37,7 @@ repository = ""
 
 # Shared dependency palette. Member crates opt in with `dep = { workspace = true }`
 # so versions stay aligned across the workspace. Versions for device/UI-specific
-# crates (deku, evdev, nix, dioxus) are pinned as each milestone lands and the
+# crates (deku, evdev, nix, gpui) are pinned as each milestone lands and the
 # research docs (docs/research/) confirm current versions.
 [workspace.dependencies]
 # error handling / logging

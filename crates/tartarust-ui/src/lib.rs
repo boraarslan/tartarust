@@ -44,8 +44,8 @@ use components::Shell;
 /// nothing else during dev (headless-cage rule above).
 pub fn run_app() {
     // `RUST_LOG` wins; default to info so the desktop/daemon startup lines
-    // below are visible (parity with the old `dioxus::logger` default) — but
-    // cap gpui's chatty render internals, which log every texture at info.
+    // below are visible — but cap gpui's chatty render internals, which log
+    // every texture at info.
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {

@@ -138,8 +138,8 @@ cargo build --bin tartarust-ui
 ./scripts/headless-screenshot.sh ./target/debug/tartarust-ui   # -> screenshots/ui.png
 ```
 
-Never run `dx serve` or the UI binary bare. See
-[`docs/research/04-dioxus-and-headless.md`](docs/research/04-dioxus-and-headless.md).
+Never run the UI binary bare. See
+[`docs/research/04-headless.md`](docs/research/04-headless.md).
 
 ## Versioning
 

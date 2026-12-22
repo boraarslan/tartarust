@@ -7,11 +7,10 @@
 //! no F-keys); the thumb cluster is the 8-way pad, scroll wheel, spacebar, and
 //! the (digital-only) thumb button.
 //!
-//! This is a [`RenderOnce`] element and holds no state. Under Dioxus it read the
-//! global store directly; here the host screen passes everything in — the
-//! selected cap, this layer's binds, the lighting state — and every interaction
-//! goes back out through a callback. Two inputs serve the screens that compose
-//! it:
+//! This is a [`RenderOnce`] element and holds no state. The host screen passes
+//! everything in — the selected cap, this layer's binds, the lighting state —
+//! and every interaction goes back out through a callback. Two inputs serve the
+//! screens that compose it:
 //!   * `layer` — which bind layer this keypad edits (Customize renders TWO,
 //!     Base + Hypershift). It also namespaces the element ids, so the two boards
 //!     can coexist in one frame.
@@ -885,12 +884,12 @@ impl Keypad {
                 );
             }
         })
-        // Drag-extend. Dioxus gave an `onmouseenter` that carried the modifiers
-        // and the held buttons; GPUI's `on_hover` carries neither, so the drag
-        // sweep rides `on_mouse_move` instead and the buttonless case is filtered
-        // here rather than in the host. The trade: this fires on every move
-        // sample over the cap, not once per entry, so the host's Enter handling
-        // must be idempotent (adding an already-selected cap to the set is).
+        // Drag-extend. GPUI's `on_hover` carries neither the modifiers nor the
+        // held buttons, so the drag sweep rides `on_mouse_move` instead and the
+        // buttonless case is filtered here rather than in the host. The trade:
+        // this fires on every move sample over the cap, not once per entry, so
+        // the host's Enter handling must be idempotent (adding an
+        // already-selected cap to the set is).
         .on_mouse_move(move |e: &MouseMoveEvent, window, cx| {
             if e.pressed_button != Some(MouseButton::Left) {
                 return;

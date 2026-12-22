@@ -7,8 +7,8 @@
 # headless backend has no DRM/output path to real displays.
 #
 # This is the ONLY sanctioned way to run the tartarust UI during dev.
-# Do NOT run `dx serve` / the UI binary bare — that inherits the real Wayland
-# session and pops a window on the user's screen.
+# Do NOT run the UI binary bare — that inherits the real Wayland session and
+# pops a window on the user's screen.
 #
 # Env knobs:
 #   HEADLESS_OUTPUT   output PNG path        (default: ./screenshots/ui.png)
@@ -16,12 +16,11 @@
 #   CAGE_TIMEOUT      hard kill after N secs (default: 30)
 #   HEADLESS_WLR_RENDERER  compositor renderer (default: gles2)
 #       gles2 | vulkan = GPU renderer; advertises linux-dmabuf, which the
-#       GPUI/blade Vulkan client needs to present. Default since the GPUI
-#       migration (docs/GPUI_MIGRATION.md).
+#       GPUI/blade Vulkan client needs to present.
 #       pixman = pure software, shm clients only — kept for software-Vulkan
-#       clients (lavapipe) and the retired webkit/Dioxus path.
+#       clients (lavapipe).
 #
-# Requires: cage, grim. Sources: docs/research/04-dioxus-and-headless.md
+# Requires: cage, grim. Sources: docs/research/04-headless.md
 set -euo pipefail
 
 BINARY="${1:?Usage: $0 <binary> [args...]}"

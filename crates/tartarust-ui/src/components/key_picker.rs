@@ -10,13 +10,13 @@
 //! slice. Render and keyboard navigation both walk that single list, which keeps
 //! the highlighted row and the rendered row in lockstep.
 //!
-//! Unlike the Dioxus original this view is the PANEL only — it no longer owns
-//! the trigger button, the open flag, or the click-away backdrop. The parent
-//! creates it once with [`KeyPicker::new`], shows or hides it, and anchors it
-//! (the panel sets no position of its own); [`key_picker_trigger`] keeps every
-//! call site's trigger button identical. Picks come back as
-//! [`KeyPickerEvent`]s over a `cx.subscribe`, so a parent view handles them with
-//! `&mut Self` in hand instead of through a callback.
+//! This view is the PANEL only — it does not own the trigger button, the open
+//! flag, or the click-away backdrop. The parent creates it once with
+//! [`KeyPicker::new`], shows or hides it, and anchors it (the panel sets no
+//! position of its own); [`key_picker_trigger`] keeps every call site's trigger
+//! button identical. Picks come back as [`KeyPickerEvent`]s over a
+//! `cx.subscribe`, so a parent view handles them with `&mut Self` in hand
+//! instead of through a callback.
 
 use gpui::prelude::*;
 use gpui::{
@@ -72,9 +72,8 @@ impl KeyPicker {
     }
 
     /// Re-arm the picker for a fresh open: clear the query, reset the highlight,
-    /// and put the caret in the search box. The parent calls this when it opens
-    /// the panel — the Dioxus version did the same work in its trigger's click
-    /// handler, which the parent now owns.
+    /// and put the caret in the search box. The parent owns the trigger's click
+    /// handler, so it calls this when it opens the panel.
     pub fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search.update(cx, |state, cx| {
             state.set_value("", window, cx);
@@ -84,8 +83,8 @@ impl KeyPicker {
         cx.notify();
     }
 
-    /// Recompute the match list for `query`. Was a `use_memo`; a plain method
-    /// now, called from the search box's `Change` event.
+    /// Recompute the match list for `query`. Called from the search box's
+    /// `Change` event.
     fn refilter(&mut self, query: &str) {
         let rows = search_index();
         let q = query.to_lowercase();

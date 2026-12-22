@@ -1,6 +1,4 @@
-//! Screens. During the GPUI migration only the ported modules are declared;
-//! the remaining Dioxus files stay on disk undeclared until their phase lands
-//! (docs/GPUI_MIGRATION.md §7).
+//! The five screens behind the tab rail, plus the dev-only widget gallery.
 
 mod calibration;
 mod customize;

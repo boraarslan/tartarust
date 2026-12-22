@@ -81,7 +81,7 @@ pub fn ensure_desktop_integration() {
 /// The explicit CLI form (`tartarust-ui install-desktop`): run the install —
 /// the env gate deliberately does NOT apply, an explicit ask wins — print the
 /// two target paths with what happened, and exit non-zero on failure. Never
-/// opens a window (the caller returns before the Dioxus launch).
+/// opens a window (the caller returns before the GPUI launch).
 pub fn install_desktop_cli() {
     let (base, exe) = match install_inputs() {
         Ok(v) => v,
@@ -357,7 +357,7 @@ pub fn ensure_daemon_running() {
     spawn_daemon_detached();
 }
 
-/// Sync liveness probe, run once on the main thread before the Dioxus launch.
+/// Sync liveness probe, run once on the main thread before the GPUI launch.
 /// No timeout machinery: a Unix-socket connect is local and immediate —
 /// success requires a live listener, and a missing/stale socket fails with
 /// ENOENT/ECONNREFUSED right away (nothing network-like ever blocks here).

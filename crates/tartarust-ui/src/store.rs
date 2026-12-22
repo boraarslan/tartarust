@@ -1,7 +1,7 @@
 //! The GPUI store layer: owns the daemon-interaction policy around the one
 //! global `Entity<AppState>`. The sync transport lives in [`crate::ipc`];
-//! everything here is the *store-coupled* half the old Dioxus `ipc.rs` carried
-//! (optimistic fire + resync, offline/online marks, the initial-load overlay).
+//! everything here is the *store-coupled* half (optimistic fire + resync,
+//! offline/online marks, the initial-load overlay).
 //!
 //! Concurrency model: blocking IPC calls run on GPUI's background executor;
 //! store writes hop back through `AsyncApp`. Entity updates from async paths

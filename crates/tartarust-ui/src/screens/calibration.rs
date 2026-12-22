@@ -48,10 +48,9 @@
 //!
 //! **Poll lifetime.** The [`gpui::Task`] holding the loop lives in
 //! [`Calibration::_poll`], and dropping a task cancels it — so the poll stops
-//! when this view is dropped, which is what the old `use_future`'s
-//! cancel-on-unmount bought. A shell that CACHES the screen entity across tab
+//! when this view is dropped. A shell that CACHES the screen entity across tab
 //! switches keeps polling off-screen; drop the entity (or re-create it per
-//! visit) to preserve the old behaviour.
+//! visit) to stop the poll on a tab switch.
 
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;

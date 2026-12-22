@@ -1,6 +1,4 @@
-//! The v5 "bench instrument" design tokens as Rust constants — the GPUI
-//! replacement for the old `style.rs` CSS `:root` variable block (kept on disk,
-//! undeclared, as the porting reference until the migration completes).
+//! The v5 "bench instrument" design tokens as Rust constants.
 //!
 //! Annunciator color system — every color has exactly one meaning:
 //!   rust  #D96A2B  your hand: selection, primary actions, editing focus
@@ -15,8 +13,8 @@ use gpui::{App, Global, Pixels, Rgba, SharedString, px, rgb, rgba};
 
 /// Global UI scale. Every dimension in the UI goes through [`sp`] ("scaled
 /// pixels"), so density is tuned in exactly one place — and adjustable at
-/// runtime (the statusbar's UI ± control). Default 1.5 per user review of the
-/// 1.0 port: the CSS-era sizes read too small outside a webview.
+/// runtime (the statusbar's UI ± control). Default 1.5 per user review: the
+/// sizes read too small at 1.0.
 pub const DEFAULT_SCALE: f32 = 1.5;
 pub const MIN_SCALE: f32 = 1.0;
 pub const MAX_SCALE: f32 = 2.25;

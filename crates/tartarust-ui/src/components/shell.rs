@@ -17,8 +17,8 @@ use crate::screens::{Calibration, Customize, Gallery, Lighting, Macros, Profiles
 use crate::store;
 use crate::theme;
 
-/// The five screens behind the tab rail. Replaces the Dioxus router: switching
-/// is a plain field write + re-render, there is no URL surface.
+/// The five screens behind the tab rail. Switching is a plain field write +
+/// re-render; there is no URL surface.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Screen {
     Customize,
@@ -481,12 +481,6 @@ impl Render for Shell {
                                 .text_size(theme::sp(14.))
                                 .text_color(theme::ink())
                                 .child(screen.label().to_uppercase()),
-                        )
-                        .child(
-                            div()
-                                .text_size(theme::sp(11.))
-                                .text_color(theme::mute())
-                                .child("GPUI port in progress — docs/GPUI_MIGRATION.md"),
                         ),
                 )
                 .into_any_element(),
