@@ -51,8 +51,10 @@ cargo build --bin tartarust-ui && ./scripts/headless-screenshot.sh ./target/debu
   (`scripts/headless-screenshot.sh`). The harness sets
   `TARTARUST_UI_NO_AUTOSTART=1` and `TARTARUST_UI_NO_DESKTOP_INSTALL=1`.
 - **The daemon is the single device owner.** Exactly one process holds the
-  device (`hidraw` + EVIOCGRAB on the keypad's NKRO node); the UI and CLI only
-  talk to it over the control socket (`$XDG_RUNTIME_DIR/tartarust.sock`, override
+  device (`hidraw` + EVIOCGRAB on every keyboard node of the keypad, boot as
+  well as NKRO, because the thumb cluster arrives only on the boot node). The UI
+  and CLI only talk to it over the control socket
+  (`$XDG_RUNTIME_DIR/tartarust.sock`, override
   `TARTARUST_SOCKET`). Only grab the supported devices, matched by exact USB ID:
   the Tartarus Pro (`1532:0244`) and the Naga V3 Pro (`1532:00e7` cable,
   `1532:00e8` dongle, `1532:00a4` Mouse Dock Pro).
