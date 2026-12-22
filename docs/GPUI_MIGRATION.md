@@ -261,7 +261,7 @@ of the page.
 3. Full-app pass against a **live daemon** (manual, on the real device): every mutation path in §9.
 4. Regenerate all committed screenshots. Compare with the Dioxus set side by side.
 5. Update CI: swap the apt package set, keep the three gates.
-6. Update docs: `CLAUDE.md` build-deps line, `README.md`, `docs/PLAN.md`.
+6. Update docs: `CLAUDE.md` build-deps line, `README.md`.
 
 **Phase 5 results (2026-07-31): automatable part DONE.** CI apt set swapped to
 `libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libfreetype-dev`

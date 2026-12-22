@@ -154,10 +154,9 @@ Built & hardware-validated: the protocol/HID layer (firmware read + all Chroma
 effects accepted by the device), the daemon as device-owner + IPC server, and the
 full UI wired to the daemon (with a graceful "daemon offline" path).
 
-In progress: per-application auto-switch (M4), end-to-end validation of the remap
+In progress: per-application auto-switch, end-to-end validation of the remap
 pipeline, and hardening. Analog actuation ships with the built-in byte→key map
-(hardware-confirmed, identical across units). Track milestones in
-[`docs/PLAN.md`](docs/PLAN.md).
+(hardware-confirmed, identical across units).
 
 ## License
 

@@ -2,8 +2,7 @@
 
 A from-scratch userspace driver suite for the **Razer Tartarus Pro** keypad
 (`USB 1532:0244`): a device-owning daemon + a CLI + a GPUI desktop UI, all in
-one Cargo workspace. See [`README.md`](README.md) for the user-facing overview
-and [`docs/PLAN.md`](docs/PLAN.md) for milestones.
+one Cargo workspace. See [`README.md`](README.md) for the user-facing overview.
 
 ## Workspace layout
 
