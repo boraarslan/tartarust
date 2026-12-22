@@ -1,0 +1,72 @@
+# UI v6: several devices
+
+Approved on 2026-12-22 as the design for the multi-device driver. Nothing is implemented yet.
+Open `index.html` in a browser to use the demo. It was designed for a 2552×1384 window at 150%
+UI scale.
+
+Palette, type and keycap style still come from [`../v5-bench-instrument.md`](../v5-bench-instrument.md).
+This document covers what is new.
+
+## Files
+
+| File | Contents |
+|---|---|
+| `devices.js` | The SVG drawings, as functions. All coordinates are in here. |
+| `app.js` | Pages, side panels, sample data and interaction |
+| `app.css` | Layout and colours. `1rem` is 10 design pixels, so `1rem` equals `theme::sp(10.)`. |
+
+## Layout
+
+- Top bar: one tab per device, with a connection light and the battery level.
+- Second bar: the pages of the open device, then Discard and Save (only with unsaved changes),
+  then the profile menu.
+- Page: the device drawing on the left, one side panel on the right, always in the same place.
+- The ☰ menu holds the UI scale, the version and the daemon restart. The status bar, the page
+  descriptions and the USB ids are gone.
+
+| Device | Pages |
+|---|---|
+| Tartarus Pro | Customize, Lighting, Calibration, Macros, Profiles |
+| Naga V3 Pro | Customize, Lighting, Performance, Macros, Profiles |
+| Mouse Dock Pro | Lighting, Pairing |
+
+## Decisions
+
+- Every text must earn its place. No help sentences.
+- One layer at a time. A Base / Hypershift switch sits at the top left of the drawing, on the
+  Tartarus and the Naga. The selected key stays selected when the layer changes, and opening
+  another device starts on Base.
+- In the Hypershift view, amber is an action set on Hypershift. Dim is a key that falls through
+  to its Base action, which matches `resolve` in the daemon's `engine.rs`.
+- Tartarus keys show the printed number (01 to 20) and what the key does now, instead of the
+  default key name.
+- Keys are chosen from the searchable list in the side panel. No on-screen keyboard.
+- Calibration uses the side panel instead of the pop-up and Edit Mode. Dragging across keys, or
+  Shift-click, selects several.
+- Not remappable: left, right and wheel click, the 2-button side plate, and the Tartarus wheel.
+- The Performance page shows the Naga from above.
+
+## Drawings
+
+| Function | View | Measured from |
+|---|---|---|
+| `tartarusTop` | from above | a straight-down product photo |
+| `tartarusThumb` | facing the thumb pad, round button and key 20 | angled photos only, so the proportions are estimated |
+| `nagaTop` | from above, with any side plate | a straight-down product photo |
+| `nagaBottom` | from below | a straight-down photo and Razer's manual |
+| `nagaSide` | from the left, for the 12, 6 or 2-button plate | a product photo and Razer's manual |
+| `dockTop` | from above | product photos |
+
+The Tartarus is the original Pro (`1532:0244`) with the 8-way pad, not the 2026 "V2 Pro" with a
+thumbstick. The small arrows printed on keys 08, 12, 13 and 14 are left out on purpose.
+
+## Only simulated in the demo
+
+- Profiles, macros and colours are sample data.
+- Pairing, import, export and the daemon restart do nothing.
+- Key pressure in Calibration comes from the browser's keyboard events.
+
+## Not checked yet
+
+- Whether GPUI can draw these SVGs with their gradients and blurs, or needs simpler versions.
+- The Naga settings on the Performance page against a real write to the mouse.
