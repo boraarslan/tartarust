@@ -53,7 +53,9 @@ cargo build --bin tartarust-ui && ./scripts/headless-screenshot.sh ./target/debu
 - **The daemon is the single device owner.** Exactly one process holds the
   device (`hidraw` + EVIOCGRAB on the keypad's NKRO node); the UI and CLI only
   talk to it over the control socket (`$XDG_RUNTIME_DIR/tartarust.sock`, override
-  `TARTARUST_SOCKET`). Never grab a non-Tartarus device.
+  `TARTARUST_SOCKET`). Only grab the supported devices, matched by exact USB ID:
+  the Tartarus Pro (`1532:0244`) and the Naga V3 Pro (`1532:00e7` cable,
+  `1532:00e8` dongle, `1532:00a4` Mouse Dock Pro).
 - CI (`.github/workflows/ci.yml`) gates on `cargo fmt --all --check`,
   `cargo clippy --workspace --all-targets -- -D warnings`, and
   `cargo test --workspace`. Keep the tree rustfmt-clean and clippy-clean; run
