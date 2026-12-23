@@ -1,26 +1,15 @@
 #!/usr/bin/env bash
 # headless-screenshot.sh <binary> [args...]
 #
-# Runs <binary> under a HEADLESS `cage` compositor (wlroots headless backend),
-# waits for it to render, captures a PNG via `grim`, then tears everything down.
-# It NEVER touches the user's physical monitors or live Wayland session — the
-# headless backend has no DRM/output path to real displays.
+# Runs <binary> in a headless `cage` compositor, saves a screenshot with `grim` and stops
+# it. During development this is the only way to run the UI: started directly, it opens a
+# window on the user's screen.
 #
-# This is the ONLY sanctioned way to run the tartarust UI during dev.
-# Do NOT run the UI binary bare — that inherits the real Wayland session and
-# pops a window on the user's screen.
-#
-# Env knobs:
-#   HEADLESS_OUTPUT   output PNG path        (default: ./screenshots/ui.png)
-#   SETTLE_SECS       wait before screenshot (default: 3)
-#   CAGE_TIMEOUT      hard kill after N secs (default: 30)
-#   HEADLESS_WLR_RENDERER  compositor renderer (default: gles2)
-#       gles2 | vulkan = GPU renderer; advertises linux-dmabuf, which the
-#       GPUI/blade Vulkan client needs to present.
-#       pixman = pure software, shm clients only — kept for software-Vulkan
-#       clients (lavapipe).
-#
-# Requires: cage, grim. Sources: docs/research/04-headless.md
+#   HEADLESS_OUTPUT        PNG path (default: ./screenshots/ui.png)
+#   SETTLE_SECS            wait before the screenshot (default: 3)
+#   CAGE_TIMEOUT           hard kill after this many seconds (default: 30)
+#   HEADLESS_WLR_RENDERER  gles2 (default) or vulkan; pixman has no dmabuf, which GPUI
+#                          needs to present
 set -euo pipefail
 
 BINARY="${1:?Usage: $0 <binary> [args...]}"
@@ -34,20 +23,16 @@ CAGE_TIMEOUT="${CAGE_TIMEOUT:-30}"
 
 mkdir -p "$(dirname "$OUTPUT_PNG")"
 
-# --- wlroots: pure virtual, software-rendered (no GPU/DRM needed) ------------
 export WLR_BACKENDS=headless
 export WLR_HEADLESS_OUTPUTS=1
 export WLR_RENDERER="${HEADLESS_WLR_RENDERER:-gles2}"
 export WLR_RENDERER_ALLOW_SOFTWARE=1
-export LIBSEAT_BACKEND="${LIBSEAT_BACKEND:-noop}"   # no real seat in headless
+export LIBSEAT_BACKEND="${LIBSEAT_BACKEND:-noop}"
 
-# --- Wayland session isolation ----------------------------------------------
-# cage picks its own socket via wl_display_add_socket_auto() and overwrites
-# WAYLAND_DISPLAY for its children. Unset ours so the child never briefly sees
-# the live-session socket. Isolation is guaranteed by WLR_BACKENDS=headless.
+# cage sets its own for its children. Without this they could briefly see the live session.
 unset WAYLAND_DISPLAY || true
 
-# libwayland requires XDG_RUNTIME_DIR to be mode 0700; make a private one.
+# libwayland insists on mode 0700.
 RUNTIME_DIR="${XDG_RUNTIME_DIR:-}"
 CLEAN_RUNTIME=0
 if [ -z "$RUNTIME_DIR" ] || [ "$RUNTIME_DIR" = "/tmp" ]; then
@@ -58,18 +43,14 @@ fi
 export XDG_RUNTIME_DIR="$RUNTIME_DIR"
 export XDG_SESSION_TYPE=wayland
 
-# --- tartarust UI: keep the harness inert --------------------------------
-# The harness runs the UI with NO daemon on purpose; without this gate the UI
-# would autostart one, which EVIOCGRABs the real keypad while the user types.
-# Desktop-entry/icon install from a throwaway screenshot run is also unwanted.
+# A daemon started by the UI would grab the real keypad while the user types.
 export TARTARUST_UI_NO_AUTOSTART=1
 export TARTARUST_UI_NO_DESKTOP_INSTALL=1
 
-# --- GTK / webkit2gtk: force Wayland + software compositing ------------------
 export GDK_BACKEND=wayland
 export WEBKIT_DISABLE_COMPOSITING_MODE=1
 export WEBKIT_DISABLE_DMABUF_RENDERER=1
-export WEBKIT_DISABLE_SANDBOX=1            # nested compositor has no DRM for sandbox
+export WEBKIT_DISABLE_SANDBOX=1
 export LIBGL_ALWAYS_SOFTWARE=1
 
 cleanup() {
@@ -77,7 +58,6 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# Inner kiosk command cage runs; cage exits when it returns.
 INNER_SCRIPT="$(cat <<'INNER'
 set -eu
 cleanup() { kill "$(jobs -p)" 2>/dev/null || true; }
@@ -91,9 +71,7 @@ SETTLE="$1"; shift
 APP_PID=$!
 
 sleep "$SETTLE"
-# First-present race: a capture can land before the client's first frame and
-# come out solid black. A solid-color 1280x720 PNG compresses to a few KB;
-# a real UI frame is far larger — retry while the capture looks empty.
+# A capture before the first frame is solid black, which compresses to a few KB.
 for attempt in 1 2 3 4 5; do
     grim "$OUTPUT_FILE"
     size=$(stat -c%s "$OUTPUT_FILE" 2>/dev/null || echo 0)

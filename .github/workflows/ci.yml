@@ -1,11 +1,5 @@
-# CI: formatting, lints, tests. All three jobs run in parallel.
-#
-# The UI crate (gpui) needs xkbcommon + fontconfig/freetype dev packages to
-# compile on Linux (font-kit and xkbcommon link C libraries; the wayland/x11
-# and render stacks are pure Rust). fmt does not compile anything, so only
-# clippy/test install system packages. The daemon's uinput-gated integration
-# tests detect that /dev/uinput is not writable on hosted runners and skip
-# themselves green.
+# Hosted runners have no writable /dev/uinput, so the daemon's remap tests skip
+# themselves here and still pass.
 name: CI
 
 on:

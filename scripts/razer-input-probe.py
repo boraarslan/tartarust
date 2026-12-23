@@ -137,25 +137,25 @@ def main():
 
     try:
         while selector.get_map():
-            for key, _events in selector.select():
-                node, device = key.data
+            for ready_node, _events in selector.select():
+                node, device = ready_node.data
                 try:
                     if device is not None:
                         inputs = read_input_events(device)
                     else:
-                        report = os.read(key.fd, 1024).hex(" ")
+                        report = os.read(ready_node.fd, 1024).hex(" ")
                         inputs = [(report, report, True)]
                 except OSError as error:
-                    selector.unregister(key.fd)
+                    selector.unregister(ready_node.fd)
                     print(f"{node:9} gone: {error.strerror}")
                     continue
                 if not inputs:
                     continue
 
-                now = time.monotonic()
-                if now - last_output_time > PRESS_GAP_SECONDS:
+                current_time = time.monotonic()
+                if current_time - last_output_time > PRESS_GAP_SECONDS:
                     print()
-                last_output_time = now
+                last_output_time = current_time
 
                 for name, line, counts_as_press in inputs:
                     print(f"{node:9} {line}")

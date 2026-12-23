@@ -25,7 +25,6 @@ if [[ ! -f "${SRC_RULE}" ]]; then
     exit 1
 fi
 
-# The non-root user this is being installed for (the human who ran sudo).
 TARGET_USER="${SUDO_USER:-}"
 
 echo "==> Ensuring 'plugdev' group exists"

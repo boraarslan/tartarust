@@ -19,7 +19,6 @@ tracing-subscriber = { workspace = true }
 
 [[example]]
 name = "probe"
-# `cargo run --example probe` reads firmware + serial from the real device.
 
 [lints]
 workspace = true

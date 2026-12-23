@@ -10,7 +10,6 @@ description = "Razer Tartarus Pro (USB 1532:0244) wire protocol: 90-byte report 
 [dependencies]
 deku = "0.20.3"
 thiserror = { workspace = true }
-# deku = "..."   # added in M1/M2 once docs/research/05-deku.md confirms the current version
 
 [lints]
 workspace = true

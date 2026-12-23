@@ -1,6 +1,3 @@
-//! Spike: GPUI hello-world + gpui-component Input + font-stack check, rendered
-//! under the headless cage harness.
-
 use gpui::{
     div, prelude::*, px, rgb, size, App, Application, Bounds, Context, Entity, SharedString,
     Window, WindowBounds, WindowOptions,
@@ -14,9 +11,9 @@ struct HelloWorld {
 }
 
 impl HelloWorld {
-    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("gpui-component Input renders here")
+    fn new(window: &mut Window, context: &mut Context<Self>) -> Self {
+        let input = context.new(|context| {
+            InputState::new(window, context).placeholder("gpui-component Input renders here")
         });
         Self {
             text: "World".into(),
@@ -26,12 +23,12 @@ impl HelloWorld {
 }
 
 impl Render for HelloWorld {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, _context: &mut Context<Self>) -> impl IntoElement {
         div()
             .flex()
             .flex_col()
             .gap_3()
-            .bg(rgb(0x131110)) // tartarust window background
+            .bg(rgb(0x131110))
             .size_full()
             .justify_center()
             .items_center()
@@ -77,18 +74,18 @@ impl Render for HelloWorld {
 }
 
 fn main() {
-    Application::new().run(|cx: &mut App| {
-        gpui_component::init(cx);
-        let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
-        cx.open_window(
+    Application::new().run(|app_context: &mut App| {
+        gpui_component::init(app_context);
+        let bounds = Bounds::centered(None, size(px(1280.), px(800.)), app_context);
+        app_context.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 app_id: Some("tartarust-ui".into()),
                 ..Default::default()
             },
-            |window, cx| {
-                let view = cx.new(|cx| HelloWorld::new(window, cx));
-                cx.new(|cx| Root::new(view, window, cx))
+            |window, app_context| {
+                let view = app_context.new(|context| HelloWorld::new(window, context));
+                app_context.new(|context| Root::new(view, window, context))
             },
         )
         .unwrap();

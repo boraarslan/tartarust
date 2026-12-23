@@ -6,11 +6,8 @@ license.workspace = true
 authors.workspace = true
 rust-version.workspace = true
 description = "Command-line client for the Tartarus Pro daemon (scriptable control + diagnostics)."
-# Lib-only: the `tartarust` bin target lives in the workspace's root package
-# (a thin shim over `main`) so one `cargo install` ships all bins.
 
 [dependencies]
-# `bundle` = the shared profile export/import file logic (TOML encode + parse).
 tartarust-ipc = { workspace = true, features = ["bundle"] }
 serde_json = { workspace = true }
 anyhow = { workspace = true }
