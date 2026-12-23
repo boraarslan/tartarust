@@ -15,7 +15,7 @@ use crate::elements::{
     redraw_next_frame, screen_frame, titled_card,
 };
 use crate::keypad::{Keypad, KeypadMode};
-use crate::model::{AppState, Effect, KeyId, Layer, Rgb, WaveDirection};
+use crate::model::{AppState, Effect, KeyId, Layer, LightingState, Rgb, WaveDirection};
 use crate::store;
 use crate::theme::{palette, scaled};
 
@@ -62,11 +62,7 @@ impl Lighting {
         if self.store.read(context).profile.lighting.brightness == level {
             return;
         }
-        self.store.update(context, |state, context| {
-            state.profile.lighting.brightness = level;
-            context.notify();
-        });
-        store::submit(&self.store, Request::SetBrightness { level }, context);
+        edit_lighting(&self.store, |lighting| lighting.brightness = level, context);
     }
 
     /// Moves the slider when the brightness changed elsewhere, such as with the profile.
@@ -266,15 +262,23 @@ impl Lighting {
 }
 
 fn apply_effect(store: &Entity<AppState>, effect: Effect, app_context: &mut App) {
-    let lighting = store.update(app_context, |state, context| {
-        state.profile.lighting.effect = effect;
+    edit_lighting(store, |lighting| lighting.effect = effect, app_context);
+}
+
+/// Names the profile on screen, because the daemon may have switched to another one.
+fn edit_lighting(
+    store: &Entity<AppState>,
+    edit: impl FnOnce(&mut LightingState),
+    app_context: &mut App,
+) {
+    let request = store.update(app_context, |state, context| {
+        edit(&mut state.profile.lighting);
         context.notify();
-        state.profile.lighting.clone()
+        Request::SetLighting {
+            profile: Some(state.profile.name.clone()),
+            lighting: state.profile.lighting.clone(),
+        }
     });
-    let request = Request::SetLighting {
-        profile: None,
-        lighting,
-    };
     store::submit(store, request, app_context);
 }
 

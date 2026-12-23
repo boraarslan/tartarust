@@ -955,11 +955,17 @@ impl Engine {
         let Some(profile) = self.profiles.get_mut(&name) else {
             return (error_response(format!("no such profile: {name}")), vec![]);
         };
+        let only_brightness_changed = profile.lighting.effect == lighting.effect
+            && profile.lighting.brightness != lighting.brightness;
         profile.lighting = lighting.clone();
-        let device_commands = if name == self.active_profile {
-            vec![DeviceCommand::ApplyLighting(lighting)]
-        } else {
+
+        let device_commands = if name != self.active_profile {
             vec![]
+        } else if only_brightness_changed {
+            // A brightness drag would otherwise need two USB commands per value.
+            vec![DeviceCommand::SetBrightness(lighting.brightness)]
+        } else {
+            vec![DeviceCommand::ApplyLighting(lighting)]
         };
         (Response::Ack, device_commands)
     }
@@ -1636,7 +1642,7 @@ mod tests {
             "t",
         );
         let lighting = LightingState {
-            effect: Effect::Spectrum,
+            effect: Effect::None,
             brightness: 200,
         };
 
@@ -1651,6 +1657,22 @@ mod tests {
         assert_eq!(
             commands,
             vec![DeviceCommand::ApplyLighting(lighting.clone())]
+        );
+
+        let (_, commands) = engine.apply(
+            Request::SetLighting {
+                profile: Some("default".into()),
+                lighting: LightingState {
+                    brightness: 100,
+                    ..lighting.clone()
+                },
+            },
+            "t",
+        );
+        assert_eq!(
+            commands,
+            vec![DeviceCommand::SetBrightness(100)],
+            "an unchanged effect is not written again"
         );
 
         let (inactive_response, inactive_commands) = engine.apply(
