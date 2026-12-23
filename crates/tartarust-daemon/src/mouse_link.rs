@@ -688,7 +688,7 @@ mod tests {
     use std::os::unix::net::UnixStream;
     use tartarust_hid::Transport;
     use tartarust_hid::fake::{
-        DPI, DPI_STAGES, FakeMouseLink, LOW_BATTERY, SLEEP_AFTER, SMART_REEL,
+        DPI, DPI_STAGES, FakeMouseLink, LOW_BATTERY, SCROLL_MODE, SLEEP_AFTER, SMART_REEL,
     };
     use tartarust_ipc::{Effect, NagaControl, Pairing, Rgb, ScrollMode};
     use tartarust_protocol::naga::SidePlate;
@@ -1099,6 +1099,27 @@ mod tests {
             [(one_stage, Err(StoreFailure::NotOnline))]
         );
         assert_eq!(fake.writes().len(), writes);
+    }
+
+    #[test]
+    fn a_setting_may_count_a_moment_after_the_mouse_confirmed_it() {
+        let fake = FakeMouseLink::new();
+        let mut harness = Harness::new(&fake);
+        harness.send(nothing());
+        for mode in [
+            ScrollMode::FreeSpin,
+            ScrollMode::PrecisionTactile,
+            ScrollMode::Tactile,
+        ] {
+            let setting = StoredSetting::ScrollMode { mode };
+            assert_eq!(
+                store(&mut harness, std::slice::from_ref(&setting)),
+                [(setting.clone(), Ok(()))]
+            );
+            assert_eq!(fake.stored(SCROLL_MODE), [mode as u8]);
+            let mouse = harness.owner.mouse.as_ref().unwrap();
+            assert!(mouse.state.stored.contains(&setting));
+        }
     }
 
     #[test]

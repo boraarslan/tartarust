@@ -227,6 +227,8 @@ struct FakeMouseState {
     settings: HashMap<FakeSetting, FakeValues>,
     /// By class and number of the write command: what counts now and what is stored.
     memory: HashMap<(u8, u8), [Vec<u8>; 2]>,
+    /// Confirmed, but it only counts after the next read, because the mouse takes about 25 ms for it.
+    next_scroll_mode: Option<RazerReport>,
     refused: HashSet<(u8, u8)>,
     ignored: HashSet<(u8, u8)>,
     writes: Vec<RazerReport>,
@@ -317,6 +319,7 @@ impl FakeMouseLink {
             ]
             .map(|(command, value)| (command, [value.clone(), value]))
             .into(),
+            next_scroll_mode: None,
             refused: HashSet::new(),
             ignored: HashSet::new(),
             writes: Vec::new(),
@@ -518,11 +521,22 @@ impl FakeMouseState {
 
     fn execute(&mut self, report: &RazerReport, answer: &mut RazerReport) {
         let command = (report.command_class, report.command_id & !READ_BIT);
-        if self.memory.contains_key(&command) {
-            return self.use_memory(report, answer);
-        }
-        let arguments = &report.arguments;
         let is_write = report.command_id & READ_BIT == 0;
+        if command == SCROLL_MODE && is_write {
+            self.next_scroll_mode = Some(report.clone());
+            return;
+        }
+        if self.memory.contains_key(&command) {
+            self.use_memory(report, answer);
+            if command == SCROLL_MODE
+                && let Some(write) = self.next_scroll_mode.take()
+            {
+                self.use_memory(&write, answer);
+            }
+            return;
+        }
+
+        let arguments = &report.arguments;
         match (report.command_class, report.command_id) {
             (0x00, 0x87) => answer.arguments[..2].copy_from_slice(&[2, 2]),
             (0x00, 0xB9) => answer.arguments[0] = self.side_plate,

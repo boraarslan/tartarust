@@ -2,6 +2,7 @@
 //! gone.
 
 use std::collections::BTreeSet;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use evdev::KeyCode;
@@ -20,6 +21,9 @@ use crate::mouse_link::NagaWishes;
 /// A mouse that has just woken takes up to a second to answer.
 const RETRY_PAUSE: Duration = Duration::from_millis(100);
 const WAKE_TIME: Duration = Duration::from_secs(3);
+/// The mouse confirms a new scroll mode about 25 ms before it can be read.
+const SETTLE_TIME: Duration = Duration::from_millis(300);
+const SETTLE_PAUSE: Duration = Duration::from_millis(10);
 
 pub struct MousePart {
     address: Address,
@@ -143,16 +147,23 @@ impl MousePart {
         }
 
         let kind = setting.kind();
-        let stored = self.read_stored(kind, control);
+        let mut stored = self.read_stored(kind, control);
+        let give_up = Instant::now() + SETTLE_TIME;
+        while stored.as_ref() != Some(setting) && Instant::now() < give_up {
+            thread::sleep(SETTLE_PAUSE);
+            stored = self.read_stored(kind, control);
+        }
+
         self.state.stored.retain(|known| known.kind() != kind);
         self.state.stored.extend(stored.clone());
         if let StoredSetting::DpiStages { active, stages } = setting {
             self.state.dpi = stages.get(usize::from(*active) - 1).copied();
         }
-        match stored.as_ref() == Some(setting) {
-            true => Ok(()),
-            false => Err(StoreFailure::Refused),
+        if stored.as_ref() == Some(setting) {
+            return Ok(());
         }
+        tracing::warn!(?setting, ?stored, "the mouse kept another value");
+        Err(StoreFailure::Refused)
     }
 
     /// Until the mouse sleeps.
