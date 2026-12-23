@@ -16,9 +16,6 @@ struct ChipStyle {
     text: Rgba,
     number_background: Rgba,
     number_text: Rgba,
-    horizontal_padding: f32,
-    vertical_padding: f32,
-    text_size: f32,
 }
 
 impl ChipStyle {
@@ -29,9 +26,6 @@ impl ChipStyle {
             text: palette::dim(),
             number_background: palette::panel_2(),
             number_text: palette::mute(),
-            horizontal_padding: 10.,
-            vertical_padding: 6.,
-            text_size: 12.,
         };
         match step {
             MacroStep::Release { .. } => release,
@@ -46,9 +40,6 @@ impl ChipStyle {
                 line: palette::amber_line(),
                 background: palette::amber_wash(),
                 text: palette::amber(),
-                horizontal_padding: 9.,
-                vertical_padding: 5.,
-                text_size: 11.5,
                 ..release
             },
         }
@@ -70,16 +61,17 @@ impl Macros {
             .id(("macro-step", index))
             .relative()
             .gap(scaled(7.))
-            .padded(style.horizontal_padding, style.vertical_padding)
+            .h(scaled(30.))
+            .px(scaled(7.))
             .control_corners()
             .bg(style.background)
             .outlined(if is_open { palette::rust() } else { style.line })
             .monospace()
-            .text_scaled(style.text_size)
+            .font_weight(FontWeight::SEMIBOLD)
             .text_color(style.text)
             .cursor_pointer()
             .child(step_number(index, &style));
-        let remove = remove_button(("macro-step-remove", index), "✕", 15.).on_click(
+        let remove = remove_button(("macro-step-remove", index), "×", 17.).on_click(
             context.callback(move |macros: &mut Self, window, context| {
                 macros.remove_step(index, window, context);
             }),
@@ -94,7 +86,7 @@ impl Macros {
                     },
                 ))
             }
-            MacroStep::Delay { .. } => chip.child(self.delay_field(&style)).child("ms"),
+            MacroStep::Delay { .. } => chip.child(self.delay_field()).child("ms"),
             MacroStep::Press { key } | MacroStep::Release { key } => chip
                 .child(self.key_field(index, *key, context))
                 .children(self.picker_panel(PickTarget::ReplaceStep(index))),
@@ -102,13 +94,12 @@ impl Macros {
         chip.child(remove).into_any_element()
     }
 
-    fn delay_field(&self, style: &ChipStyle) -> Div {
+    fn delay_field(&self) -> Div {
         div().w(scaled(64.)).child(
             Input::new(&self.delay_input)
                 .appearance(false)
                 .h(scaled(16.))
-                .p_0()
-                .text_scaled(style.text_size),
+                .p_0(),
         )
     }
 
@@ -139,7 +130,8 @@ fn step_number(index: usize, style: &ChipStyle) -> Div {
 
 fn step_label(step: &MacroStep) -> String {
     match step {
-        MacroStep::Press { key } | MacroStep::Release { key } => key_label(*key),
+        MacroStep::Press { key } => format!("↓ {}", key_label(*key)),
+        MacroStep::Release { key } => format!("↑ {}", key_label(*key)),
         MacroStep::Delay { milliseconds } => format!("{milliseconds} ms"),
     }
 }

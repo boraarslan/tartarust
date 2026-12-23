@@ -140,6 +140,7 @@ fn send_next(state: &mut AppState, context: &mut Context<AppState>) {
         .detach();
 }
 
+/// Returns `false` if it is refused right away.
 fn submit(
     store: &Entity<AppState>,
     request: Request,
@@ -159,9 +160,12 @@ pub fn edit(store: &Entity<AppState>, edit: Edit, app_context: &mut App) -> bool
     submit(store, Request::Edit(edit), None, app_context)
 }
 
-/// Of the keypad.
-pub fn change_profiles(store: &Entity<AppState>, change: ProfileChange, app_context: &mut App) {
-    let device = RemappedDevice::Tartarus;
+pub fn change_profiles(
+    store: &Entity<AppState>,
+    device: RemappedDevice,
+    change: ProfileChange,
+    app_context: &mut App,
+) {
     edit(store, Edit::Profile { device, change }, app_context);
 }
 
@@ -177,15 +181,27 @@ pub async fn edit_and_wait(
     reply.recv().await
 }
 
-/// Opens the profile and makes the keypad use it.
-pub fn switch_profile(store: &Entity<AppState>, name: ProfileName, app_context: &mut App) {
+/// Opens the profile and makes the device use it.
+pub fn switch_profile(
+    store: &Entity<AppState>,
+    device: RemappedDevice,
+    profile: ProfileName,
+    app_context: &mut App,
+) {
     let request = Request::SelectProfile {
-        device: RemappedDevice::Tartarus,
-        profile: name.clone(),
+        device,
+        profile: profile.clone(),
     };
     if submit(store, request, None, app_context) {
-        store.update(app_context, |state, _| state.opened_profile = name);
+        store.update(app_context, |state, _| {
+            state.view_mut(device).opened_profile = profile;
+        });
     }
+}
+
+/// Anything but an edit, a save or a discard.
+pub fn request(store: &Entity<AppState>, request: Request, app_context: &mut App) {
+    submit(store, request, None, app_context);
 }
 
 pub fn save_changes(store: &Entity<AppState>, app_context: &mut App) {

@@ -1,20 +1,16 @@
 use gpui::prelude::*;
-use gpui::{Div, FontWeight, Rgba, SharedString, Window, div};
+use gpui::{AnyElement, Div, FontWeight, Rgba, SharedString, Window, div};
 
-use super::{InstrumentStyle, caption, column, row};
+use super::{InstrumentStyle, column, row};
 use crate::theme::{palette, scaled};
 
 pub fn card() -> Div {
     column()
-        .gap(scaled(12.))
-        .p(scaled(14.))
+        .gap(scaled(14.))
+        .p(scaled(16.))
         .panel_corners()
         .bg(palette::panel_1())
         .outlined(palette::line_soft())
-}
-
-pub fn titled_card(title: &'static str) -> Div {
-    card().child(caption(title))
 }
 
 pub fn divider() -> Div {
@@ -30,7 +26,7 @@ pub fn status_led(color: Option<Rgba>) -> Div {
     }
 }
 
-pub fn empty_panel(glyph: &'static str) -> Div {
+pub fn empty_panel(invitation: &'static str) -> Div {
     column()
         .centered()
         .gap(scaled(8.))
@@ -39,34 +35,51 @@ pub fn empty_panel(glyph: &'static str) -> Div {
         .outlined(palette::line())
         .border_dashed()
         .text_center()
-        .text_scaled(12.5)
         .text_color(palette::mute())
-        .child(div().monospace().text_scaled(22.).opacity(0.5).child(glyph))
+        .child(div().monospace().text_scaled(22.).opacity(0.5).child("⌖"))
+        .child(invitation)
 }
 
-pub fn bench_stage() -> Div {
+/// Where the drawings lie. Scrolls if they do not fit.
+pub fn bench(
+    element_id: &'static str,
+    outline: Rgba,
+    header: Option<AnyElement>,
+    content: impl IntoElement,
+) -> Div {
     let mark = || {
         div()
             .absolute()
             .size(scaled(11.))
             .border_color(palette::line())
     };
+    let has_header = header.is_some();
 
     div()
         .relative()
-        .pt(scaled(28.))
-        .px(scaled(26.))
-        .pb(scaled(24.))
+        .size_full()
         .rounded(scaled(8.))
         .bg(palette::panel_0())
-        .outlined(palette::line_soft())
+        .outlined(outline)
         .child(
-            mark()
-                .top(scaled(9.))
-                .left(scaled(9.))
-                .border_t_1()
-                .border_l_1(),
+            div()
+                .id(element_id)
+                .size_full()
+                // So that the content can be larger than the bench.
+                .flex()
+                .items_start()
+                .overflow_scroll()
+                .child(content),
         )
+        .when(!has_header, |bench| {
+            bench.child(
+                mark()
+                    .top(scaled(9.))
+                    .left(scaled(9.))
+                    .border_t_1()
+                    .border_l_1(),
+            )
+        })
         .child(
             mark()
                 .bottom(scaled(9.))
@@ -74,6 +87,13 @@ pub fn bench_stage() -> Div {
                 .border_b_1()
                 .border_r_1(),
         )
+        .children(header.map(|header| {
+            div()
+                .absolute()
+                .top(scaled(12.))
+                .left(scaled(12.))
+                .child(header)
+        }))
 }
 
 #[derive(IntoElement)]

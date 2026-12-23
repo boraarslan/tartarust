@@ -1,7 +1,7 @@
 use gpui::prelude::*;
 use gpui::{
-    App, ClickEvent, Context, Deferred, Div, ElementId, Entity, EventEmitter, KeyDownEvent,
-    SharedString, Stateful, Window, div,
+    App, ClickEvent, Context, Deferred, Div, ElementId, Entity, EventEmitter, FontWeight,
+    KeyDownEvent, SharedString, Stateful, Window, div,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 
@@ -27,8 +27,7 @@ impl EventEmitter<KeyPickerEvent> for KeyPicker {}
 
 impl KeyPicker {
     pub fn new(window: &mut Window, context: &mut Context<Self>) -> Self {
-        let search =
-            context.new(|context| InputState::new(window, context).placeholder("Search keys…"));
+        let search = context.new(|context| InputState::new(window, context).placeholder("Search"));
         context
             .subscribe(
                 &search,
@@ -224,17 +223,25 @@ pub fn picker_trigger(
         .w_full()
         .justify_between()
         .gap(scaled(8.))
-        .padded(11., 9.)
+        .h(scaled(32.))
+        .px(scaled(11.))
         .control_corners()
         .bg(palette::panel_1())
         .outlined(palette::line())
         .monospace()
-        .text_scaled(12.5)
+        .font_weight(FontWeight::MEDIUM)
         .text_color(palette::ink())
         .hover(|style| style.bg(palette::panel_2()).border_color(palette::mute()))
         .cursor_pointer()
         .on_click(on_click)
-        .child(label.into())
+        .child(div().truncate().child(label.into()))
+        .child(
+            div()
+                .flex_none()
+                .text_scaled(9.)
+                .text_color(palette::dim())
+                .child("▾"),
+        )
 }
 
 pub fn key_trigger(
@@ -242,6 +249,6 @@ pub fn key_trigger(
     key: Option<OutputKey>,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
-    let label = key.map_or_else(|| "Choose key…".to_string(), key_label);
+    let label = key.map_or_else(|| "Choose a key".to_string(), key_label);
     picker_trigger(element_id, label, on_click)
 }

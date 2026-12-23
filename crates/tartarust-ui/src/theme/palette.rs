@@ -13,7 +13,7 @@ macro_rules! tokens {
 
 tokens! {
     chassis = rgb(0x131110);
-    masthead = rgb(0x171512);
+    masthead = rgb(0x0E0D0C);
     panel_0 = rgb(0x1A1815);
     panel_1 = rgb(0x211E1A);
     panel_2 = rgb(0x2A2620);
@@ -23,16 +23,19 @@ tokens! {
 
     ink = rgb(0xECE8DF);
     dim = rgb(0xA39C8D);
-    mute = rgb(0x6F695C);
+    mute = rgb(0x7D7667);
 
     rust = rgb(0xD96A2B);
     rust_bright = rgb(0xE87F3E);
     rust_deep = rgb(0x8A3F17);
     rust_wash = rgba(0xD96A2B1A);
+    rust_fill = rgba(0xD96A2B59);
+    rust_line = rgb(0xFF8A47);
 
     live = rgb(0x7FBF3F);
     live_deep = rgb(0x4C7A26);
     live_wash = rgba(0x7FBF3F1F);
+    live_fill = rgba(0x7FBF3F6B);
 
     amber = rgb(0xD9A44A);
     amber_bright = rgb(0xEFCB8B);

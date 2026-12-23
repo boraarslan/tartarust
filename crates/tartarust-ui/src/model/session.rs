@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 use async_channel::Sender;
 use tartarust_ipc::{
     DaemonState, Edit, ProfileChange, Refusal, RemappedDevice, Request, ServerMessage, Settings,
+    StoredSetting, WaitingSetting,
 };
 
 use super::AppState;
@@ -90,10 +91,13 @@ impl AppState {
             }
             match edit {
                 Edit::Profile {
-                    device: RemappedDevice::Tartarus,
+                    device,
                     change: ProfileChange::Rename { name, new_name },
-                } if *name == self.opened_profile => {
-                    self.opened_profile = new_name.clone();
+                } => {
+                    let view = self.view_mut(*device);
+                    if *name == view.opened_profile {
+                        view.opened_profile = new_name.clone();
+                    }
                 }
                 Edit::RenameMacro { name, new_name }
                     if self.selected_macro.as_ref() == Some(name) =>
@@ -146,7 +150,8 @@ impl AppState {
                     },
                 };
                 if !self.has_settings() {
-                    self.opened_profile = state.active_profile.clone();
+                    self.keypad_view.opened_profile = state.active_profile.clone();
+                    self.naga_view.opened_profile = state.naga.active_profile.clone();
                 }
                 self.session.daemon = Some(*state);
             }
@@ -207,45 +212,52 @@ impl AppState {
             return;
         };
         self.keypad = daemon.keypad.clone();
+        self.naga = daemon.naga.clone();
+        self.dock = daemon.dock.clone();
         self.problems = daemon.problems.clone();
         let Settings::Loaded(config) = &daemon.settings else {
             return;
         };
 
         self.config = config.as_ref().clone();
-        self.active_profile = daemon.active_profile.clone();
+        self.keypad_view.active_profile = daemon.active_profile.clone();
+        self.naga_view.active_profile = daemon.naga.active_profile.clone();
         self.unsaved = daemon.unsaved;
-        for waiting in &self.session.waiting {
-            match &waiting.request {
+        let waiting = self.session.waiting.iter();
+        let requests: Vec<Request> = waiting.map(|waiting| waiting.request.clone()).collect();
+        for request in requests {
+            match request {
                 Request::Edit(edit) => {
                     self.unsaved = true;
                     // Refused if the daemon's state already contains it, which is fine.
                     let is_new = self.config.apply(edit.clone()).is_ok();
                     if let Edit::Profile {
-                        device: RemappedDevice::Tartarus,
+                        device,
                         change: ProfileChange::Rename { name, new_name },
                     } = edit
                         && is_new
-                        && *name == self.active_profile
+                        && name == self.view(device).active_profile
                     {
-                        self.active_profile = new_name.clone();
+                        self.view_mut(device).active_profile = new_name;
                     }
                 }
-                Request::SelectProfile {
-                    device: RemappedDevice::Tartarus,
-                    profile,
-                } => self.active_profile = profile.clone(),
+                Request::SelectProfile { device, profile } => {
+                    self.view_mut(device).active_profile = profile;
+                }
+                Request::SetStored(setting) => {
+                    self.unsaved = true;
+                    wait_for_save(&mut self.naga.waiting, setting);
+                }
                 _ => {}
             }
         }
 
-        if !self
-            .config
-            .tartarus
-            .profiles
-            .contains_key(&self.opened_profile)
-        {
-            self.opened_profile = self.active_profile.clone();
+        for device in [RemappedDevice::Tartarus, RemappedDevice::Naga] {
+            let view = self.view(device);
+            if !self.config.has_profile(device, &view.opened_profile) {
+                let active_profile = view.active_profile.clone();
+                self.view_mut(device).opened_profile = active_profile;
+            }
         }
     }
 
@@ -258,17 +270,40 @@ impl AppState {
                 let _ = config.apply(edit);
                 sample.unsaved = true;
             }
-            (Request::SelectProfile { profile, .. }, _) => sample.active_profile = profile,
-            (Request::Save | Request::Discard, _) => sample.unsaved = false,
+            (Request::SelectProfile { device, profile }, _) => match device {
+                RemappedDevice::Tartarus => sample.active_profile = profile,
+                RemappedDevice::Naga => sample.naga.active_profile = profile,
+            },
+            (Request::SetStored(setting), _) => {
+                wait_for_save(&mut sample.naga.waiting, setting);
+                sample.unsaved = true;
+            }
+            (Request::Save | Request::Discard, _) => {
+                sample.naga.waiting.clear();
+                sample.unsaved = false;
+            }
             _ => {}
         }
     }
 }
 
+/// At most one setting of each kind waits.
+fn wait_for_save(waiting: &mut Vec<WaitingSetting>, setting: StoredSetting) {
+    waiting.retain(|other| other.setting.kind() != setting.kind());
+    waiting.push(WaitingSetting {
+        setting,
+        failure: None,
+    });
+}
+
 /// Whether `request` sets everything that `earlier` sets.
 fn replaces(request: &Request, earlier: &Request) -> bool {
-    let (Request::Edit(edit), Request::Edit(earlier)) = (request, earlier) else {
-        return false;
+    let (edit, earlier) = match (request, earlier) {
+        (Request::Edit(edit), Request::Edit(earlier)) => (edit, earlier),
+        (Request::SetStored(setting), Request::SetStored(earlier)) => {
+            return setting.kind() == earlier.kind();
+        }
+        _ => return false,
     };
     match (edit, earlier) {
         (
@@ -283,6 +318,18 @@ fn replaces(request: &Request, earlier: &Request) -> bool {
                 profile: earlier, ..
             },
         ) => profile == earlier,
+        (
+            Edit::SetLiveEffect { target, .. },
+            Edit::SetLiveEffect {
+                target: earlier, ..
+            },
+        )
+        | (
+            Edit::SetLiveBrightness { target, .. },
+            Edit::SetLiveBrightness {
+                target: earlier, ..
+            },
+        ) => target == earlier,
         (
             Edit::SetActuation { profile, keys },
             Edit::SetActuation {
@@ -371,7 +418,7 @@ mod tests {
 
         let state = connected("game");
         assert_eq!(state.link, Link::Live);
-        assert_eq!(state.opened_profile, "game");
+        assert_eq!(state.view(RemappedDevice::Tartarus).opened_profile, "game");
     }
 
     #[test]
@@ -438,8 +485,11 @@ mod tests {
     fn a_switch_on_the_keypad_does_not_change_the_opened_profile() {
         let mut state = connected("default");
         receive_state(&mut state, daemon_state(&["game"], "game"));
-        assert_eq!(state.active_profile, "game");
-        assert_eq!(state.opened_profile, "default");
+        assert_eq!(state.view(RemappedDevice::Tartarus).active_profile, "game");
+        assert_eq!(
+            state.view(RemappedDevice::Tartarus).opened_profile,
+            "default"
+        );
 
         // Unless it is gone.
         let mut without_default = daemon_state(&["game"], "game");
@@ -448,7 +498,7 @@ mod tests {
         };
         config.tartarus.profiles.remove("default");
         receive_state(&mut state, without_default);
-        assert_eq!(state.opened_profile, "game");
+        assert_eq!(state.view(RemappedDevice::Tartarus).opened_profile, "game");
     }
 
     #[test]
@@ -499,8 +549,8 @@ mod tests {
             new_name: "desk".into(),
         }));
         state.submit(rename, None);
-        assert_eq!(state.opened_profile, "desk");
-        assert_eq!(state.active_profile, "desk");
+        assert_eq!(state.view(RemappedDevice::Tartarus).opened_profile, "desk");
+        assert_eq!(state.view(RemappedDevice::Tartarus).active_profile, "desk");
         assert!(state.config.tartarus.profiles.contains_key("desk"));
     }
 
@@ -543,5 +593,49 @@ mod tests {
         drop(pressures);
         state.receive(message);
         assert_eq!(sent(&mut state), watch(false));
+    }
+
+    #[test]
+    fn each_device_has_its_own_profiles() {
+        let mut state = AppState::sample();
+        let (keypad, naga) = (RemappedDevice::Tartarus, RemappedDevice::Naga);
+        assert_eq!(state.view(keypad).opened_profile, "Shooter");
+        assert_eq!(state.view(naga).opened_profile, "Default");
+
+        let rename = Request::Edit(Edit::Profile {
+            device: naga,
+            change: ProfileChange::Rename {
+                name: "Default".into(),
+                new_name: "Desk".into(),
+            },
+        });
+        assert!(state.submit(rename, None));
+        assert_eq!(state.view(naga).opened_profile, "Desk");
+        assert!(state.config.has_profile(keypad, &"Default".into()));
+    }
+
+    #[test]
+    fn settings_of_the_mouse_show_at_once_and_wait_for_the_save() {
+        let mut state = connected("default");
+        let sleep = |seconds| StoredSetting::SleepAfter { seconds };
+        assert!(state.submit(Request::SetStored(sleep(600)), None));
+        assert!(state.unsaved);
+        assert_eq!(state.stored_settings(), [sleep(600)]);
+
+        // The first one is on its way already, so only the later ones are merged.
+        assert_eq!(sent(&mut state), Some(Request::SetStored(sleep(600))));
+        for seconds in [660, 720, 780] {
+            state.submit(Request::SetStored(sleep(seconds)), None);
+        }
+        assert_eq!(state.stored_settings(), [sleep(780)]);
+        state.receive(ServerMessage::Done);
+        assert_eq!(sent(&mut state), Some(Request::SetStored(sleep(780))));
+
+        let mut state = AppState::sample();
+        assert_eq!(state.stored_settings().len(), 7);
+        state.submit(Request::SetStored(sleep(600)), None);
+        let shown = state.stored_settings();
+        assert_eq!(shown.len(), 7);
+        assert!(shown.contains(&sleep(600)) && !shown.contains(&sleep(300)));
     }
 }

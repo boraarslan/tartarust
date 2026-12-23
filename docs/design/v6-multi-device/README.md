@@ -1,8 +1,8 @@
 # UI v6: several devices
 
-Approved on 2026-12-22 as the design for the multi-device driver. Nothing is implemented yet.
-Open `index.html` in a browser to use the demo. It was designed for a 2552×1384 window at 150%
-UI scale.
+Approved on 2026-12-22 as the design for the multi-device driver, and built in
+`crates/tartarust-ui`. The demo stays as the picture to compare with: open `index.html` in a
+browser. It was designed for a 2552×1384 window at 150% UI scale.
 
 Palette, type and keycap style still come from [`../v5-bench-instrument.md`](../v5-bench-instrument.md).
 This document covers what is new.
@@ -60,6 +60,21 @@ This document covers what is new.
 The Tartarus is the original Pro (`1532:0244`) with the 8-way pad, not the 2026 "V2 Pro" with a
 thumbstick. The small arrows printed on keys 08, 12, 13 and 14 are left out on purpose.
 
+The app has them as files in `crates/tartarust-ui/assets/devices`: an `.svg` for the body and a
+`.parts` file with the outline of every control, one per line as name, centre, angle, number
+size and path. Change those, not `devices.js`. Numbers, labels, lights, selection and key
+pressure are not in the files, because the app draws them.
+
+## Where the app differs
+
+- A device only offers the effects that it knows: no Starlight on the Naga and the dock, and no
+  Reactive on the dock.
+- The light of the Naga and the dock can be left to what they have stored. Reset does that.
+- Unpairing a mouse asks once more, because the dock forgets it at once.
+- Import and export are only for the Tartarus.
+- A colour of your own is typed as a hex code.
+- Low battery warning goes from 5 to 25 %, which is what the mouse accepts.
+
 ## Only simulated in the demo
 
 - Profiles, macros and colours are sample data.
@@ -68,5 +83,4 @@ thumbstick. The small arrows printed on keys 08, 12, 13 and 14 are left out on p
 
 ## Not checked yet
 
-- Whether GPUI can draw these SVGs with their gradients and blurs, or needs simpler versions.
 - The Naga settings on the Performance page against a real write to the mouse.

@@ -22,7 +22,6 @@ enum Readout {
     Field {
         input: Entity<InputState>,
         unit: &'static str,
-        accepted_range: SharedString,
     },
 }
 
@@ -49,7 +48,6 @@ impl SliderRow {
         slider: &Entity<SliderState>,
         input: &Entity<InputState>,
         unit: &'static str,
-        accepted_range: impl Into<SharedString>,
     ) -> Self {
         Self {
             slider: slider.clone(),
@@ -58,7 +56,6 @@ impl SliderRow {
             readout: Readout::Field {
                 input: input.clone(),
                 unit,
-                accepted_range: accepted_range.into(),
             },
         }
     }
@@ -92,21 +89,7 @@ impl RenderOnce for SliderRow {
                         .text_color(accented(palette::ink())),
                 ),
             ),
-            Readout::Field {
-                input,
-                unit,
-                accepted_range,
-            } => {
-                let heading = row()
-                    .gap(scaled(8.))
-                    .child(field_label(self.label.unwrap_or_default()).flex_1())
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_scaled(10.)
-                            .text_color(palette::mute())
-                            .child(accepted_range),
-                    );
+            Readout::Field { input, unit } => {
                 // gpui-component sizes a custom `Size` box in fixed pixels and paints
                 // the text in the theme's foreground, so the box is restated at the UI
                 // scale and the accent goes on the border.
@@ -130,7 +113,7 @@ impl RenderOnce for SliderRow {
                             .flex_none()
                             .text_color(accented(palette::mute())),
                     );
-                (Some(heading), control)
+                (self.label.map(field_label), control)
             }
         };
 

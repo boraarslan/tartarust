@@ -1,31 +1,33 @@
 mod bind_editor;
 mod bind_kind;
 mod launch_command;
+mod naga;
+mod tartarus;
+
+pub use self::naga::fitted_plate;
 
 use std::rc::Rc;
 
 use gpui::prelude::*;
-use gpui::{App, Context, Div, Entity, FontWeight, Window, div};
+use gpui::{AnyElement, App, Context, Div, Entity, FontWeight, Window};
 use gpui_component::input::{InputEvent, InputState};
-use tartarust_ipc::{Edit, OutputKey, ProfileName};
+use tartarust_ipc::{ControlId, Edit, OutputKey, ProfileName, RemappedDevice};
 
 use self::bind_kind::BindKind;
+use crate::drawing::{PartId, Plate, PointerHandler, PointerPhase};
 use crate::elements::{
-    InstrumentStyle, PopupLayer, ViewCallback, bench_stage, column, dismiss_layer, floating, row,
-    screen_frame,
+    InstrumentStyle, PopupLayer, ViewCallback, bench, dismiss_layer, floating, page, row,
+    status_led,
 };
 use crate::key_picker::{KeyPicker, KeyPickerEvent};
-use crate::keypad::{AxisModeHandler, Keypad, KeypadMode, SelectHandler};
-use crate::model::{AppState, BindAction, KeyId, Layer, ThumbAxisMode};
+use crate::model::{AppState, BindAction, Layer};
 use crate::store;
 use crate::theme::{palette, scaled};
-
-const INSPECTOR_WIDTH: f32 = 345.0;
 
 #[derive(Clone, PartialEq, Eq)]
 struct EditTarget {
     profile: ProfileName,
-    key_id: KeyId,
+    control: ControlId,
     layer: Layer,
 }
 
@@ -45,6 +47,11 @@ enum OpenPopup {
 
 pub struct Customize {
     store: Entity<AppState>,
+    device: RemappedDevice,
+    /// Of the Naga. `None` follows the fitted one.
+    plate: Option<Plate>,
+    /// The Naga is shown from below.
+    is_flipped: bool,
     picker: Entity<KeyPicker>,
     open_popup: Option<OpenPopup>,
     launch_input: Entity<InputState>,
@@ -55,7 +62,12 @@ pub struct Customize {
 }
 
 impl Customize {
-    pub fn new(store: Entity<AppState>, window: &mut Window, context: &mut Context<Self>) -> Self {
+    pub fn new(
+        store: Entity<AppState>,
+        device: RemappedDevice,
+        window: &mut Window,
+        context: &mut Context<Self>,
+    ) -> Self {
         context
             .observe(&store, |_, _, context| context.notify())
             .detach();
@@ -68,9 +80,8 @@ impl Customize {
             })
             .detach();
 
-        let launch_input = context.new(|context| {
-            InputState::new(window, context).placeholder("e.g. firefox --new-window")
-        });
+        let launch_input = context
+            .new(|context| InputState::new(window, context).placeholder("firefox --new-window"));
         context
             .subscribe(
                 &launch_input,
@@ -84,6 +95,9 @@ impl Customize {
 
         Self {
             store,
+            device,
+            plate: None,
+            is_flipped: false,
             picker,
             open_popup: None,
             launch_input,
@@ -95,11 +109,15 @@ impl Customize {
 
     fn selected_target(&self, app_context: &App) -> Option<EditTarget> {
         let state = self.store.read(app_context);
-        state.selected_key.map(|key_id| EditTarget {
-            profile: state.opened_profile.clone(),
-            key_id,
-            layer: state.edit_layer,
-        })
+        let view = state.view(self.device);
+        match view.selected? {
+            PartId::Control(control) => Some(EditTarget {
+                profile: view.opened_profile.clone(),
+                control,
+                layer: state.edit_layer,
+            }),
+            PartId::Wheel | PartId::AxisMode => None,
+        }
     }
 
     fn close_popup(&mut self, context: &mut Context<Self>) {
@@ -129,13 +147,10 @@ impl Customize {
     }
 
     fn set_bind(&self, target: EditTarget, action: Option<BindAction>, app_context: &mut App) {
-        let Some(control) = target.key_id.control() else {
-            return;
-        };
         let edit = Edit::SetBind {
             profile: target.profile,
             layer: target.layer,
-            control,
+            control: target.control,
             action,
         };
         store::edit(&self.store, edit, app_context);
@@ -191,12 +206,9 @@ impl Customize {
 
         match popup {
             Some(OpenPopup::ChordKey) => {
-                let bind = self
-                    .store
-                    .read(context)
-                    .bind_for(target.key_id, target.layer);
-                let mut keys = match bind {
-                    Some(BindAction::Key { keys }) => keys,
+                let state = self.store.read(context);
+                let mut keys = match state.bind_of(target.control, target.layer) {
+                    Some(BindAction::Key { keys }) => keys.clone(),
                     _ => Vec::new(),
                 };
                 keys.push(key);
@@ -220,9 +232,8 @@ impl Customize {
         }
 
         let bind = selected.as_ref().and_then(|target| {
-            self.store
-                .read(context)
-                .bind_for(target.key_id, target.layer)
+            let state = self.store.read(context);
+            state.bind_of(target.control, target.layer).cloned()
         });
         let kind = self
             .pending_kind
@@ -232,7 +243,7 @@ impl Customize {
             _ => Vec::new(),
         };
         let draft = selected
-            .filter(|target| kind == BindKind::Launch && target.key_id.is_bindable())
+            .filter(|_| kind == BindKind::Launch)
             .map(|target| LaunchDraft { target, stored });
         if draft == self.launch_draft {
             return;
@@ -247,77 +258,77 @@ impl Customize {
         self.launch_draft = draft;
     }
 
-    fn select_handler(&self) -> SelectHandler {
-        let store = self.store.clone();
-        Rc::new(move |key_id, layer, _, app_context| {
-            store.update(app_context, |state, context| {
-                let already_selected =
-                    state.selected_key == Some(key_id) && state.edit_layer == layer;
-                if already_selected {
-                    state.selected_key = None;
-                } else {
-                    state.selected_key = Some(key_id);
-                    state.edit_layer = layer;
-                }
-                context.notify();
+    /// Opens the part in the panel, or closes it.
+    fn choose(&mut self, part: PartId, context: &mut Context<Self>) {
+        self.store.update(context, |state, context| {
+            let view = state.view_mut(self.device);
+            view.selected = (view.selected != Some(part)).then_some(part);
+            context.notify();
+        });
+        if let PartId::Control(control) = part
+            && let Some(plate) = naga::plate_of(control)
+        {
+            self.plate = Some(plate);
+        }
+        context.notify();
+    }
+
+    fn show_layer(&mut self, layer: Layer, context: &mut Context<Self>) {
+        self.store.update(context, |state, context| {
+            state.edit_layer = layer;
+            context.notify();
+        });
+    }
+
+    fn pointer_handler(&self, context: &Context<Self>) -> PointerHandler {
+        let view = context.entity().downgrade();
+        Rc::new(move |pointer, _, app_context| {
+            if pointer.phase != PointerPhase::Pressed {
+                return;
+            }
+            let _ = view.update(app_context, |customize, context| match pointer.part {
+                PartId::AxisMode => customize.toggle_axis_mode(context),
+                part => customize.choose(part, context),
             });
         })
     }
 
-    fn axis_mode_handler(&self) -> AxisModeHandler {
-        let store = self.store.clone();
-        Rc::new(move |mode, _, app_context| {
-            let profile = store.update(app_context, |state, context| {
-                // Four-way mode hides the diagonal caps, a selected one included.
-                if mode == ThumbAxisMode::Four
-                    && matches!(state.selected_key, Some(KeyId::Thumb(direction)) if direction.is_diagonal())
-                {
-                    state.selected_key = None;
-                }
-                context.notify();
-                state.opened_profile.clone()
-            });
-            store::edit(
-                &store,
-                Edit::SetThumbAxisMode { profile, mode },
-                app_context,
-            );
-        })
-    }
-
-    fn board(&self, layer: Layer, app_context: &App) -> Div {
-        let state = self.store.read(app_context);
-        let (label, lamp_color, text_color) = match layer {
-            Layer::Base => ("BASE", palette::rust(), palette::mute()),
-            Layer::Hypershift => ("HYPERSHIFT", palette::amber(), palette::amber()),
+    fn layer_switch(&self, opened: Layer, context: &Context<Self>) -> Div {
+        let option = |layer: Layer| {
+            let (label, lamp, ink) = match layer {
+                Layer::Base => ("BASE", palette::rust(), palette::ink()),
+                Layer::Hypershift => ("HYPERSHIFT", palette::amber(), palette::amber()),
+            };
+            let is_open = layer == opened;
+            row()
+                .id(label)
+                .gap(scaled(7.))
+                .h(scaled(26.))
+                .px(scaled(12.))
+                .control_corners()
+                .monospace()
+                .text_scaled(10.5)
+                .font_weight(FontWeight::BOLD)
+                .text_color(if is_open { ink } else { palette::mute() })
+                .cursor_pointer()
+                .on_click(context.callback(move |customize: &mut Self, _, context| {
+                    customize.show_layer(layer, context);
+                }))
+                .child(status_led(Some(lamp)).opacity(if is_open { 1. } else { 0.35 }))
+                .child(label)
+                .map(|option| match is_open {
+                    true => option.bg(palette::panel_2()),
+                    false => option.hover(|style| style.text_color(palette::ink())),
+                })
         };
-        let heading = row()
-            .justify_center()
-            .gap(scaled(8.))
-            .monospace()
-            .text_scaled(10.)
-            .font_weight(FontWeight::BOLD)
-            .text_color(text_color)
-            .child(div().size(scaled(7.)).rounded_full().bg(lamp_color))
-            .child(label);
-
-        let binds = state.profile().layer(layer).clone();
-        let keypad = Keypad::new(KeypadMode::Binds(binds), layer)
-            .thumb_axis_mode(state.profile().thumb_axis_mode)
-            .selected(state.selected_key.filter(|_| state.edit_layer == layer))
-            .on_select(self.select_handler())
-            .on_axis_mode(self.axis_mode_handler());
-
-        column()
-            .gap(scaled(12.))
-            .when(layer == Layer::Hypershift, |board| {
-                board
-                    .pt(scaled(22.))
-                    .border_t_1()
-                    .border_color(palette::line_soft())
-            })
-            .child(heading)
-            .child(keypad)
+        row()
+            .gap(scaled(2.))
+            .p(scaled(2.))
+            .control_corners()
+            .bg(palette::chassis())
+            .outlined(palette::line())
+            .child(option(Layer::Base))
+            .child(option(Layer::Hypershift))
     }
 }
 
@@ -325,40 +336,26 @@ impl Render for Customize {
     fn render(&mut self, window: &mut Window, context: &mut Context<Self>) -> impl IntoElement {
         self.follow_selection(window, context);
 
-        let stage = bench_stage().child(
-            column()
-                .gap(scaled(26.))
-                .child(self.board(Layer::Base, context))
-                .child(self.board(Layer::Hypershift, context)),
-        );
+        let state = self.store.read(context);
+        let on_pointer = self.pointer_handler(context);
+        let board = match self.device {
+            RemappedDevice::Tartarus => tartarus::board(state, on_pointer),
+            RemappedDevice::Naga => self.naga_board(state, on_pointer, context),
+        };
+        let outline = match state.edit_layer {
+            Layer::Base => palette::line_soft(),
+            Layer::Hypershift => palette::amber_line(),
+        };
+        let switch: AnyElement = self
+            .layer_switch(state.edit_layer, context)
+            .into_any_element();
 
-        screen_frame(
-            "Click any input to remap it. The Hypershift keypad below edits the secondary layer \
-             held under your thumb.",
+        page(
+            bench("customize-bench", outline, Some(switch), board),
+            self.inspector(state, context),
         )
-        .child(
-            div()
-                .flex()
-                .flex_1()
-                .min_h_0()
-                .gap(scaled(22.))
-                .child(
-                    div()
-                        .id("customize-stage")
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_y_scroll()
-                        .child(stage),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .w(scaled(INSPECTOR_WIDTH))
-                        .child(self.inspector(context)),
-                ),
-        )
-        .when(self.open_popup.is_some(), |screen| {
-            screen.child(floating(
+        .when(self.open_popup.is_some(), |page| {
+            page.child(floating(
                 PopupLayer::Dismiss,
                 dismiss_layer(
                     "customize-dismiss",

@@ -11,9 +11,7 @@ use crate::theme::{palette, scaled};
 #[derive(Clone, Copy)]
 pub enum PopupLayer {
     Dismiss,
-    Drawer,
     Menu,
-    Editor,
 }
 
 /// Paints `content` after the rest of the window while its layout stays in place, so

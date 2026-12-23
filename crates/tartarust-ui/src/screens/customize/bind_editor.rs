@@ -2,36 +2,37 @@ use gpui::prelude::*;
 use gpui::{AnyElement, Context, Div, FontWeight, SharedString, Stateful, div};
 use gpui_component::input::Input;
 
-use tartarust_ipc::OutputKey;
+use tartarust_ipc::{ControlId, OutputKey};
 
 use super::{BindKind, Customize, EditTarget, OpenPopup, launch_command};
+use crate::drawing::PartId;
 use crate::elements::{
-    Button, ChoiceGrid, InstrumentStyle, PopupLayer, ViewCallback, caption, card, column, divider,
-    empty_panel, field_value, floating, labeled_field, option_list, option_row, remove_button, row,
+    Button, ChoiceGrid, InstrumentStyle, PopupLayer, ViewCallback, card, divider, empty_panel,
+    floating, option_list, option_row, remove_button, row, spacer, status_led,
 };
 use crate::key_picker::{anchored_key_picker, key_trigger, picker_trigger};
-use crate::model::{BindAction, KeyId, Layer, bind_label, key_label};
+use crate::model::{
+    AppState, BindAction, Layer, LegendTone, bind_label, control_name, factory_legend, key_label,
+};
 use crate::theme::{palette, scaled};
 
 impl Customize {
-    pub(super) fn inspector(&self, context: &Context<Self>) -> Div {
+    /// What the selected control does.
+    pub(super) fn inspector(&self, state: &AppState, context: &Context<Self>) -> Div {
+        if state.view(self.device).selected == Some(PartId::Wheel) {
+            return card()
+                .child(row().child(key_plate("▲ ▼")))
+                .child(hint("The wheel can't be remapped yet."));
+        }
         match self.selected_target(context) {
-            None => empty_panel("⌖").child("Select a key to edit its binding"),
-            Some(target) if !target.key_id.is_bindable() => wheel_notice(target.key_id),
-            Some(target) => self.bind_editor(&target, context),
+            None => empty_panel("Select a key"),
+            Some(target) => self.bind_editor(state, &target, context),
         }
     }
 
-    fn bind_editor(&self, target: &EditTarget, context: &Context<Self>) -> Div {
-        let state = self.store.read(context);
-        let bind = state.bind_for(target.key_id, target.layer);
-        let (other_layer, other_layer_label) = match target.layer {
-            Layer::Base => (Layer::Hypershift, "On Hypershift"),
-            Layer::Hypershift => (Layer::Base, "On Base layer"),
-        };
-        let other_bind = bind_label(state.bind_for(target.key_id, other_layer).as_ref());
-
-        let current_kind = BindKind::from_bind(bind.as_ref());
+    fn bind_editor(&self, state: &AppState, target: &EditTarget, context: &Context<Self>) -> Div {
+        let bind = state.bind_of(target.control, target.layer);
+        let current_kind = BindKind::from_bind(bind);
         let kind = self.pending_kind.unwrap_or(current_kind);
         let kinds = ChoiceGrid::new(
             "bind-kind",
@@ -40,35 +41,67 @@ impl Customize {
             context.listener(move |customize, kind: &BindKind, _, context| {
                 customize.choose_kind(*kind, current_kind, context);
             }),
-        );
+        )
+        .weight(FontWeight::MEDIUM);
 
         card()
-            .child(bind_summary(target.key_id, bind.as_ref()))
-            .child(labeled_field("Bind type", kinds))
-            .child(labeled_field(
-                kind.value_label(),
-                self.value_editor(kind, bind.as_ref(), context),
-            ))
+            .child(summary(state, target))
+            .child(kinds)
+            .children(self.value_editor(kind, bind, context))
             .child(divider())
-            .child(Button::ghost("bind-reset", "Reset to default").on_click(
-                context.callback(|customize: &mut Self, _, context| {
-                    customize.commit_bind(None, context)
-                }),
-            ))
-            .child(divider())
-            .child(labeled_field(
-                other_layer_label,
-                field_value(other_bind, palette::ink()),
-            ))
+            .child(
+                row()
+                    .child(self.other_layer(state, target, context))
+                    .child(spacer())
+                    .when(bind.is_some(), |footer| {
+                        footer.child(Button::quiet("bind-reset", "Reset").on_click(
+                            context.callback(|customize: &mut Self, _, context| {
+                                customize.commit_bind(None, context);
+                            }),
+                        ))
+                    }),
+            )
     }
 
+    /// What the control does on the layer that is not shown. A click shows it.
+    fn other_layer(
+        &self,
+        state: &AppState,
+        target: &EditTarget,
+        context: &Context<Self>,
+    ) -> Stateful<Div> {
+        let (layer, lamp) = match target.layer {
+            Layer::Base => (Layer::Hypershift, palette::amber()),
+            Layer::Hypershift => (Layer::Base, palette::rust()),
+        };
+        let label = match (state.bind_of(target.control, layer), layer) {
+            (Some(action), _) => bind_label(action),
+            (None, Layer::Hypershift) => "Same as Base".into(),
+            (None, Layer::Base) => usual_work(target.control),
+        };
+        row()
+            .id("other-layer")
+            .min_w_0()
+            .gap(scaled(8.))
+            .monospace()
+            .text_color(palette::dim())
+            .hover(|style| style.text_color(palette::ink()))
+            .cursor_pointer()
+            .on_click(context.callback(move |customize: &mut Self, _, context| {
+                customize.show_layer(layer, context);
+            }))
+            .child(status_led(Some(lamp)))
+            .child(div().truncate().child(label))
+    }
+
+    /// `None` for kinds that need no value.
     fn value_editor(
         &self,
         kind: BindKind,
         bind: Option<&BindAction>,
         context: &Context<Self>,
-    ) -> AnyElement {
-        match kind {
+    ) -> Option<AnyElement> {
+        Some(match kind {
             BindKind::Keyboard => {
                 let keys = match bind {
                     Some(BindAction::Key { keys }) => keys.as_slice(),
@@ -99,8 +132,8 @@ impl Customize {
                 NameChoice {
                     names,
                     current,
-                    placeholder: "Choose a macro…",
-                    nothing_available: "No macros yet — create one on the Macros screen.",
+                    placeholder: "Choose a macro",
+                    nothing_available: "No macros yet",
                     to_action: |name| BindAction::Macro { name: name.into() },
                 }
                 .render(self, context)
@@ -111,46 +144,32 @@ impl Customize {
                     Some(BindAction::SwitchProfile { name }) => Some(name.as_str()),
                     _ => None,
                 };
-                let names = self
-                    .store
-                    .read(context)
-                    .config
-                    .tartarus
-                    .profiles
-                    .keys()
-                    .map(ToString::to_string)
-                    .collect();
+                let profiles = self.store.read(context).profiles(self.device);
+                let names = profiles.into_iter().map(|(name, _)| name.to_string());
+                let names = names.collect();
                 NameChoice {
                     names,
                     current,
-                    placeholder: "Choose a profile…",
-                    nothing_available: "No profiles available.",
+                    placeholder: "Choose a profile",
+                    nothing_available: "No profiles yet",
                     to_action: |name| BindAction::SwitchProfile { name: name.into() },
                 }
                 .render(self, context)
                 .into_any_element()
             }
-            BindKind::Launch => column()
-                .child(div().w_full().child(Input::new(&self.launch_input)))
-                .child(
-                    explanation(
-                        match launch_command::parse(&self.launch_input.read(context).value()) {
-                            Some(_) => {
-                                "The program and its arguments. Quote an argument that contains spaces."
-                            }
-                            None => "A quote is not closed, so the command is not saved.",
-                        },
-                    )
-                    .mt(scaled(7.)),
-                )
-                .into_any_element(),
-            BindKind::Hypershift => {
-                explanation("Holds the secondary layer while pressed.").into_any_element()
+            BindKind::Launch => {
+                let text = self.launch_input.read(context).value();
+                let is_open_quote = launch_command::parse(&text).is_none();
+                div()
+                    .child(Input::new(&self.launch_input))
+                    .when(is_open_quote, |editor| {
+                        let warning = hint("A quote is not closed, so this is not saved.");
+                        editor.child(warning.mt(scaled(7.)).text_color(palette::amber()))
+                    })
+                    .into_any_element()
             }
-            BindKind::Disable => {
-                explanation("Key is consumed and emits nothing.").into_any_element()
-            }
-        }
+            BindKind::Hypershift | BindKind::Disable => return None,
+        })
     }
 
     fn mouse_editor(&self, button: Option<OutputKey>, context: &Context<Self>) -> Div {
@@ -217,7 +236,7 @@ struct NameChoice<'bind> {
 impl NameChoice<'_> {
     fn render(self, customize: &Customize, context: &Context<Customize>) -> Div {
         if self.names.is_empty() {
-            return explanation(self.nothing_available);
+            return hint(self.nothing_available);
         }
 
         let label: SharedString = self.current.unwrap_or(self.placeholder).to_string().into();
@@ -230,8 +249,7 @@ impl NameChoice<'_> {
         )
         .when(self.current.is_none(), |trigger| {
             trigger.text_color(palette::dim())
-        })
-        .child(div().text_scaled(9.).text_color(palette::dim()).child("▾"));
+        });
 
         let to_action = self.to_action;
         let options = self.names.into_iter().enumerate().map(|(index, name)| {
@@ -262,50 +280,55 @@ impl NameChoice<'_> {
     }
 }
 
-fn wheel_notice(key_id: KeyId) -> Div {
-    card()
-        .child(
-            row()
-                .justify_between()
-                .child(caption("Binding"))
-                .child(caption(key_id.legend()).text_color(palette::rust())),
-        )
-        .child(
-            empty_panel("⟳")
-                .child("The scroll wheel reports a relative axis, not a key —")
-                .child("remapping it is pending analog/axis support."),
-        )
+fn hint(text: &'static str) -> Div {
+    div().text_color(palette::dim()).child(text)
 }
 
-fn explanation(text: &'static str) -> Div {
-    field_value(text, palette::mute())
+/// What a control does without any bind.
+fn usual_work(control: ControlId) -> String {
+    match factory_legend(control) {
+        legend if legend.is_empty() => "Default".into(),
+        legend => legend,
+    }
 }
 
-fn bind_summary(key_id: KeyId, bind: Option<&BindAction>) -> Div {
+fn summary(state: &AppState, target: &EditTarget) -> Div {
+    let legend = state.legend(target.control, target.layer);
+    let (color, weight) = match (legend.tone, target.layer) {
+        (LegendTone::Default, _) => (palette::dim(), FontWeight::MEDIUM),
+        (_, Layer::Base) => (palette::rust(), FontWeight::SEMIBOLD),
+        (_, Layer::Hypershift) => (palette::amber(), FontWeight::SEMIBOLD),
+    };
+    let text = match legend.text.is_empty() {
+        true => usual_work(target.control),
+        false => legend.text,
+    };
     row()
-        .flex_wrap()
         .gap(scaled(10.))
-        .child(
-            key_plate()
-                .padded(12., 4.)
-                .text_scaled(15.)
-                .font_weight(FontWeight::BOLD)
-                .child(key_id.legend()),
-        )
+        .min_h(scaled(32.))
+        .child(key_plate(control_name(target.control).to_uppercase()))
         .child(
             div()
-                .text_scaled(14.)
-                .text_color(palette::mute())
-                .child("→"),
-        )
-        .child(
-            field_value(bind_label(bind), palette::rust())
+                .min_w_0()
+                .truncate()
+                .monospace()
                 .text_scaled(13.5)
-                .font_weight(FontWeight::SEMIBOLD),
+                .font_weight(weight)
+                .text_color(color)
+                .child(text),
         )
 }
 
-fn key_plate() -> Div {
+fn key_plate(name: impl Into<SharedString>) -> Div {
+    key_face()
+        .flex_none()
+        .padded(11., 3.5)
+        .text_scaled(15.)
+        .font_weight(FontWeight::BOLD)
+        .child(name.into())
+}
+
+fn key_face() -> Div {
     div()
         .control_corners()
         .bg(palette::vertical_gradient(
@@ -318,7 +341,7 @@ fn key_plate() -> Div {
 }
 
 fn key_pill(key: OutputKey) -> Div {
-    key_plate()
+    key_face()
         .flex()
         .items_center()
         .gap(scaled(7.))

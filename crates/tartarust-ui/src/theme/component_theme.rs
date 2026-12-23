@@ -1,7 +1,14 @@
 use gpui::{App, rgba};
 use gpui_component::theme::{Theme, ThemeMode};
 
-use super::palette;
+use super::{palette, scaled};
+
+/// The components measure in this, and write text at 0.875 of it.
+const FONT_SIZE: f32 = 14.0;
+
+pub fn follow_scale(app_context: &mut App) {
+    Theme::update(app_context, |theme| theme.font_size = scaled(FONT_SIZE));
+}
 
 pub fn apply(app_context: &mut App) {
     // `Theme::change` re-applies the built-in colours, so it has to come first.

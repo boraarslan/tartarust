@@ -21,14 +21,6 @@ pub fn depth_text(pressure: u8) -> String {
     format!("{:.2}", to_millimetres(pressure))
 }
 
-pub fn range_text(range: &RangeInclusive<u8>) -> String {
-    format!(
-        "{}–{} mm",
-        depth_text(*range.start()),
-        depth_text(*range.end())
-    )
-}
-
 /// `None` unless the text is a depth inside the range.
 ///
 /// Compared in millimetres, because the conversion to a byte saturates: a typed 40 would
@@ -55,7 +47,6 @@ mod tests {
         assert_eq!(depth_text(0x60), "1.51");
         assert_eq!(depth_text(148), "2.32");
         assert_eq!(depth_text(255), "4.00");
-        assert_eq!(range_text(&(0..=254)), "0.00–3.98 mm");
     }
 
     #[test]

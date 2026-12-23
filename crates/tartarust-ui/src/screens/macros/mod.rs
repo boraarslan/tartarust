@@ -9,12 +9,12 @@ use tartarust_ipc::{Edit, MacroName, OutputKey};
 
 use crate::elements::{
     Button, InstrumentStyle, PopupLayer, ViewCallback, card, column, dismiss_layer, divider,
-    floating, mono_note, remove_button, row, screen_frame, titled_card,
+    empty_panel, floating, page_frame, remove_button, row, spacer,
 };
-use crate::key_picker::{KeyPicker, KeyPickerEvent, anchored_key_picker, picker_trigger};
+use crate::key_picker::{KeyPicker, KeyPickerEvent, anchored_key_picker};
 use crate::model::{AppState, MAX_MACRO_DELAY_MS, Macro, MacroStep, unique_name};
 use crate::store;
-use crate::theme::{palette, sans_font, scaled};
+use crate::theme::{palette, scaled};
 
 const NEW_DELAY_MILLISECONDS: u64 = 50;
 
@@ -125,7 +125,8 @@ impl Macros {
 
     fn commit_name(&mut self, window: &mut Window, context: &mut Context<Self>) {
         let new_name = MacroName::from(self.name_input.read(context).value().trim());
-        if new_name == self.draft_name {
+        let is_gone = self.store.read(context).open_macro().is_none();
+        if is_gone || new_name == self.draft_name {
             return;
         }
         let rename = Edit::RenameMacro {
@@ -264,18 +265,15 @@ impl Macros {
         });
     }
 
-    /// The last macro stays, so the editor always has one to show.
     fn delete_macro(&mut self, name: MacroName, window: &mut Window, context: &mut Context<Self>) {
         self.commit_drafts(window, context);
-        if self.store.read(context).config.macros.len() > 1 {
-            store::edit(&self.store, Edit::DeleteMacro { name }, context);
-        }
+        store::edit(&self.store, Edit::DeleteMacro { name }, context);
     }
 
     fn create_macro(&mut self, window: &mut Window, context: &mut Context<Self>) {
         self.commit_drafts(window, context);
         let existing = &self.store.read(context).config.macros;
-        let name: MacroName = unique_name("New Macro", |name| existing.contains_key(name)).into();
+        let name: MacroName = unique_name("Macro", |name| existing.contains_key(name)).into();
         let create = Edit::SetMacro {
             name: name.clone(),
             steps: Vec::new(),
@@ -313,29 +311,21 @@ impl Macros {
         });
     }
 
-    fn macro_list(&self, context: &Context<Self>) -> Div {
-        let state = self.store.read(context);
+    fn macro_list(&self, state: &AppState, context: &Context<Self>) -> Div {
         let open_name = state.open_macro().map(|(name, _)| name);
-        let rows = state
-            .config
-            .macros
-            .iter()
-            .enumerate()
-            .map(|(index, (name, listed))| {
-                self.macro_row(index, name, listed, open_name == Some(name), context)
-            });
-
-        titled_card("Macros")
+        let macros = state.config.macros.iter().enumerate();
+        let rows = macros.map(|(index, (name, listed))| {
+            self.macro_row(index, name, listed, open_name == Some(name), context)
+        });
+        card()
             .flex_none()
             .w(scaled(230.))
-            .child(if state.config.macros.is_empty() {
-                placeholder("No macros yet.")
-            } else {
-                column().gap(scaled(6.)).children(rows)
+            .when(!state.config.macros.is_empty(), |list| {
+                list.child(column().gap(scaled(6.)).children(rows))
             })
-            .child(divider())
             .child(
                 Button::primary("macro-new", "New macro")
+                    .text_center()
                     .on_click(context.callback(Self::create_macro)),
             )
     }
@@ -351,8 +341,10 @@ impl Macros {
         let (opened_name, deleted_name) = (name.clone(), name.clone());
         let macro_row = row()
             .id(("macro-row", index))
-            .gap(scaled(12.))
-            .padded(13., 12.)
+            .gap(scaled(8.))
+            .h(scaled(38.))
+            .pl(scaled(12.))
+            .pr(scaled(10.))
             .control_corners()
             .cursor_pointer()
             .on_click(context.callback(move |macros: &mut Self, window, context| {
@@ -362,18 +354,19 @@ impl Macros {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .child(
-                        div()
-                            .text_scaled(13.)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(palette::ink())
-                            .truncate()
-                            .child(name.to_string()),
-                    )
-                    .child(mono_note(step_count(listed)).pt(scaled(2.))),
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .truncate()
+                    .child(name.to_string()),
             )
             .child(
-                remove_button(("macro-row-remove", index), "✕", 15.).on_click(context.callback(
+                div()
+                    .monospace()
+                    .text_scaled(10.5)
+                    .text_color(palette::mute())
+                    .child(listed.steps.len().to_string()),
+            )
+            .child(
+                remove_button(("macro-row-remove", index), "×", 17.).on_click(context.callback(
                     move |macros: &mut Self, window, context| {
                         macros.delete_macro(deleted_name.clone(), window, context);
                     },
@@ -386,89 +379,58 @@ impl Macros {
             macro_row
                 .bg(palette::panel_0())
                 .outlined(palette::line_soft())
-                .hover(|style| style.bg(palette::panel_1()).border_color(palette::line()))
+                .hover(|style| style.border_color(palette::line()))
         }
     }
 
-    fn editor(&self, context: &Context<Self>) -> Div {
-        let state = self.store.read(context);
+    fn editor(&self, state: &AppState, context: &Context<Self>) -> Div {
         let Some((_, open)) = state.open_macro() else {
-            return titled_card("Editor").child(placeholder(
-                "Select a macro from the list, or create a new one.",
-            ));
+            return empty_panel("Create a macro");
         };
-        let steps = if open.steps.is_empty() {
-            placeholder(
-                "No steps yet — use + Tap, + Key down/up, or + Delay to build the sequence.",
-            )
-        } else {
-            row().flex_wrap().gap(scaled(8.)).children(
-                open.steps
-                    .iter()
-                    .enumerate()
-                    .map(|(index, step)| self.step_chip(index, step, context)),
-            )
-        };
-        card()
-            .child(self.title_row(open))
-            .child(self.toolbar(context))
-            .child(divider())
-            .child(steps)
-    }
-
-    fn title_row(&self, open: &Macro) -> Div {
-        row()
-            .justify_between()
-            .gap(scaled(10.))
-            .monospace()
-            .text_scaled(10.)
+        let title = div()
+            .control_corners()
+            .outlined(transparent_black().into())
+            .hover(|style| style.border_color(palette::line_soft()))
+            .font_weight(FontWeight::SEMIBOLD)
             .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .control_corners()
-                    .outlined(transparent_black().into())
-                    .hover(|style| style.border_color(palette::line_soft()))
-                    .font_family(sans_font())
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(palette::ink())
-                    .child(
-                        Input::new(&self.name_input)
-                            .appearance(false)
-                            .text_scaled(13.5),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .text_color(palette::rust())
-                    .child(step_count(open)),
-            )
-    }
-
-    fn toolbar(&self, context: &Context<Self>) -> Div {
+                Input::new(&self.name_input)
+                    .appearance(false)
+                    .text_scaled(14.),
+            );
         let key_buttons = [
             (PickTarget::AddTap, "+ Tap"),
             (PickTarget::AddPress, "+ Key down"),
             (PickTarget::AddRelease, "+ Key up"),
         ];
-        row()
-            .gap(scaled(10.))
-            .padded(12., 9.)
-            .control_corners()
-            .bg(palette::panel_0())
-            .outlined(palette::line_soft())
+        let toolbar = row()
+            .gap(scaled(9.))
             .children(
                 key_buttons.map(|(target, label)| self.add_key_button(target, label, context)),
             )
             .child(
-                Button::ghost("macro-add-delay", "+ Delay")
+                Button::quiet("macro-add-delay", "+ Delay")
                     .on_click(context.callback(Self::add_delay)),
             )
-            .child(
-                Button::danger("macro-clear", "Clear")
-                    .on_click(context.callback(Self::clear_steps)),
-            )
+            .child(spacer())
+            .when(!open.steps.is_empty(), |toolbar| {
+                toolbar.child(
+                    Button::danger("macro-clear", "Clear")
+                        .on_click(context.callback(Self::clear_steps)),
+                )
+            });
+
+        let steps = open.steps.iter().enumerate();
+        let steps: Vec<AnyElement> = steps
+            .map(|(index, step)| self.step_chip(index, step, context))
+            .collect();
+        card()
+            .child(title)
+            .child(toolbar)
+            .when(!steps.is_empty(), |editor| {
+                editor
+                    .child(divider())
+                    .child(row().flex_wrap().gap(scaled(7.)).children(steps))
+            })
     }
 
     fn add_key_button(
@@ -477,23 +439,27 @@ impl Macros {
         label: &'static str,
         context: &Context<Self>,
     ) -> Div {
+        let is_open = self.pick_target == Some(target);
         div()
             .relative()
             .flex_none()
-            .w(scaled(124.))
-            .child(picker_trigger(
-                label,
-                label,
-                context.callback(move |macros: &mut Self, window, context| {
-                    macros.open_picker(target, window, context);
-                }),
-            ))
+            .child(
+                Button::quiet(label, label)
+                    .when(is_open, |button| {
+                        button
+                            .border_color(palette::rust())
+                            .text_color(palette::ink())
+                    })
+                    .on_click(context.callback(move |macros: &mut Self, window, context| {
+                        macros.open_picker(target, window, context);
+                    })),
+            )
             .children(self.picker_panel(target))
     }
 
     fn picker_panel(&self, target: PickTarget) -> Option<AnyElement> {
         (self.pick_target == Some(target))
-            .then(|| anchored_key_picker(&self.picker, 38.).into_any_element())
+            .then(|| anchored_key_picker(&self.picker, 34.).into_any_element())
     }
 }
 
@@ -509,31 +475,16 @@ fn open_macro_name(store: &Entity<AppState>, app_context: &App) -> MacroName {
         .unwrap_or_default()
 }
 
-fn step_count(listed: &Macro) -> String {
-    format!("{} steps", listed.steps.len())
-}
-
-fn placeholder(text: &'static str) -> Div {
-    mono_note(text).padded(2., 8.)
-}
-
 impl Render for Macros {
     fn render(&mut self, _window: &mut Window, context: &mut Context<Self>) -> impl IntoElement {
-        screen_frame("Create and edit keystroke sequences that can be bound to any key.")
-            .child(
-                div()
-                    .id("macros-body")
-                    .flex()
-                    .flex_1()
-                    .min_h_0()
-                    .items_start()
-                    .gap(scaled(22.))
-                    .overflow_y_scroll()
-                    .child(self.macro_list(context))
-                    .child(self.editor(context).flex_1().min_w_0()),
-            )
-            .when(self.pick_target.is_some(), |screen| {
-                screen.child(floating(
+        let state = self.store.read(context);
+        page_frame()
+            .id("macros-page")
+            .overflow_y_scroll()
+            .child(self.macro_list(state, context))
+            .child(self.editor(state, context).flex_1().min_w_0())
+            .when(self.pick_target.is_some(), |page| {
+                page.child(floating(
                     PopupLayer::Dismiss,
                     dismiss_layer(
                         "macros-dismiss",

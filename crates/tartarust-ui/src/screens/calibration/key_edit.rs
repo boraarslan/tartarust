@@ -1,7 +1,6 @@
-use tartarust_ipc::{
-    DEFAULT_ACTUATION_POINT, DEFAULT_RELEASE_POINT, GridKey, KeyActuation, KeyCode, OutputKey,
-    SecondStep,
-};
+use tartarust_ipc::{KeyActuation, KeyCode, OutputKey, SecondStep};
+
+use super::threshold::Threshold;
 
 pub const DEFAULT_SECOND_POINT: u8 = 0xC0;
 const DEFAULT_SECOND_KEY: OutputKey = OutputKey::new(KeyCode::KEY_LEFTSHIFT);
@@ -9,10 +8,9 @@ const DEFAULT_SECOND_KEY: OutputKey = OutputKey::new(KeyCode::KEY_LEFTSHIFT);
 /// Leaves room for a second step, which has to be strictly deeper.
 pub const DEEPEST_FIRST_STEP: u8 = 254;
 
-/// The settings of one key while its editor is open. Keeps release < actuation < second
+/// The settings of one key while they change. Keeps release < actuation < second
 /// step, which the daemon insists on.
 pub struct KeyEdit {
-    pub key: GridKey,
     pub actuation: u8,
     pub release: u8,
     pub second_step: bool,
@@ -21,10 +19,9 @@ pub struct KeyEdit {
 }
 
 impl KeyEdit {
-    pub fn new(key: GridKey, settings: KeyActuation) -> Self {
+    pub fn new(settings: KeyActuation) -> Self {
         let second_step = settings.second_step;
         Self {
-            key,
             actuation: settings.actuation_point,
             release: settings.release_point,
             second_step: second_step.is_some(),
@@ -56,10 +53,12 @@ impl KeyEdit {
         }
     }
 
-    pub fn reset(&mut self) {
-        self.actuation = DEFAULT_ACTUATION_POINT;
-        self.release = DEFAULT_RELEASE_POINT;
-        self.second_step = false;
+    pub fn threshold(&self, threshold: Threshold) -> u8 {
+        match threshold {
+            Threshold::Actuation => self.actuation,
+            Threshold::Release => self.release,
+            Threshold::SecondActuation => self.second_point,
+        }
     }
 
     /// The settings that this edit stands for.
@@ -77,7 +76,7 @@ impl KeyEdit {
 }
 
 /// Moves whatever breaks the order release < actuation < second step.
-pub fn ordered(actuation: u8, release: u8, second_step: Option<SecondStep>) -> KeyActuation {
+fn ordered(actuation: u8, release: u8, second_step: Option<SecondStep>) -> KeyActuation {
     let actuation_point = match second_step {
         Some(_) => actuation.min(DEEPEST_FIRST_STEP),
         None => actuation,
@@ -105,7 +104,7 @@ mod tests {
             second_step,
             ..KeyActuation::default()
         };
-        let edit = KeyEdit::new(GridKey::at(3).unwrap(), settings);
+        let edit = KeyEdit::new(settings);
         assert_eq!(edit.settings(), settings, "nothing has changed yet");
         edit
     }

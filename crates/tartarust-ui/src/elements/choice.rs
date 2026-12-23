@@ -14,7 +14,7 @@ const CHOICE_GRID_COLUMNS: usize = 2;
 pub struct ChoiceGrid<Value: Copy + PartialEq + 'static> {
     id_prefix: &'static str,
     choices: Vec<(Value, &'static str)>,
-    active: Value,
+    active: Option<Value>,
     weight: FontWeight,
     on_select: ChoiceHandler<Value>,
 }
@@ -24,6 +24,16 @@ impl<Value: Copy + PartialEq + 'static> ChoiceGrid<Value> {
         id_prefix: &'static str,
         choices: impl IntoIterator<Item = (Value, &'static str)>,
         active: Value,
+        on_select: impl Fn(&Value, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        Self::with_optional(id_prefix, choices, Some(active), on_select)
+    }
+
+    /// For a choice that nobody may have made yet.
+    pub fn with_optional(
+        id_prefix: &'static str,
+        choices: impl IntoIterator<Item = (Value, &'static str)>,
+        active: Option<Value>,
         on_select: impl Fn(&Value, &mut Window, &mut App) + 'static,
     ) -> Self {
         Self {
@@ -45,7 +55,8 @@ impl<Value: Copy + PartialEq + 'static> ChoiceGrid<Value> {
             .id((self.id_prefix, index))
             .flex_1()
             .centered()
-            .padded(10., 8.)
+            .px(scaled(10.))
+            .h(scaled(33.))
             .control_corners()
             .text_scaled(12.)
             .font_weight(self.weight)
@@ -53,7 +64,7 @@ impl<Value: Copy + PartialEq + 'static> ChoiceGrid<Value> {
             .on_click(select_handler(&self.on_select, value))
             .child(label);
 
-        if value == self.active {
+        if Some(value) == self.active {
             chip.outlined(palette::rust())
                 .bg(palette::rust_wash())
                 .text_color(palette::ink())
@@ -140,7 +151,11 @@ impl<Value: Copy + PartialEq + 'static> RenderOnce for SegmentedControl<Value> {
             .map(|(index, (value, label))| {
                 let segment = div()
                     .id((self.id_prefix, index))
-                    .padded(10., 4.)
+                    .flex_1()
+                    .centered()
+                    .h(scaled(24.))
+                    .px(scaled(7.))
+                    .whitespace_nowrap()
                     .rounded(scaled(CONTROL_RADIUS - 1.0))
                     .text_scaled(11.)
                     .cursor_pointer()
@@ -148,7 +163,11 @@ impl<Value: Copy + PartialEq + 'static> RenderOnce for SegmentedControl<Value> {
                     .child(label);
 
                 if value == self.active {
-                    segment.bg(palette::panel_2()).text_color(palette::ink())
+                    segment
+                        .bg(palette::panel_2())
+                        .text_color(palette::ink())
+                        .border_b_2()
+                        .border_color(palette::rust())
                 } else {
                     segment
                         .text_color(palette::dim())

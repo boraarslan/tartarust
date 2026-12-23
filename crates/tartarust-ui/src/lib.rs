@@ -2,9 +2,9 @@
 //! `scripts/headless-screenshot.sh`.
 
 mod desktop;
+mod drawing;
 mod elements;
 mod key_picker;
-mod keypad;
 mod model;
 mod screens;
 mod shell;

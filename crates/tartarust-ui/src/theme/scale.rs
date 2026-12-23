@@ -2,6 +2,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use gpui::{App, Pixels, px};
 
+use super::component_theme;
+
 const DEFAULT_SCALE: f32 = 1.5;
 const MIN_SCALE: f32 = 1.0;
 const MAX_SCALE: f32 = 2.25;
@@ -17,6 +19,7 @@ pub fn scale() -> f32 {
 pub fn set_scale(requested: f32, app_context: &mut App) {
     let clamped = requested.clamp(MIN_SCALE, MAX_SCALE);
     SCALE_BITS.store(clamped.to_bits(), Ordering::Relaxed);
+    component_theme::follow_scale(app_context);
     app_context.refresh_windows();
 }
 

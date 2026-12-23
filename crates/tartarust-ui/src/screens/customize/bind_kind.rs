@@ -48,18 +48,6 @@ impl BindKind {
         }
     }
 
-    pub fn value_label(self) -> &'static str {
-        match self {
-            BindKind::Keyboard => "Keys (chord)",
-            BindKind::Mouse => "Mouse button",
-            BindKind::Macro => "Macro",
-            BindKind::Launch => "Command",
-            BindKind::Profile => "Profile",
-            BindKind::Hypershift => "Hypershift",
-            BindKind::Disable => "Disabled",
-        }
-    }
-
     /// The whole bind, for kinds that need no value.
     pub fn complete_action(self) -> Option<BindAction> {
         match self {

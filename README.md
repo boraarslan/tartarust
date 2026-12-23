@@ -27,7 +27,7 @@ socket.
 - **Macros** — recorded key/button/delay sequences.
 - **Naga V3 Pro** — bind the 6 and 12 button side plates and eight more buttons, set
   its light, and see battery and side plate, over cable, dongle or Mouse Dock Pro.
-  Pointer, wheel and the main buttons stay with the desktop. CLI and config only so far.
+  Pointer, wheel and the main buttons stay with the desktop.
 - **Mouse Dock Pro** — its light, and pairing a mouse to it.
   The driver changes what the mouse and the dock do now, not what they have stored.
   DPI stages, polling rate and the like are stored in the mouse, and only by a save.
@@ -186,7 +186,12 @@ compositor and screenshotted with `grim`:
 ```sh
 cargo build --bin tartarust-ui
 ./scripts/headless-screenshot.sh ./target/debug/tartarust-ui   # -> screenshots/ui.png
+TARTARUST_SCREEN=naga-lighting ./scripts/headless-screenshot.sh ./target/debug/tartarust-ui
 ```
+
+`TARTARUST_SCREEN` is a device (`tartarus`, `naga`, `dock`) and one of its pages.
+`TARTARUST_LAYER=hypershift` opens the other layer. The approved design is in
+[`docs/design/v6-multi-device`](docs/design/v6-multi-device/README.md).
 
 Never run the UI binary bare. See
 [`docs/research/04-headless.md`](docs/research/04-headless.md).

@@ -1,52 +1,53 @@
+mod controls;
 mod key_catalog;
-mod keys;
 mod naming;
 mod sample;
 mod session;
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use tartarust_ipc::client::RequestWriter;
 pub use tartarust_ipc::model::{
-    BindAction, Effect, Layer, LightingState, MAX_MACRO_DELAY_MS, Macro, MacroStep, Profile, Rgb,
+    BindAction, Effect, Layer, MAX_MACRO_DELAY_MS, Macro, MacroStep, NagaProfile, Profile, Rgb,
     ThumbAxisMode, WaveDirection,
 };
-use tartarust_ipc::{Config, KeypadState, MacroName, Problem, ProfileName, Refusal, ServerMessage};
+use tartarust_ipc::{
+    Config, ControlId, DockState, KeypadState, MacroName, NagaPresence, NagaState, Problem,
+    ProfileName, Refusal, RemappedDevice, ServerMessage, StoredSetting, WindowClass,
+};
 
-pub use key_catalog::{SearchEntry, key_label, search_index, title_case_key};
-pub use keys::{GRID_KEY_COUNT, GRID_ROWS, KeyId, ThumbDirection, WheelDirection};
+pub use controls::{Legend, LegendTone, control_name, factory_legend};
+pub use key_catalog::{SearchEntry, key_label, search_index};
 pub use naming::unique_name;
 use sample::sample_state;
 use session::Session;
 pub use session::{Link, Reply};
 
-pub fn bind_label(action: Option<&BindAction>) -> String {
+use crate::drawing::PartId;
+
+pub fn bind_label(action: &BindAction) -> String {
     match action {
-        None | Some(BindAction::Passthrough) => "Default".into(),
-        Some(BindAction::Key { keys }) => keys
-            .iter()
-            .map(|key| key_label(*key))
-            .collect::<Vec<_>>()
-            .join(" + "),
-        Some(BindAction::MouseButton { button }) => key_label(*button),
-        Some(BindAction::Macro { name }) => name.to_string(),
-        Some(BindAction::SwitchProfile { name }) => name.to_string(),
-        Some(BindAction::LaunchProgram { command }) => command.first().cloned().unwrap_or_default(),
-        Some(BindAction::Hypershift) => "Hypershift".into(),
-        Some(BindAction::Disable) => "Disabled".into(),
+        BindAction::Passthrough => "Default".into(),
+        BindAction::Key { keys } => {
+            let keys: Vec<String> = keys.iter().map(|key| key_label(*key)).collect();
+            keys.join("+")
+        }
+        BindAction::MouseButton { button } => key_label(*button),
+        BindAction::Macro { name } => name.to_string(),
+        BindAction::SwitchProfile { name } => name.to_string(),
+        BindAction::LaunchProgram { command } => command.first().cloned().unwrap_or_default(),
+        BindAction::Hypershift => "Hypershift".into(),
+        BindAction::Disable => "Off".into(),
     }
 }
 
-/// What a cap does now, or empty when its printed legend already says so.
-pub fn cap_function(key_id: KeyId, action: Option<&BindAction>) -> String {
-    match (action, key_id) {
-        (Some(action), _) if *action != BindAction::Passthrough => bind_label(Some(action)),
-        (_, KeyId::Thumb(ThumbDirection::North)) => "↑".into(),
-        (_, KeyId::Thumb(ThumbDirection::East)) => "→".into(),
-        (_, KeyId::Thumb(ThumbDirection::South)) => "↓".into(),
-        (_, KeyId::Thumb(ThumbDirection::West)) => "←".into(),
-        _ => String::new(),
-    }
+/// What the screens show of one device.
+pub struct DeviceView {
+    /// The profile on the screens. The device can use another one.
+    pub opened_profile: ProfileName,
+    pub active_profile: ProfileName,
+    pub selected: Option<PartId>,
 }
 
 pub struct AppState {
@@ -61,21 +62,29 @@ pub struct AppState {
     // The daemon's state. The settings already contain the edits that it has not answered yet.
     pub daemon_build: Option<String>,
     pub keypad: KeypadState,
+    pub naga: NagaState,
+    pub dock: Option<DockState>,
     pub problems: Vec<Problem>,
-    pub active_profile: ProfileName,
     pub config: Config,
     pub unsaved: bool,
 
-    /// The profile on the screens. The keypad can use another one.
-    pub opened_profile: ProfileName,
+    keypad_view: DeviceView,
+    naga_view: DeviceView,
     pub edit_layer: Layer,
-    pub selected_key: Option<KeyId>,
     pub selected_macro: Option<MacroName>,
 }
 
 impl AppState {
     pub fn new() -> Self {
         let config = Config::default_single();
+        let view = |device| {
+            let profile = config.default_profile(device);
+            DeviceView {
+                opened_profile: profile.clone(),
+                active_profile: profile.clone(),
+                selected: None,
+            }
+        };
         Self {
             link: Link::Connecting,
             connection: None,
@@ -84,13 +93,19 @@ impl AppState {
             session: Session::default(),
             daemon_build: None,
             keypad: KeypadState::default(),
+            naga: NagaState {
+                active_profile: config.naga.default_profile.clone(),
+                presence: NagaPresence::Absent,
+                mouse: None,
+                waiting: Vec::new(),
+            },
+            dock: None,
             problems: Vec::new(),
-            active_profile: config.tartarus.default_profile.clone(),
-            opened_profile: config.tartarus.default_profile.clone(),
+            keypad_view: view(RemappedDevice::Tartarus),
+            naga_view: view(RemappedDevice::Naga),
             config,
             unsaved: false,
             edit_layer: Layer::Base,
-            selected_key: None,
             selected_macro: None,
         }
     }
@@ -102,12 +117,64 @@ impl AppState {
         state
     }
 
-    pub fn profile(&self) -> &Profile {
-        &self.config.tartarus.profiles[&self.opened_profile]
+    pub fn view(&self, device: RemappedDevice) -> &DeviceView {
+        match device {
+            RemappedDevice::Tartarus => &self.keypad_view,
+            RemappedDevice::Naga => &self.naga_view,
+        }
     }
 
-    pub fn bind_for(&self, key_id: KeyId, layer: Layer) -> Option<BindAction> {
-        self.profile().layer(layer).get(&key_id.control()?).cloned()
+    pub fn view_mut(&mut self, device: RemappedDevice) -> &mut DeviceView {
+        match device {
+            RemappedDevice::Tartarus => &mut self.keypad_view,
+            RemappedDevice::Naga => &mut self.naga_view,
+        }
+    }
+
+    /// The opened one of the keypad.
+    pub fn profile(&self) -> &Profile {
+        &self.config.tartarus.profiles[&self.keypad_view.opened_profile]
+    }
+
+    pub fn naga_profile(&self) -> &NagaProfile {
+        &self.config.naga.profiles[&self.naga_view.opened_profile]
+    }
+
+    /// Of the opened profile.
+    pub fn binds(&self, device: RemappedDevice, layer: Layer) -> &BTreeMap<ControlId, BindAction> {
+        match (device, layer) {
+            (RemappedDevice::Tartarus, _) => self.profile().layer(layer),
+            (RemappedDevice::Naga, Layer::Base) => &self.naga_profile().base,
+            (RemappedDevice::Naga, Layer::Hypershift) => &self.naga_profile().hypershift,
+        }
+    }
+
+    pub fn profiles(&self, device: RemappedDevice) -> Vec<(&ProfileName, Option<&WindowClass>)> {
+        match device {
+            RemappedDevice::Tartarus => {
+                let profiles = self.config.tartarus.profiles.iter();
+                profiles
+                    .map(|(name, profile)| (name, profile.linked_app.as_ref()))
+                    .collect()
+            }
+            RemappedDevice::Naga => {
+                let profiles = self.config.naga.profiles.iter();
+                profiles
+                    .map(|(name, profile)| (name, profile.linked_app.as_ref()))
+                    .collect()
+            }
+        }
+    }
+
+    /// What the mouse has stored, and instead of that what waits for the next save.
+    pub fn stored_settings(&self) -> Vec<StoredSetting> {
+        let waiting = self.naga.waiting.iter().map(|waiting| &waiting.setting);
+        let mouse = self.naga.mouse.iter();
+        let stored = mouse.flat_map(|mouse| &mouse.stored).filter(|stored| {
+            let mut waiting = waiting.clone();
+            waiting.all(|waiting| waiting.kind() != stored.kind())
+        });
+        stored.chain(waiting.clone()).cloned().collect()
     }
 
     pub fn open_macro(&self) -> Option<(&MacroName, &Macro)> {

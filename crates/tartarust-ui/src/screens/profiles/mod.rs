@@ -5,20 +5,21 @@ mod transfer;
 
 use gpui::prelude::*;
 use gpui::{App, Context, Div, Entity, Window, div};
-use tartarust_ipc::{Edit, ProfileChange, ProfileName, WindowClass};
+use gpui_component::switch::Switch;
+use tartarust_ipc::{Edit, ProfileChange, ProfileName, RemappedDevice, WindowClass};
 
 use self::dialog::TransferDialog;
 use self::inline_edit::{EditedField, InlineEdit};
 use crate::elements::{
-    Button, PopupLayer, ViewCallback, column, dismiss_layer, floating, mono_note, row,
-    screen_frame, spacer, switch_row,
+    Button, PopupLayer, ViewCallback, column, dismiss_layer, floating, page_frame, row, spacer,
 };
 use crate::model::{AppState, unique_name};
 use crate::store;
-use crate::theme::scaled;
+use crate::theme::{palette, scaled};
 
 pub struct Profiles {
     store: Entity<AppState>,
+    device: RemappedDevice,
     /// The profile whose menu is open.
     open_menu: Option<ProfileName>,
     inline_edit: Option<InlineEdit>,
@@ -27,12 +28,17 @@ pub struct Profiles {
 }
 
 impl Profiles {
-    pub fn new(store: Entity<AppState>, _window: &mut Window, context: &mut Context<Self>) -> Self {
+    pub fn new(
+        store: Entity<AppState>,
+        device: RemappedDevice,
+        context: &mut Context<Self>,
+    ) -> Self {
         context
             .observe(&store, |_, _, context| context.notify())
             .detach();
         Self {
             store,
+            device,
             open_menu: None,
             inline_edit: None,
             dialog: None,
@@ -57,15 +63,23 @@ impl Profiles {
     }
 
     fn free_name(&self, base_name: &str, app_context: &App) -> ProfileName {
-        let existing = &self.store.read(app_context).config.tartarus.profiles;
-        unique_name(base_name, |name| existing.contains_key(name)).into()
+        let config = &self.store.read(app_context).config;
+        unique_name(base_name, |name| {
+            config.has_profile(self.device, &name.into())
+        })
+        .into()
     }
 
     fn create_profile(&mut self, _window: &mut Window, context: &mut Context<Self>) {
         self.commit_inline_edit(context);
         self.close_menu(context);
-        let name = self.free_name("New Profile", context);
-        store::change_profiles(&self.store, ProfileChange::Create { name }, context);
+        let name = self.free_name("Profile", context);
+        store::change_profiles(
+            &self.store,
+            self.device,
+            ProfileChange::Create { name },
+            context,
+        );
     }
 
     fn duplicate_profile(&mut self, source: ProfileName, context: &mut Context<Self>) {
@@ -73,23 +87,33 @@ impl Profiles {
         self.close_menu(context);
         let new_name = self.free_name(&format!("{source} (copy)"), context);
         let duplicate = ProfileChange::Duplicate { source, new_name };
-        store::change_profiles(&self.store, duplicate, context);
+        store::change_profiles(&self.store, self.device, duplicate, context);
     }
 
     fn delete_profile(&mut self, name: ProfileName, context: &mut Context<Self>) {
         self.close_menu(context);
-        store::change_profiles(&self.store, ProfileChange::Delete { name }, context);
+        store::change_profiles(
+            &self.store,
+            self.device,
+            ProfileChange::Delete { name },
+            context,
+        );
     }
 
     fn activate_profile(&mut self, name: ProfileName, context: &mut Context<Self>) {
         self.commit_inline_edit(context);
         self.close_menu(context);
-        store::switch_profile(&self.store, name, context);
+        store::switch_profile(&self.store, self.device, name, context);
     }
 
     fn set_default_profile(&mut self, name: ProfileName, context: &mut Context<Self>) {
         self.close_menu(context);
-        store::change_profiles(&self.store, ProfileChange::UseAtStart { name }, context);
+        store::change_profiles(
+            &self.store,
+            self.device,
+            ProfileChange::UseAtStart { name },
+            context,
+        );
     }
 
     fn link_app(
@@ -98,7 +122,12 @@ impl Profiles {
         app: Option<WindowClass>,
         context: &mut Context<Self>,
     ) {
-        store::change_profiles(&self.store, ProfileChange::LinkApp { name, app }, context);
+        store::change_profiles(
+            &self.store,
+            self.device,
+            ProfileChange::LinkApp { name, app },
+            context,
+        );
     }
 
     /// Call before opening another editor, a menu or a dialog: the blur of the old field
@@ -120,7 +149,7 @@ impl Profiles {
                     name: edit.profile,
                     new_name: new_name.into(),
                 };
-                store::change_profiles(&self.store, rename, context);
+                store::change_profiles(&self.store, self.device, rename, context);
             }
             (EditedField::Name, None) => {}
             (EditedField::LinkedApp, linked_app) => {
@@ -138,13 +167,14 @@ impl Profiles {
     ) {
         self.commit_inline_edit(context);
         self.close_menu(context);
-        let profiles = &self.store.read(context).config.tartarus.profiles;
-        let Some(profile) = profiles.get(&profile_name) else {
+        let profiles = self.store.read(context).profiles(self.device);
+        let mut profiles = profiles.into_iter();
+        let Some((_, linked_app)) = profiles.find(|(name, _)| **name == profile_name) else {
             return;
         };
         let original = match field {
             EditedField::Name => Some(profile_name.to_string()),
-            EditedField::LinkedApp => profile.linked_app.as_ref().map(ToString::to_string),
+            EditedField::LinkedApp => linked_app.map(ToString::to_string),
         };
         self.inline_edit = Some(InlineEdit::open(
             field,
@@ -188,26 +218,30 @@ impl Profiles {
         let state = self.store.read(context);
         row()
             .flex_none()
-            .gap(scaled(14.))
-            .min_h(scaled(44.))
-            .px(scaled(4.))
+            .gap(scaled(9.))
+            .pb(scaled(6.))
             .child(
-                switch_row(
-                    "profiles-auto-switch",
-                    "Auto-switch by focused app",
-                    state.config.auto_switch,
-                    context.listener(|profiles, enabled: &bool, _, context| {
+                Switch::new("profiles-auto-switch")
+                    .checked(state.config.auto_switch)
+                    .on_click(context.listener(|profiles, enabled: &bool, _, context| {
                         profiles.set_auto_switch(*enabled, context);
-                    }),
-                )
-                .flex_none(),
+                    })),
             )
-            .children(self.transfer_note.clone().map(mono_note))
+            .child("Auto-switch by focused app")
+            .children(self.transfer_note.clone().map(|note| {
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(palette::dim())
+                    .child(note)
+            }))
             .child(spacer())
-            .child(
-                Button::ghost("profiles-import", "Import…")
-                    .on_click(context.callback(Self::open_import)),
-            )
+            .when(self.device == RemappedDevice::Tartarus, |toolbar| {
+                toolbar.child(
+                    Button::quiet("profiles-import", "Import…")
+                        .on_click(context.callback(Self::open_import)),
+                )
+            })
             .child(
                 Button::primary("profiles-new", "New profile")
                     .on_click(context.callback(Self::create_profile)),
@@ -217,40 +251,32 @@ impl Profiles {
 
 impl Render for Profiles {
     fn render(&mut self, _window: &mut Window, context: &mut Context<Self>) -> impl IntoElement {
-        let state = self.store.read(context);
-        let rows = state
-            .config
-            .tartarus
-            .profiles
-            .iter()
-            .enumerate()
-            .map(|(index, (name, profile))| self.profile_row(index, name, profile, context));
+        let profiles = self.store.read(context).profiles(self.device);
+        let rows = profiles.into_iter().enumerate();
+        let rows = rows
+            .map(|(index, (name, linked_app))| self.profile_row(index, name, linked_app, context));
         let list = column()
-            .id("profile-list")
+            .w_full()
+            .max_w(scaled(1040.))
             .gap(scaled(8.))
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
+            .child(self.toolbar(context))
             .children(rows);
 
-        screen_frame(
-            "Per-profile key bindings, calibration, and lighting. A profile activates \
-             automatically when its linked application comes into focus.",
-        )
-        .child(self.toolbar(context))
-        .child(div().h(scaled(14.)).flex_none())
-        .child(list)
-        .when(self.open_menu.is_some(), |screen| {
-            screen.child(floating(
-                PopupLayer::Dismiss,
-                dismiss_layer(
-                    "profile-menu-dismiss",
-                    context.callback(|profiles: &mut Self, _, context| {
-                        profiles.close_menu(context);
-                    }),
-                ),
-            ))
-        })
-        .children(self.dialog.clone())
+        page_frame()
+            .id("profiles-page")
+            .overflow_y_scroll()
+            .child(list)
+            .when(self.open_menu.is_some(), |page| {
+                page.child(floating(
+                    PopupLayer::Dismiss,
+                    dismiss_layer(
+                        "profile-menu-dismiss",
+                        context.callback(|profiles: &mut Self, _, context| {
+                            profiles.close_menu(context);
+                        }),
+                    ),
+                ))
+            })
+            .children(self.dialog.clone())
     }
 }

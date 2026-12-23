@@ -12,7 +12,7 @@ use tartarust_ipc::{Edit, ProfileName};
 use crate::model::AppState;
 use crate::store;
 
-pub const OVERWRITE_FILE_LABEL: &str = "Overwrite an existing file";
+pub const OVERWRITE_LABEL: &str = "Overwrite existing";
 
 const FILE_TIMEOUT: Duration = Duration::from_secs(10);
 const FILE_POLL_INTERVAL: Duration = Duration::from_millis(20);
@@ -182,7 +182,7 @@ fn write_bundle(path: &Path, contents: &str, overwrite: bool) -> Result<(), Stri
     match OpenOptions::new().write(true).create_new(true).open(path) {
         Ok(mut file) => file.write_all(contents.as_bytes()).map_err(describe),
         Err(error) if error.kind() == ErrorKind::AlreadyExists => Err(format!(
-            "{} already exists — toggle “{OVERWRITE_FILE_LABEL}” to replace it",
+            "{} already exists — toggle “{OVERWRITE_LABEL}” to replace it",
             path.display()
         )),
         Err(error) => Err(describe(error)),

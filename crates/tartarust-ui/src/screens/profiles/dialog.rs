@@ -1,5 +1,5 @@
 use gpui::prelude::*;
-use gpui::{Context, Entity, EventEmitter, Window, div};
+use gpui::{Context, Entity, EventEmitter, FontWeight, Window, div};
 use gpui_component::input::{Input, InputState};
 
 use tartarust_ipc::ProfileName;
@@ -57,11 +57,10 @@ impl TransferDialog {
         context: &mut Context<Self>,
     ) -> Self {
         let file_path = context.new(|context| {
-            InputState::new(window, context).placeholder("~/profile.tartarust.toml")
+            InputState::new(window, context).placeholder("~/profile.tartarust.toml or config.toml")
         });
-        let rename = context.new(|context| {
-            InputState::new(window, context).placeholder("import under a different name (optional)")
-        });
+        let rename = context
+            .new(|context| InputState::new(window, context).placeholder("Rename to (optional)"));
         Self::new(
             store,
             Transfer::Import { rename },
@@ -142,54 +141,13 @@ impl TransferDialog {
     }
 }
 
-struct DialogText {
-    title: &'static str,
-    description: String,
-    overwrite_label: &'static str,
-    confirm_label: &'static str,
-}
-
-impl TransferDialog {
-    fn text(&self) -> DialogText {
-        match &self.transfer {
-            Transfer::Export { profile_name } => DialogText {
-                title: "EXPORT PROFILE",
-                description: format!(
-                    "Writes “{profile_name}” — with the macros it references — as a portable \
-                     TOML bundle. Import it on any machine."
-                ),
-                overwrite_label: transfer::OVERWRITE_FILE_LABEL,
-                confirm_label: if self.running {
-                    "Exporting…"
-                } else {
-                    "Export"
-                },
-            },
-            Transfer::Import { .. } => DialogText {
-                title: "IMPORT PROFILES",
-                description: "Path to an exported profile bundle — or a full config.toml (e.g. \
-                              ~/.config/rusty-tartarus/config.toml), which imports every \
-                              profile in it. Imports apply live and persist when you press Save."
-                    .to_string(),
-                overwrite_label: "Overwrite existing profiles/macros",
-                confirm_label: if self.running {
-                    "Importing…"
-                } else {
-                    "Import"
-                },
-            },
-        }
-    }
-}
-
 impl Render for TransferDialog {
     fn render(&mut self, _window: &mut Window, context: &mut Context<Self>) -> impl IntoElement {
-        let text = self.text();
-        let paragraph = || div().text_scaled(12.).line_height(scaled(18.));
-        let rename = match &self.transfer {
-            Transfer::Export { .. } => None,
-            Transfer::Import { rename } => Some(rename),
+        let (title, action, progress, rename) = match &self.transfer {
+            Transfer::Export { .. } => ("EXPORT", "Export", "Exporting…", None),
+            Transfer::Import { rename } => ("IMPORT", "Import", "Importing…", Some(rename)),
         };
+        let action = if self.running { progress } else { action };
 
         let body = card()
             .w(scaled(480.))
@@ -200,20 +158,16 @@ impl Render for TransferDialog {
             .child(
                 div()
                     .monospace()
-                    .text_scaled(12.)
+                    .text_scaled(13.)
+                    .font_weight(FontWeight::SEMIBOLD)
                     .text_color(palette::ink())
-                    .child(text.title),
-            )
-            .child(
-                paragraph()
-                    .text_color(palette::dim())
-                    .child(text.description),
+                    .child(title),
             )
             .child(div().w_full().child(Input::new(&self.file_path)))
             .children(rename.map(|rename| div().w_full().child(Input::new(rename))))
             .child(switch_row(
                 "transfer-overwrite",
-                text.overwrite_label,
+                transfer::OVERWRITE_LABEL,
                 self.overwrite,
                 context.listener(|dialog, checked: &bool, _, context| {
                     dialog.overwrite = *checked;
@@ -223,7 +177,7 @@ impl Render for TransferDialog {
             .children(
                 self.error
                     .clone()
-                    .map(|error| paragraph().text_color(palette::red()).child(error)),
+                    .map(|error| div().text_color(palette::red()).child(error)),
             )
             .child(
                 div()
@@ -232,11 +186,11 @@ impl Render for TransferDialog {
                     .gap(scaled(8.))
                     .pt(scaled(2.))
                     .child(
-                        Button::ghost("transfer-cancel", "Cancel")
+                        Button::quiet("transfer-cancel", "Cancel")
                             .on_click(context.callback(Self::cancel)),
                     )
                     .child(
-                        Button::primary("transfer-confirm", text.confirm_label)
+                        Button::primary("transfer-confirm", action)
                             .on_click(context.callback(Self::confirm)),
                     ),
             );

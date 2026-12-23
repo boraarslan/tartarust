@@ -1,0 +1,118 @@
+# What the UI shows without a daemon, for the screenshot harness. The same as in the design's demo.
+version = 2
+auto_switch = true
+
+[tartarus]
+input_mode = "analog"
+default_profile = "Default"
+
+[tartarus.profiles.Default.base]
+key-16 = { type = "hypershift" }
+
+[tartarus.profiles.Shooter]
+linked_app = "shooter.exe"
+thumb_axis_mode = "four"
+
+[tartarus.profiles.Shooter.base]
+key-01 = { type = "key", keys = ["KEY_ESC"] }
+key-02 = { type = "key", keys = ["KEY_1"] }
+key-03 = { type = "key", keys = ["KEY_2"] }
+key-04 = { type = "key", keys = ["KEY_3"] }
+key-05 = { type = "key", keys = ["KEY_4"] }
+key-10 = { type = "key", keys = ["KEY_B"] }
+key-11 = { type = "disable" }
+key-15 = { type = "macro", name = "Loot" }
+key-16 = { type = "hypershift" }
+thumb-button = { type = "key", keys = ["KEY_V"] }
+
+[tartarus.profiles.Shooter.hypershift]
+key-07 = { type = "key", keys = ["KEY_LEFTCTRL", "KEY_Z"] }
+key-10 = { type = "macro", name = "Paste line" }
+key-12 = { type = "key", keys = ["KEY_F1"] }
+key-13 = { type = "key", keys = ["KEY_F2"] }
+key-14 = { type = "key", keys = ["KEY_F3"] }
+key-15 = { type = "key", keys = ["KEY_F4"] }
+key-19 = { type = "switch_profile", name = "MMO" }
+thumb-up = { type = "key", keys = ["KEY_VOLUMEUP"] }
+thumb-down = { type = "key", keys = ["KEY_VOLUMEDOWN"] }
+
+[tartarus.profiles.Shooter.actuation]
+key-01 = { actuation_point = 77, release_point = 64, second_step = { actuation_point = 204, key = "KEY_2" } }
+key-08 = { actuation_point = 51, release_point = 38 }
+key-12 = { actuation_point = 51, release_point = 38 }
+key-13 = { actuation_point = 51, release_point = 38 }
+key-14 = { actuation_point = 51, release_point = 38 }
+
+[tartarus.profiles.MMO]
+linked_app = "mmo.exe"
+
+[tartarus.profiles.MMO.lighting]
+brightness = 153
+effect = { effect = "static", color = { r = 0, g = 212, b = 255 } }
+
+[tartarus.profiles.MMO.base]
+key-01 = { type = "macro", name = "Burst" }
+key-06 = { type = "key", keys = ["KEY_F6"] }
+key-16 = { type = "hypershift" }
+
+[tartarus.profiles.Blender]
+linked_app = "blender"
+
+[naga]
+default_profile = "Default"
+
+[naga.profiles.Default.lighting]
+brightness = 178
+effect = { effect = "static", color = { r = 68, g = 214, b = 44 } }
+
+[naga.profiles.Default.base]
+ring-finger = { type = "hypershift" }
+tilt-left = { type = "key", keys = ["KEY_LEFTALT", "KEY_LEFT"] }
+tilt-right = { type = "key", keys = ["KEY_LEFTALT", "KEY_RIGHT"] }
+ai-prompt = { type = "key", keys = ["KEY_LEFTMETA", "KEY_SPACE"] }
+plate12-01 = { type = "key", keys = ["KEY_LEFTCTRL", "KEY_C"] }
+plate12-02 = { type = "key", keys = ["KEY_LEFTCTRL", "KEY_V"] }
+plate12-03 = { type = "key", keys = ["KEY_LEFTCTRL", "KEY_Z"] }
+plate12-10 = { type = "macro", name = "Paste line" }
+plate6-01 = { type = "key", keys = ["KEY_LEFTCTRL", "KEY_C"] }
+plate6-02 = { type = "key", keys = ["KEY_LEFTCTRL", "KEY_V"] }
+
+[naga.profiles.Default.hypershift]
+dpi-up = { type = "key", keys = ["KEY_VOLUMEUP"] }
+dpi-down = { type = "key", keys = ["KEY_VOLUMEDOWN"] }
+scroll-mode = { type = "key", keys = ["KEY_MUTE"] }
+plate12-01 = { type = "key", keys = ["KEY_LEFTCTRL", "KEY_LEFTSHIFT", "KEY_C"] }
+plate12-02 = { type = "key", keys = ["KEY_LEFTCTRL", "KEY_LEFTSHIFT", "KEY_V"] }
+
+[naga.profiles.MMO]
+linked_app = "mmo.exe"
+
+[naga.profiles.MMO.lighting]
+effect = { effect = "wave", direction = "right" }
+
+[dock]
+brightness = 255
+effect = { effect = "spectrum" }
+
+[macros.Burst]
+steps = [
+    { step = "press", key = "KEY_1" }, { step = "release", key = "KEY_1" },
+    { step = "delay", ms = 40 },
+    { step = "press", key = "KEY_2" }, { step = "release", key = "KEY_2" },
+    { step = "delay", ms = 40 },
+    { step = "press", key = "KEY_3" }, { step = "release", key = "KEY_3" },
+]
+
+[macros.Loot]
+steps = [
+    { step = "press", key = "KEY_LEFTSHIFT" }, { step = "press", key = "KEY_F" },
+    { step = "delay", ms = 120 },
+    { step = "release", key = "KEY_F" }, { step = "release", key = "KEY_LEFTSHIFT" },
+]
+
+[macros."Paste line"]
+steps = [
+    { step = "press", key = "KEY_LEFTCTRL" }, { step = "press", key = "KEY_V" },
+    { step = "release", key = "KEY_V" }, { step = "release", key = "KEY_LEFTCTRL" },
+    { step = "press", key = "KEY_ENTER" }, { step = "release", key = "KEY_ENTER" },
+]

@@ -15,4 +15,5 @@ pub const CONTROL_RADIUS: f32 = 4.0;
 pub fn init(app_context: &mut App) {
     fonts::resolve(app_context);
     component_theme::apply(app_context);
+    component_theme::follow_scale(app_context);
 }

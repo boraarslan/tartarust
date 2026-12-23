@@ -89,23 +89,43 @@ pub fn search_index() -> &'static [SearchEntry] {
     })
 }
 
+/// Shorter than in the catalogue, where they lie next to each other in full.
+const SHORT_LABELS: [(KeyCode, &str); 14] = [
+    (KeyCode::KEY_LEFTCTRL, "Ctrl"),
+    (KeyCode::KEY_LEFTSHIFT, "Shift"),
+    (KeyCode::KEY_LEFTALT, "Alt"),
+    (KeyCode::KEY_LEFTMETA, "Super"),
+    (KeyCode::KEY_RIGHTALT, "Right Alt"),
+    (KeyCode::KEY_RIGHTMETA, "Right Super"),
+    (KeyCode::KEY_UP, "↑"),
+    (KeyCode::KEY_DOWN, "↓"),
+    (KeyCode::KEY_LEFT, "←"),
+    (KeyCode::KEY_RIGHT, "→"),
+    (KeyCode::KEY_VOLUMEUP, "Vol +"),
+    (KeyCode::KEY_VOLUMEDOWN, "Vol −"),
+    (KeyCode::KEY_CAPSLOCK, "Caps"),
+    (KeyCode::KEY_PAUSE, "Pause"),
+];
+
+/// As on the key itself.
 pub fn key_label(key: OutputKey) -> String {
     static LABELS: OnceLock<HashMap<OutputKey, &'static str>> = OnceLock::new();
     let labels = LABELS.get_or_init(|| {
-        KEY_CATALOG
-            .iter()
-            .flat_map(|(_, keys)| keys.iter())
-            .map(|key_entry| (key_entry.key, key_entry.label))
+        let long = KEY_CATALOG.iter().flat_map(|(_, keys)| keys.iter());
+        long.map(|key_entry| (key_entry.key, key_entry.label))
+            .chain(SHORT_LABELS.map(|(code, label)| (OutputKey::new(code), label)))
             .collect()
     });
 
     match labels.get(&key) {
-        Some(label) => label.to_string(),
+        // “- Minus”
+        Some(label) if label.chars().nth(1) == Some(' ') => label.chars().take(1).collect(),
+        Some(label) => label.replace("Numpad", "Num"),
         None => title_case_key(&key.to_string()),
     }
 }
 
-pub fn title_case_key(evdev_name: &str) -> String {
+fn title_case_key(evdev_name: &str) -> String {
     let bare_name = without_prefix(evdev_name);
     let mut characters = bare_name.chars();
     match characters.next() {

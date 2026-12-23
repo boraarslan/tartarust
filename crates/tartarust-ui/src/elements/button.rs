@@ -12,11 +12,8 @@ type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ButtonVariant {
     Primary,
-    Ghost,
-    /// A ghost whose outline stays muted on hover, for the window chrome.
     Quiet,
     Danger,
-    Armed,
 }
 
 /// Styling added by the caller wins over the variant's own.
@@ -48,29 +45,12 @@ impl Button {
         Self::new(ButtonVariant::Primary, element_id, label)
     }
 
-    pub fn ghost(element_id: impl Into<ElementId>, label: impl Into<SharedString>) -> Self {
-        Self::new(ButtonVariant::Ghost, element_id, label)
-    }
-
     pub fn quiet(element_id: impl Into<ElementId>, label: impl Into<SharedString>) -> Self {
         Self::new(ButtonVariant::Quiet, element_id, label)
     }
 
     pub fn danger(element_id: impl Into<ElementId>, label: impl Into<SharedString>) -> Self {
         Self::new(ButtonVariant::Danger, element_id, label)
-    }
-
-    pub fn toggle(
-        element_id: impl Into<ElementId>,
-        label: impl Into<SharedString>,
-        armed: bool,
-    ) -> Self {
-        let variant = if armed {
-            ButtonVariant::Armed
-        } else {
-            ButtonVariant::Ghost
-        };
-        Self::new(variant, element_id, label)
     }
 
     pub fn on_click(
@@ -90,16 +70,13 @@ impl Styled for Button {
 
 impl RenderOnce for Button {
     fn render(self, _window: &mut Window, _app_context: &mut App) -> impl IntoElement {
-        let ghost = |button: Stateful<Div>, hover_line: Rgba| {
-            button
-                .outlined(palette::line())
-                .text_color(palette::dim())
-                .hover(move |style| style.text_color(palette::ink()).border_color(hover_line))
-        };
-
         let base = div()
             .id(self.element_id)
-            .padded(12., 5.)
+            .flex_none()
+            .h(scaled(28.))
+            .px(scaled(12.))
+            .centered()
+            .whitespace_nowrap()
             .control_corners()
             .text_scaled(12.)
             .cursor_pointer()
@@ -110,9 +87,14 @@ impl RenderOnce for Button {
                 .text_color(palette::chassis())
                 .font_weight(FontWeight::SEMIBOLD)
                 .hover(|style| style.bg(palette::rust_bright())),
-            ButtonVariant::Ghost => ghost(base, palette::ink()),
-            ButtonVariant::Quiet => ghost(base, palette::mute()),
-            ButtonVariant::Armed => base.outlined(palette::rust()).text_color(palette::rust()),
+            ButtonVariant::Quiet => base
+                .outlined(palette::line())
+                .text_color(palette::dim())
+                .hover(|style| {
+                    style
+                        .text_color(palette::ink())
+                        .border_color(palette::mute())
+                }),
             ButtonVariant::Danger => base
                 .outlined(palette::red())
                 .text_color(palette::red())

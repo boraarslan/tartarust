@@ -31,7 +31,7 @@ impl InlineEdit {
     ) -> Self {
         let placeholder = match field {
             EditedField::Name => "",
-            EditedField::LinkedApp => "app id / window class, e.g. cs2.exe",
+            EditedField::LinkedApp => "game.exe",
         };
         let input = context.new(|context| {
             InputState::new(window, context)

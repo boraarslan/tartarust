@@ -1,61 +1,42 @@
 use tartarust_ipc::{
-    Config, DaemonState, Effect, FocusState, KeypadPresence, KeypadState, LightingState, Macro,
-    MacroStep, NagaPresence, NagaState, Profile, Settings,
+    Config, DaemonState, DockState, FocusState, KeypadPresence, KeypadState, MouseLink,
+    MouseProduct, MouseState, NagaPresence, NagaState, PairedMouse, Pairing, ScrollMode, Settings,
+    SidePlate, StoredSetting,
 };
 
 /// For the screenshot harness.
 pub fn sample_state() -> DaemonState {
-    let mut config = Config::default_single();
-    let linked_apps = [
-        ("default", None),
-        ("test", Some("cs2.exe")),
-        ("MMO Grind", Some("wow.exe")),
-        ("Desktop", None),
-    ];
-    for (name, linked_app) in linked_apps {
-        let profile = Profile {
-            linked_app: linked_app.map(Into::into),
-            lighting: LightingState {
-                effect: Effect::Spectrum,
-                brightness: 191,
+    let config = Config::from_toml(include_str!("sample.toml")).expect("a valid config");
+    let mouse = MouseState {
+        firmware: Some("v1.00".into()),
+        battery_percent: Some(100),
+        is_charging: false,
+        side_plate: Some(SidePlate::Twelve),
+        dpi: Some(800),
+        stored: vec![
+            StoredSetting::DpiStages {
+                active: 1,
+                stages: vec![800, 1600],
             },
-            ..Profile::default()
-        };
-        config.tartarus.profiles.insert(name.into(), profile);
-    }
-
-    let macros = [
-        (
-            "Reload + Aim",
-            vec![
-                press("KEY_R"),
-                delay(40),
-                release("KEY_R"),
-                delay(120),
-                press("BTN_RIGHT"),
-            ],
-        ),
-        (
-            "Build Wall",
-            vec![
-                press("KEY_Q"),
-                delay(20),
-                release("KEY_Q"),
-                press("BTN_LEFT"),
-                delay(20),
-                release("BTN_LEFT"),
-            ],
-        ),
-        ("Spam F", vec![press("KEY_F"), delay(30), release("KEY_F")]),
-    ];
-    for (name, steps) in macros {
-        config.macros.insert(name.into(), Macro { steps });
-    }
+            StoredSetting::PollingRate { hertz: 1000 },
+            StoredSetting::ScrollMode {
+                mode: ScrollMode::Tactile,
+            },
+            StoredSetting::ScrollAcceleration { enabled: false },
+            StoredSetting::SmartReel { enabled: false },
+            StoredSetting::SleepAfter { seconds: 300 },
+            StoredSetting::LowBattery { percent: 5 },
+        ],
+    };
+    let paired = PairedMouse {
+        product: MouseProduct::NAGA_V3_PRO,
+        is_linked: true,
+    };
 
     DaemonState {
         settings: Settings::Loaded(Box::new(config)),
         unsaved: false,
-        active_profile: "default".into(),
+        active_profile: "Shooter".into(),
         focus: FocusState::default(),
         keypad: KeypadState {
             presence: KeypadPresence::Attached,
@@ -64,28 +45,18 @@ pub fn sample_state() -> DaemonState {
             has_pressure: true,
         },
         naga: NagaState {
-            active_profile: "default".into(),
-            presence: NagaPresence::Absent,
-            mouse: None,
+            active_profile: "Default".into(),
+            presence: NagaPresence::Online {
+                link: MouseLink::Dock,
+            },
+            mouse: Some(mouse),
             waiting: Vec::new(),
         },
-        dock: None,
+        dock: Some(DockState {
+            firmware: Some("v2.02".into()),
+            slots: vec![Some(paired), None],
+            pairing: Pairing::Idle,
+        }),
         problems: Vec::new(),
     }
-}
-
-fn press(name: &str) -> MacroStep {
-    MacroStep::Press {
-        key: name.parse().expect("a key"),
-    }
-}
-
-fn release(name: &str) -> MacroStep {
-    MacroStep::Release {
-        key: name.parse().expect("a key"),
-    }
-}
-
-fn delay(milliseconds: u64) -> MacroStep {
-    MacroStep::Delay { milliseconds }
 }

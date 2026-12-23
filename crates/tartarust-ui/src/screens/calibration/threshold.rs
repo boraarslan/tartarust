@@ -16,39 +16,35 @@ pub enum Threshold {
     Actuation,
     Release,
     SecondActuation,
-    BulkActuation,
-    BulkRelease,
 }
 
 impl Threshold {
-    pub const ALL: [Threshold; 5] = [
+    pub const ALL: [Threshold; 3] = [
         Threshold::Actuation,
         Threshold::Release,
         Threshold::SecondActuation,
-        Threshold::BulkActuation,
-        Threshold::BulkRelease,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
-            Threshold::Actuation | Threshold::BulkActuation => "Actuation point",
-            Threshold::Release | Threshold::BulkRelease => "Release point",
-            Threshold::SecondActuation => "Second actuation point",
+            Threshold::Actuation => "Actuation",
+            Threshold::Release => "Release",
+            Threshold::SecondActuation => "Second actuation",
         }
     }
 
     fn default_value(self) -> u8 {
         match self {
-            Threshold::Actuation | Threshold::BulkActuation => DEFAULT_ACTUATION_POINT,
-            Threshold::Release | Threshold::BulkRelease => DEFAULT_RELEASE_POINT,
+            Threshold::Actuation => DEFAULT_ACTUATION_POINT,
+            Threshold::Release => DEFAULT_RELEASE_POINT,
             Threshold::SecondActuation => DEFAULT_SECOND_POINT,
         }
     }
 
     fn default_range(self) -> RangeInclusive<u8> {
         match self {
-            Threshold::Actuation | Threshold::SecondActuation | Threshold::BulkActuation => 1..=255,
-            Threshold::Release | Threshold::BulkRelease => 0..=254,
+            Threshold::Actuation | Threshold::SecondActuation => 1..=255,
+            Threshold::Release => 0..=254,
         }
     }
 }
@@ -69,13 +65,12 @@ impl ThresholdControl {
         });
 
         context
-            .subscribe_in(
+            .subscribe(
                 &slider,
-                window,
-                move |calibration, _, event, window, context| {
+                move |calibration: &mut Calibration, _, event, context| {
                     if let SliderEvent::Change(value) = event {
                         let pressure = value.start().round() as u8;
-                        calibration.set_threshold(threshold, pressure, window, context);
+                        calibration.set_threshold(threshold, pressure, context);
                     }
                 },
             )
@@ -86,7 +81,7 @@ impl ThresholdControl {
                 window,
                 move |calibration, _, event: &InputEvent, window, context| match event {
                     InputEvent::Change => {
-                        calibration.apply_while_typing(threshold, window, context);
+                        calibration.apply_while_typing(threshold, context);
                     }
                     InputEvent::PressEnter { .. } | InputEvent::Blur => {
                         calibration.commit_field(threshold, window, context);
@@ -131,13 +126,7 @@ impl ThresholdControl {
     }
 
     pub fn row(&self, threshold: Threshold) -> SliderRow {
-        SliderRow::with_field(
-            &self.slider,
-            &self.field,
-            "mm",
-            travel::range_text(&self.range),
-        )
-        .label(threshold.label())
+        SliderRow::with_field(&self.slider, &self.field, "mm").label(threshold.label())
     }
 }
 
