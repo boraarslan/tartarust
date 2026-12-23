@@ -25,7 +25,7 @@ pub const ANALOG_KEY_COUNT: usize = 23;
 
 /// On-wire length of an analog frame: 1 report-id byte + [`ANALOG_KEY_COUNT`]
 /// pressure bytes.
-pub const ANALOG_FRAME_LEN: usize = 1 + ANALOG_KEY_COUNT;
+pub const ANALOG_FRAME_LENGTH: usize = 1 + ANALOG_KEY_COUNT;
 
 /// A decoded analog input frame: one pressure byte per key (`0` = released,
 /// `0xFF` = fully actuated). Index is the raw byte position; the byte → physical
@@ -41,15 +41,15 @@ impl AnalogFrame {
     ///
     /// Returns `None` for any frame that is not a full analog report: a report id
     /// other than [`ANALOG_REPORT_ID`] (e.g. standard NKRO 0x01, or the unused
-    /// 0x04/0x05), or a frame shorter than [`ANALOG_FRAME_LEN`]. A longer buffer
-    /// is accepted (only the first [`ANALOG_FRAME_LEN`] bytes are read), since a
+    /// 0x04/0x05), or a frame shorter than [`ANALOG_FRAME_LENGTH`]. A longer buffer
+    /// is accepted (only the first [`ANALOG_FRAME_LENGTH`] bytes are read), since a
     /// read into an oversized buffer reports the byte count separately.
     pub fn decode(frame: &[u8]) -> Option<Self> {
-        if frame.len() < ANALOG_FRAME_LEN || frame[0] != ANALOG_REPORT_ID {
+        if frame.len() < ANALOG_FRAME_LENGTH || frame[0] != ANALOG_REPORT_ID {
             return None;
         }
         let mut pressures = [0u8; ANALOG_KEY_COUNT];
-        pressures.copy_from_slice(&frame[1..ANALOG_FRAME_LEN]);
+        pressures.copy_from_slice(&frame[1..ANALOG_FRAME_LENGTH]);
         Some(Self { pressures })
     }
 
@@ -66,7 +66,7 @@ mod tests {
     #[test]
     fn decode_valid_0x06_frame() {
         // report id 0x06 + 23 ascending pressures.
-        let mut raw = [0u8; ANALOG_FRAME_LEN];
+        let mut raw = [0u8; ANALOG_FRAME_LENGTH];
         raw[0] = ANALOG_REPORT_ID;
         for (i, b) in raw[1..].iter_mut().enumerate() {
             *b = (i * 10) as u8;
@@ -81,7 +81,7 @@ mod tests {
 
     #[test]
     fn all_zero_frame_is_inactive() {
-        let mut raw = [0u8; ANALOG_FRAME_LEN];
+        let mut raw = [0u8; ANALOG_FRAME_LENGTH];
         raw[0] = ANALOG_REPORT_ID;
         let frame = AnalogFrame::decode(&raw).unwrap();
         assert!(!frame.is_active());
@@ -91,7 +91,7 @@ mod tests {
     fn wrong_report_id_rejected() {
         // Standard NKRO (0x01) and the declared-but-unused 0x04/0x05 must not decode.
         for id in [0x01u8, 0x04, 0x05] {
-            let mut raw = [0u8; ANALOG_FRAME_LEN];
+            let mut raw = [0u8; ANALOG_FRAME_LENGTH];
             raw[0] = id;
             assert_eq!(
                 AnalogFrame::decode(&raw),
@@ -118,8 +118,8 @@ mod tests {
         let mut raw = [0u8; 64];
         raw[0] = ANALOG_REPORT_ID;
         raw[1] = 0xAB;
-        raw[ANALOG_FRAME_LEN - 1] = 0xCD; // last pressure byte (index 22)
-        raw[ANALOG_FRAME_LEN] = 0x99; // slop just past the frame — must be ignored
+        raw[ANALOG_FRAME_LENGTH - 1] = 0xCD; // last pressure byte (index 22)
+        raw[ANALOG_FRAME_LENGTH] = 0x99; // slop just past the frame — must be ignored
         let frame = AnalogFrame::decode(&raw).unwrap();
         assert_eq!(frame.pressures[0], 0xAB);
         assert_eq!(frame.pressures[22], 0xCD);

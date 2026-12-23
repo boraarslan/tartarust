@@ -1170,9 +1170,9 @@ fn lit_color(l: &LightingState, key: KeyId) -> String {
 
     // Colour-bearing variants reduce to a single representative colour.
     let solid = |c: Rgb| {
-        let r = (c.r as f32 * dim) as u8;
-        let g = (c.g as f32 * dim) as u8;
-        let b = (c.b as f32 * dim) as u8;
+        let r = (c.red as f32 * dim) as u8;
+        let g = (c.green as f32 * dim) as u8;
+        let b = (c.blue as f32 * dim) as u8;
         format!("rgb({r},{g},{b})")
     };
 

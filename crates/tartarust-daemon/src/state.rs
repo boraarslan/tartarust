@@ -111,7 +111,7 @@ pub fn default_analog_keys() -> BTreeMap<String, AnalogKey> {
         .enumerate()
         .map(|(index, key)| {
             let entry = AnalogKey {
-                key: (*key).to_string(),
+                key_name: (*key).to_string(),
                 actuation_point: DEFAULT_ACTUATION_POINT,
                 release_point: DEFAULT_ACTUATION_POINT - DEFAULT_HYSTERESIS,
                 second_actuation_point: None,
@@ -189,7 +189,8 @@ pub struct AnalogKey {
     /// The evdev key name (`"KEY_Q"`) this byte index represents. The engine
     /// resolves THIS key's bind — so analog is a drop-in for the grabbed
     /// keyboard, and Hypershift/macros/profiles all work on top of it.
-    pub key: String,
+    #[serde(rename = "key")]
+    pub key_name: String,
     /// Pressure at/above which the key registers as DOWN (rising edge). Default
     /// [`DEFAULT_ACTUATION_POINT`].
     pub actuation_point: u8,
@@ -228,7 +229,8 @@ fn default_actuation_point() -> u8 {
 /// `actuation_point`, as the field doc promises.
 #[derive(Deserialize)]
 struct AnalogKeyRaw {
-    key: String,
+    #[serde(rename = "key")]
+    key_name: String,
     #[serde(default = "default_actuation_point")]
     actuation_point: u8,
     #[serde(default)]
@@ -253,7 +255,7 @@ impl<'de> Deserialize<'de> for AnalogKey {
             .unwrap_or_else(|| raw.actuation_point.saturating_sub(DEFAULT_HYSTERESIS))
             .max(1);
         Ok(AnalogKey {
-            key: raw.key,
+            key_name: raw.key_name,
             actuation_point: raw.actuation_point,
             release_point,
             second_actuation_point: raw.second_actuation_point,
@@ -606,8 +608,8 @@ mod tests {
         assert_eq!(cfg.input_mode, InputMode::Digital);
         assert_eq!(cfg.analog.keys, default_analog_keys());
         assert_eq!(cfg.analog.keys.len(), 20);
-        assert_eq!(cfg.analog.keys["0"].key, "KEY_1");
-        assert_eq!(cfg.analog.keys["19"].key, "KEY_SPACE");
+        assert_eq!(cfg.analog.keys["0"].key_name, "KEY_1");
+        assert_eq!(cfg.analog.keys["19"].key_name, "KEY_SPACE");
         assert_eq!(cfg.analog.poll_interval_ms, 50);
     }
 
@@ -630,12 +632,12 @@ mod tests {
         // The listed index keeps its overrides (release derives from its own
         // actuation point).
         let k0 = &cfg.analog.keys["0"];
-        assert_eq!(k0.key, "KEY_GRAVE");
+        assert_eq!(k0.key_name, "KEY_GRAVE");
         assert_eq!(k0.actuation_point, 0x40);
         assert_eq!(k0.release_point, 0x40 - DEFAULT_HYSTERESIS);
         // An unlisted index gets the built-in entry.
         let k19 = &cfg.analog.keys["19"];
-        assert_eq!(k19.key, "KEY_SPACE");
+        assert_eq!(k19.key_name, "KEY_SPACE");
         assert_eq!(k19.actuation_point, DEFAULT_ACTUATION_POINT);
     }
 
@@ -673,7 +675,7 @@ mod tests {
         assert_eq!(cfg.analog.keys.len(), 20);
 
         let k5 = &cfg.analog.keys["5"];
-        assert_eq!(k5.key, "KEY_Q");
+        assert_eq!(k5.key_name, "KEY_Q");
         assert_eq!(k5.actuation_point, 0x60);
         assert_eq!(k5.release_point, 0x50);
         assert!(k5.second_actuation_point.is_none());
@@ -770,7 +772,7 @@ mod tests {
         cfg.analog.keys.insert(
             "7".to_string(),
             AnalogKey {
-                key: "KEY_E".into(),
+                key_name: "KEY_E".into(),
                 actuation_point: 0x70,
                 release_point: 0x55,
                 second_actuation_point: Some(0xD0),

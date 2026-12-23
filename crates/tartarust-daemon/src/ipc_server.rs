@@ -2,7 +2,7 @@
 //!
 //! Clients connect, send newline-delimited JSON [`Request`]s, and read
 //! newline-delimited JSON [`Response`]s. Each request is forwarded to the
-//! single-threaded engine over a `std::sync::mpsc` channel as an [`EngineMsg`],
+//! single-threaded engine over a `std::sync::mpsc` channel as an [`EngineMessage`],
 //! paired with a `tokio::sync::oneshot` reply channel the handler awaits. The
 //! oneshot's `Sender::send` is synchronous, so the engine thread (which is not
 //! async) can answer without blocking.
@@ -33,7 +33,7 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// A message to the engine thread: either a physical input event, or an IPC
 /// request awaiting a reply. The engine is the sole consumer.
-pub enum EngineMsg {
+pub enum EngineMessage {
     /// A physical key event from a grabbed device: `(code, value)`.
     Input(u16, i32),
     /// An IPC request and the channel to reply on.
@@ -108,7 +108,7 @@ pub async fn bind(path: &Path) -> Result<(UnixListener, File)> {
 
 /// Accept loop: spawn a handler task per connection. Runs until the runtime
 /// stops. `engine_tx` is cloned into each handler so requests reach the engine.
-pub async fn serve(listener: UnixListener, engine_tx: StdSender<EngineMsg>) {
+pub async fn serve(listener: UnixListener, engine_tx: StdSender<EngineMessage>) {
     loop {
         match listener.accept().await {
             Ok((stream, _addr)) => {
@@ -134,7 +134,7 @@ pub async fn serve(listener: UnixListener, engine_tx: StdSender<EngineMsg>) {
 /// never sends a newline can't grow the buffer unbounded and OOM the daemon),
 /// and an idle connection is dropped after [`IDLE_TIMEOUT`] (no slow-loris pin
 /// on a task + fd).
-async fn handle_connection(stream: UnixStream, engine_tx: StdSender<EngineMsg>) -> Result<()> {
+async fn handle_connection(stream: UnixStream, engine_tx: StdSender<EngineMessage>) -> Result<()> {
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
     let mut buf = Vec::with_capacity(256);
@@ -257,9 +257,12 @@ where
 }
 
 /// Forward a request to the engine and await its reply.
-async fn dispatch(request: Request, engine_tx: &StdSender<EngineMsg>) -> Response {
+async fn dispatch(request: Request, engine_tx: &StdSender<EngineMessage>) -> Response {
     let (reply_tx, reply_rx) = oneshot::channel();
-    if engine_tx.send(EngineMsg::Ipc(request, reply_tx)).is_err() {
+    if engine_tx
+        .send(EngineMessage::Ipc(request, reply_tx))
+        .is_err()
+    {
         return Response::Error {
             message: "daemon engine is not running".into(),
         };

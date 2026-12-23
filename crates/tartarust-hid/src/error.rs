@@ -21,9 +21,9 @@ pub enum HidError {
     },
 
     /// A raw ioctl (`HIDIOCSFEATURE` / `HIDIOCGFEATURE`) failed.
-    #[error("ioctl {op} failed: {source}")]
+    #[error("ioctl {operation} failed: {source}")]
     Ioctl {
-        op: &'static str,
+        operation: &'static str,
         #[source]
         source: nix::errno::Errno,
     },
@@ -85,14 +85,14 @@ mod tests {
     #[test]
     fn epipe_stall_detection() {
         let stall = HidError::Ioctl {
-            op: "HIDIOCSFEATURE",
+            operation: "HIDIOCSFEATURE",
             source: Errno::EPIPE,
         };
         assert!(stall.is_epipe_stall());
         assert!(!stall.is_permission_denied());
 
         let eacces = HidError::Ioctl {
-            op: "HIDIOCSFEATURE",
+            operation: "HIDIOCSFEATURE",
             source: Errno::EACCES,
         };
         assert!(!eacces.is_epipe_stall());

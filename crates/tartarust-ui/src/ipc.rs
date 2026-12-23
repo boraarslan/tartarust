@@ -376,7 +376,7 @@ pub fn req_set_bind(
     Request::SetBind {
         profile,
         layer,
-        key,
+        key_name: key,
         action,
     }
 }
@@ -424,13 +424,19 @@ pub fn req_create_profile(name: String) -> Request {
 /// Deep-copy a profile (binds, lighting, thumb mode — not the app link) under a
 /// new name.
 pub fn req_duplicate_profile(from: String, to: String) -> Request {
-    Request::DuplicateProfile { from, to }
+    Request::DuplicateProfile {
+        source_name: from,
+        new_name: to,
+    }
 }
 
 /// Rename a profile. `from` must be the ORIGINAL (pre-edit) name — the
 /// debounced rename bug (review #4) was sending `from == to`.
 pub fn req_rename_profile(from: String, to: String) -> Request {
-    Request::RenameProfile { from, to }
+    Request::RenameProfile {
+        current_name: from,
+        new_name: to,
+    }
 }
 
 /// Delete a profile. The daemon refuses the active/last one.
@@ -562,11 +568,11 @@ mod tests {
                     name,
                     steps: vec![
                         MacroStep::Press {
-                            key: "KEY_R".into(),
+                            key_name: "KEY_R".into(),
                         },
-                        MacroStep::Delay { ms: 25 },
+                        MacroStep::Delay { milliseconds: 25 },
                         MacroStep::Release {
-                            key: "KEY_R".into(),
+                            key_name: "KEY_R".into(),
                         },
                     ],
                 }),
@@ -577,7 +583,7 @@ mod tests {
                     pressures: vec![0, 0, 0x90],
                     keys: vec![AnalogKeyConfig {
                         index: 2,
-                        key: "KEY_Q".into(),
+                        key_name: "KEY_Q".into(),
                         actuation_point: 0x60,
                         release_point: 0x50,
                         second_actuation_point: None,
@@ -730,7 +736,7 @@ mod tests {
             Request::SetBind {
                 profile,
                 layer,
-                key,
+                key_name: key,
                 action,
             } => {
                 assert_eq!(profile, "FPS — Default");
@@ -765,10 +771,10 @@ mod tests {
         assert_eq!(
             m.steps[0],
             MacroStep::Press {
-                key: "KEY_R".into()
+                key_name: "KEY_R".into()
             }
         );
-        assert_eq!(m.steps[1], MacroStep::Delay { ms: 25 });
+        assert_eq!(m.steps[1], MacroStep::Delay { milliseconds: 25 });
 
         server.join().unwrap();
         let _ = std::fs::remove_file(&sock);
@@ -788,7 +794,7 @@ mod tests {
         assert_eq!(analog.pressures, vec![0, 0, 0x90]);
         assert_eq!(analog.keys.len(), 1);
         assert_eq!(analog.keys[0].index, 2);
-        assert_eq!(analog.keys[0].key, "KEY_Q");
+        assert_eq!(analog.keys[0].key_name, "KEY_Q");
         assert_eq!(analog.keys[0].actuation_point, 0x60);
         assert_eq!(analog.keys[0].release_point, 0x50);
 
@@ -884,7 +890,10 @@ mod tests {
 
         let line = captured.join().unwrap();
         match serde_json::from_str::<Request>(line.trim_end()).unwrap() {
-            Request::RenameProfile { from, to } => {
+            Request::RenameProfile {
+                current_name: from,
+                new_name: to,
+            } => {
                 assert_eq!(
                     from, "FPS",
                     "from must be the original, not the edited name"

@@ -81,8 +81,8 @@ fn chip_skin(step: &MacroStep) -> ChipSkin {
 
 fn step_label(step: &MacroStep) -> String {
     match step {
-        MacroStep::Press { key } | MacroStep::Release { key } => key_label(key),
-        MacroStep::Delay { ms } => format!("{ms} ms"),
+        MacroStep::Press { key_name: key } | MacroStep::Release { key_name: key } => key_label(key),
+        MacroStep::Delay { milliseconds: ms } => format!("{ms} ms"),
     }
 }
 
@@ -410,7 +410,9 @@ impl Macros {
         let sel = self.store.read(cx).selected_macro;
         mutate_and_save(&self.store, sel, cx, move |m| {
             match m.steps.get_mut(index) {
-                Some(MacroStep::Delay { ms: current }) if *current != ms => {
+                Some(MacroStep::Delay {
+                    milliseconds: current,
+                }) if *current != ms => {
                     *current = ms;
                     true
                 }
@@ -466,23 +468,28 @@ impl Macros {
         let key = key.to_string();
         match target {
             PickTarget::Tap => mutate_and_save(&self.store, sel, cx, move |m| {
-                m.steps.push(MacroStep::Press { key: key.clone() });
-                m.steps.push(MacroStep::Release { key });
+                m.steps.push(MacroStep::Press {
+                    key_name: key.clone(),
+                });
+                m.steps.push(MacroStep::Release { key_name: key });
                 true
             }),
             PickTarget::KeyDown => mutate_and_save(&self.store, sel, cx, move |m| {
-                m.steps.push(MacroStep::Press { key });
+                m.steps.push(MacroStep::Press { key_name: key });
                 true
             }),
             PickTarget::KeyUp => mutate_and_save(&self.store, sel, cx, move |m| {
-                m.steps.push(MacroStep::Release { key });
+                m.steps.push(MacroStep::Release { key_name: key });
                 true
             }),
             PickTarget::Step(index) => {
                 self.editing = None;
                 mutate_and_save(&self.store, sel, cx, move |m| {
                     match m.steps.get_mut(index) {
-                        Some(MacroStep::Press { key: slot } | MacroStep::Release { key: slot }) => {
+                        Some(
+                            MacroStep::Press { key_name: slot }
+                            | MacroStep::Release { key_name: slot },
+                        ) => {
                             *slot = key;
                             true
                         }
@@ -576,7 +583,7 @@ impl Macros {
         self.end_edits(window, cx);
         let sel = self.store.read(cx).selected_macro;
         mutate_and_save(&self.store, sel, cx, |m| {
-            m.steps.push(MacroStep::Delay { ms: 50 });
+            m.steps.push(MacroStep::Delay { milliseconds: 50 });
             true
         });
     }
@@ -798,7 +805,7 @@ impl Macros {
         let skin = chip_skin(step);
         let editing = self.editing == Some(index);
         let delay_ms = match step {
-            MacroStep::Delay { ms } => Some(*ms),
+            MacroStep::Delay { milliseconds: ms } => Some(*ms),
             _ => None,
         };
 
@@ -860,8 +867,8 @@ impl Macros {
                 .child(remove)
                 .into_any_element(),
             // PRESS / RELEASE in edit mode — re-pick the key.
-            (true, MacroStep::Press { key } | MacroStep::Release { key }) => chip
-                .child(
+            (true, MacroStep::Press { key_name: key } | MacroStep::Release { key_name: key }) => {
+                chip.child(
                     div()
                         .flex_none()
                         .w(theme::sp(150.))
@@ -879,7 +886,8 @@ impl Macros {
                 .when(self.picking == Some(PickTarget::Step(index)), |el| {
                     el.child(self.picker_panel())
                 })
-                .into_any_element(),
+                .into_any_element()
+            }
             // Every kind renders the same chip until it is clicked into edit
             // mode; only the inline editors above differ.
             (false, _) => chip

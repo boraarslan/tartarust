@@ -1,7 +1,7 @@
 //! Per-application focus watcher (M4 auto-switch source).
 //!
 //! Watches the focused window's application class and feeds changes to the
-//! engine as [`EngineMsg::FocusedApp`]. The engine decides whether to
+//! engine as [`EngineMessage::FocusedApp`]. The engine decides whether to
 //! auto-switch profiles (matching the class against each profile's
 //! `linked_app`); this module is just the detection I/O.
 //!
@@ -28,7 +28,7 @@ use std::os::unix::net::UnixStream;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
-use crate::ipc_server::EngineMsg;
+use crate::ipc_server::EngineMessage;
 
 /// Trailing-coalesce window for rapid focus changes. Short enough that a profile
 /// switch still feels instant; long enough to swallow a fast tab-through.
@@ -68,7 +68,7 @@ pub fn detect_backend() -> Backend {
 /// Spawn the focus watcher on a dedicated thread, picking the backend by
 /// availability. Runs until the engine channel closes. A missing compositor is
 /// logged, not fatal.
-pub fn spawn(engine_tx: Sender<EngineMsg>) {
+pub fn spawn(engine_tx: Sender<EngineMessage>) {
     let backend = detect_backend();
     tracing::info!(?backend, "app-focus watcher backend");
     std::thread::Builder::new()
@@ -83,7 +83,7 @@ pub fn spawn(engine_tx: Sender<EngineMsg>) {
 
 /// The single consume loop: pull classes from `source`, dedup (ignore unchanged
 /// focus), debounce (trailing-coalesce rapid changes), and emit
-/// [`EngineMsg::FocusedApp`]. Stops when the source ends or the engine channel
+/// [`EngineMessage::FocusedApp`]. Stops when the source ends or the engine channel
 /// closes. This is the only place focus-event policy lives — tested via
 /// `MockSource`.
 ///
@@ -91,7 +91,7 @@ pub fn spawn(engine_tx: Sender<EngineMsg>) {
 /// so the loop can trailing-coalesce — after the first change it waits up to
 /// [`DEBOUNCE`] for a rapidly-following change and keeps only the latest, so a
 /// fast tab-through emits once instead of once per intermediate window.
-pub fn run_loop<S: FocusSource + Send + 'static>(source: S, engine_tx: &Sender<EngineMsg>) {
+pub fn run_loop<S: FocusSource + Send + 'static>(source: S, engine_tx: &Sender<EngineMessage>) {
     let rx = drain_source(source);
     let mut last_emitted: Option<String> = None;
 
@@ -111,7 +111,7 @@ pub fn run_loop<S: FocusSource + Send + 'static>(source: S, engine_tx: &Sender<E
             continue; // unchanged focus
         }
         last_emitted = Some(class.clone());
-        if engine_tx.send(EngineMsg::FocusedApp(class)).is_err() {
+        if engine_tx.send(EngineMessage::FocusedApp(class)).is_err() {
             return; // engine gone
         }
     }
@@ -458,13 +458,13 @@ mod tests {
     }
 
     fn emitted(script: Vec<&str>, gap: Duration) -> Vec<String> {
-        let (tx, rx) = mpsc::channel::<EngineMsg>();
+        let (tx, rx) = mpsc::channel::<EngineMessage>();
         // run_loop drains the source on a helper thread; run it on its own thread
         // and collect until the channel closes.
         let collector = std::thread::spawn(move || {
             rx.into_iter()
                 .filter_map(|m| match m {
-                    EngineMsg::FocusedApp(c) => Some(c),
+                    EngineMessage::FocusedApp(c) => Some(c),
                     _ => None,
                 })
                 .collect::<Vec<_>>()

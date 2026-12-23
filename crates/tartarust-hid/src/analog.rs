@@ -35,7 +35,7 @@ use crate::error::HidError;
 use crate::transport::Transport;
 
 /// Read buffer size for an interface-1 HID input report. Frames are
-/// [`ANALOG_FRAME_LEN`] (24) bytes; the slack tolerates any larger report the
+/// [`ANALOG_FRAME_LENGTH`] (24) bytes; the slack tolerates any larger report the
 /// device might send without a reallocation.
 const READ_BUF_LEN: usize = 64;
 
@@ -348,13 +348,13 @@ impl AnalogReader {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tartarust_protocol::ANALOG_FRAME_LEN;
+    use tartarust_protocol::ANALOG_FRAME_LENGTH;
 
     // The frame-decode logic itself is unit-tested in `tartarust-protocol`
     // (`analog::tests`). Here we only sanity-check the buffer sizing invariant
     // the reader relies on; the rest of `AnalogReader` is hardware-bound.
     #[test]
     fn read_buffer_fits_a_full_frame() {
-        const { assert!(ANALOG_FRAME_LEN <= READ_BUF_LEN) };
+        const { assert!(ANALOG_FRAME_LENGTH <= READ_BUF_LEN) };
     }
 }

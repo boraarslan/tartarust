@@ -125,7 +125,7 @@ fn main() -> Result<()> {
     // columns, then switch to custom-frame display mode (the mode switch is what
     // makes it visible).
     {
-        let cols = lighting::MATRIX_COLS as u8;
+        let cols = lighting::MATRIX_COLUMNS as u8;
         let colors: Vec<Rgb> = (0..cols)
             .map(|i| {
                 // simple gradient so the row is visibly multicolour

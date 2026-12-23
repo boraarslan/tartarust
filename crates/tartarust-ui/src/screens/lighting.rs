@@ -135,7 +135,7 @@ fn apply(store: &Entity<AppState>, effect: Effect, cx: &mut App) {
 
 /// A domain colour as a GPUI paint colour.
 fn paint(c: Rgb) -> Rgba {
-    rgb(u32::from_be_bytes([0, c.r, c.g, c.b]))
+    rgb(u32::from_be_bytes([0, c.red, c.green, c.blue]))
 }
 
 pub struct Lighting {
@@ -666,7 +666,10 @@ fn color_picker(slot: usize, value: Rgb, on_pick: PickHandler, cx: &App) -> impl
                         .font_family(theme::mono(cx))
                         .text_size(theme::sp(14.))
                         .text_color(theme::ink())
-                        .child(format!("#{:02X}{:02X}{:02X}", value.r, value.g, value.b)),
+                        .child(format!(
+                            "#{:02X}{:02X}{:02X}",
+                            value.red, value.green, value.blue
+                        )),
                 ),
         )
 }

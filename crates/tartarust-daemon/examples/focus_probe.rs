@@ -13,7 +13,7 @@
 use std::sync::mpsc;
 
 use tartarust_daemon::appfocus::{self, Backend};
-use tartarust_daemon::ipc_server::EngineMsg;
+use tartarust_daemon::ipc_server::EngineMessage;
 
 fn main() {
     tracing_subscriber::fmt()
@@ -30,7 +30,7 @@ fn main() {
     }
     println!("watching focus changes — focus other windows, Ctrl-C to stop\n");
 
-    let (tx, rx) = mpsc::channel::<EngineMsg>();
+    let (tx, rx) = mpsc::channel::<EngineMessage>();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -41,7 +41,7 @@ fn main() {
         // thread so the runtime keeps the task alive.
         tokio::task::spawn_blocking(move || {
             for msg in rx {
-                if let EngineMsg::FocusedApp(class) = msg {
+                if let EngineMessage::FocusedApp(class) = msg {
                     if class.is_empty() {
                         println!("FocusedApp(<none>)");
                     } else {

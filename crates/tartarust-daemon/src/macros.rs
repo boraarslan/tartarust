@@ -28,17 +28,17 @@ pub fn lower(steps: &[MacroStep]) -> Vec<MacroAction> {
     let mut out = Vec::with_capacity(steps.len());
     for step in steps {
         match step {
-            MacroStep::Press { key } => {
+            MacroStep::Press { key_name: key } => {
                 if let Some(code) = parse(key) {
                     out.push(MacroAction::Emit(vec![*KeyEvent::new(code, 1)]));
                 }
             }
-            MacroStep::Release { key } => {
+            MacroStep::Release { key_name: key } => {
                 if let Some(code) = parse(key) {
                     out.push(MacroAction::Emit(vec![*KeyEvent::new(code, 0)]));
                 }
             }
-            MacroStep::Delay { ms } => {
+            MacroStep::Delay { milliseconds: ms } => {
                 out.push(MacroAction::Delay(Duration::from_millis(*ms)));
             }
         }
@@ -63,10 +63,10 @@ mod tests {
     fn press_release_lower_to_key_events() {
         let steps = vec![
             MacroStep::Press {
-                key: "KEY_A".into(),
+                key_name: "KEY_A".into(),
             },
             MacroStep::Release {
-                key: "KEY_A".into(),
+                key_name: "KEY_A".into(),
             },
         ];
         let actions = lower(&steps);
@@ -89,13 +89,13 @@ mod tests {
     fn delays_preserved_and_summed() {
         let steps = vec![
             MacroStep::Press {
-                key: "KEY_H".into(),
+                key_name: "KEY_H".into(),
             },
-            MacroStep::Delay { ms: 50 },
+            MacroStep::Delay { milliseconds: 50 },
             MacroStep::Release {
-                key: "KEY_H".into(),
+                key_name: "KEY_H".into(),
             },
-            MacroStep::Delay { ms: 30 },
+            MacroStep::Delay { milliseconds: 30 },
         ];
         let actions = lower(&steps);
         assert_eq!(actions.len(), 4);
@@ -116,10 +116,10 @@ mod tests {
     fn unknown_key_name_skipped() {
         let steps = vec![
             MacroStep::Press {
-                key: "KEY_NOPE".into(),
+                key_name: "KEY_NOPE".into(),
             },
             MacroStep::Press {
-                key: "KEY_A".into(),
+                key_name: "KEY_A".into(),
             },
         ];
         let actions = lower(&steps);

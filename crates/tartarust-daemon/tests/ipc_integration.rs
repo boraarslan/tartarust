@@ -3,14 +3,14 @@
 //! unit tests (which call `Engine::apply` directly) do not cover.
 //!
 //! No device and no root are needed: we bind a temp socket, run a real `Engine`
-//! on a background thread fed by the same `EngineMsg` channel the daemon uses,
+//! on a background thread fed by the same `EngineMessage` channel the daemon uses,
 //! and drive it through a real `UnixStream` client.
 
 use std::sync::mpsc;
 use std::thread;
 
 use tartarust_daemon::engine::Engine;
-use tartarust_daemon::ipc_server::{self, EngineMsg};
+use tartarust_daemon::ipc_server::{self, EngineMessage};
 use tartarust_daemon::state::Config;
 use tartarust_ipc::{Request, Response};
 
@@ -47,11 +47,11 @@ fn ipc_server_handles_requests_over_a_real_socket() {
     let _ = std::fs::remove_file(socket.with_extension("lock"));
 
     // Engine on a background thread, fed by the channel the daemon uses.
-    let (engine_tx, engine_rx) = mpsc::channel::<EngineMsg>();
+    let (engine_tx, engine_rx) = mpsc::channel::<EngineMessage>();
     let mut engine = Engine::new(Config::default_single());
     let engine_thread = thread::spawn(move || {
         for msg in engine_rx {
-            if let EngineMsg::Ipc(request, reply) = msg {
+            if let EngineMessage::Ipc(request, reply) = msg {
                 let (response, _cmds) = engine.apply(request, "test");
                 let _ = reply.send(response);
             }
@@ -128,11 +128,11 @@ fn ipc_server_rejects_oversized_request_line() {
     // Stale `.lock` sidecar cleanup — see the companion test.
     let _ = std::fs::remove_file(socket.with_extension("lock"));
 
-    let (engine_tx, engine_rx) = mpsc::channel::<EngineMsg>();
+    let (engine_tx, engine_rx) = mpsc::channel::<EngineMessage>();
     let mut engine = Engine::new(Config::default_single());
     let engine_thread = thread::spawn(move || {
         for msg in engine_rx {
-            if let EngineMsg::Ipc(request, reply) = msg {
+            if let EngineMessage::Ipc(request, reply) = msg {
                 let (response, _cmds) = engine.apply(request, "test");
                 let _ = reply.send(response);
             }

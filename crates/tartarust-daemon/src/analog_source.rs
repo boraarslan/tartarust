@@ -3,7 +3,7 @@
 //! In analog mode the keypad is switched out of normal HID into DRIVER mode (see
 //! [`tartarust_hid::AnalogReader`]), where the GRID streams raw per-key pressure
 //! instead of keystrokes. This module turns that pressure stream into the SAME
-//! [`EngineMsg::Input`] events the digital reader ([`crate::pipeline::spawn_reader`])
+//! [`EngineMessage::Input`] events the digital reader ([`crate::pipeline::spawn_reader`])
 //! produces — so the engine, binds, Hypershift, and macros all work on top of
 //! analog with zero engine changes.
 //!
@@ -68,7 +68,7 @@ use tartarust_hid::AnalogReader;
 use tartarust_protocol::{ANALOG_KEY_COUNT, AnalogFrame};
 
 use crate::engine::parse_key;
-use crate::ipc_server::EngineMsg;
+use crate::ipc_server::EngineMessage;
 use crate::state::{AnalogConfig, AnalogKey};
 
 /// A live actuation update destined for the running actuator (from
@@ -78,7 +78,7 @@ pub struct ActuationUpdate {
     /// Analog byte index to reconfigure.
     pub index: usize,
     /// The new settings for that key.
-    pub key: AnalogKey,
+    pub settings: AnalogKey,
 }
 
 /// The key codes the analog source CURRENTLY synthesizes from pressure, shared
@@ -303,8 +303,8 @@ fn resolve_actuator(index: usize, key: &AnalogKey) -> Option<KeyActuator> {
         );
         return None;
     }
-    let primary = parse_key(&key.key).or_else(|| {
-        tracing::warn!(name = %key.key, index, "analog key has unknown evdev name; skipping");
+    let primary = parse_key(&key.key_name).or_else(|| {
+        tracing::warn!(name = %key.key_name, index, "analog key has unknown evdev name; skipping");
         None
     })?;
 
@@ -538,7 +538,7 @@ impl Drop for AnalogSource {
 /// worker even starts) and republished by the loop after every applied update.
 pub fn spawn(
     config: AnalogConfig,
-    tx: Sender<EngineMsg>,
+    tx: Sender<EngineMessage>,
     armed: &'static AtomicBool,
     snapshot: Arc<AnalogSnapshot>,
     updates: Receiver<ActuationUpdate>,
@@ -669,7 +669,7 @@ pub fn spawn(
 fn run_loop(
     reader: &mut AnalogReader,
     actuator: &mut Actuator,
-    tx: &Sender<EngineMsg>,
+    tx: &Sender<EngineMessage>,
     stop: &AtomicBool,
     poll_timeout: Duration,
     snapshot: &AnalogSnapshot,
@@ -682,8 +682,8 @@ fn run_loop(
         // releases so nothing sticks on the sink.
         let mut applied_any = false;
         while let Ok(update) = updates.try_recv() {
-            for (code, value) in actuator.apply_update(update.index, &update.key) {
-                if tx.send(EngineMsg::Input(code.0, value)).is_err() {
+            for (code, value) in actuator.apply_update(update.index, &update.settings) {
+                if tx.send(EngineMessage::Input(code.0, value)).is_err() {
                     return; // engine gone
                 }
             }
@@ -707,7 +707,7 @@ fn run_loop(
                 // idle gaps because the device only emits on change.
                 snapshot.store_frame(&frame);
                 for (code, value) in actuator.on_frame(&frame) {
-                    if tx.send(EngineMsg::Input(code.0, value)).is_err() {
+                    if tx.send(EngineMessage::Input(code.0, value)).is_err() {
                         return; // engine gone
                     }
                 }
@@ -725,9 +725,9 @@ fn run_loop(
                 tracing::error!(?err, "analog read error; source stopping");
                 let releases = actuator.release_all();
                 for (code, value) in releases {
-                    let _ = tx.send(EngineMsg::Input(code.0, value));
+                    let _ = tx.send(EngineMessage::Input(code.0, value));
                 }
-                let _ = tx.send(EngineMsg::ReleaseAll);
+                let _ = tx.send(EngineMessage::ReleaseAll);
                 return;
             }
         }
@@ -760,7 +760,7 @@ mod tests {
             assert!(
                 resolve_actuator(index, key).is_some(),
                 "built-in map entry {index} ({}) must resolve",
-                key.key
+                key.key_name
             );
         }
     }
@@ -771,7 +771,7 @@ mod tests {
         keys.insert(
             index.to_string(),
             AnalogKey {
-                key: key.into(),
+                key_name: key.into(),
                 actuation_point: DEFAULT_ACTUATION_POINT,
                 release_point: DEFAULT_ACTUATION_POINT - DEFAULT_HYSTERESIS,
                 second_actuation_point: None,
@@ -790,7 +790,7 @@ mod tests {
         keys.insert(
             index.to_string(),
             AnalogKey {
-                key: key.into(),
+                key_name: key.into(),
                 actuation_point: 0x60,
                 release_point: 0x50, // hysteresis margin 0x10
                 second_actuation_point: Some(0xC0),
@@ -933,7 +933,7 @@ mod tests {
         keys.insert(
             "3".to_string(),
             AnalogKey {
-                key: "KEY_A".into(),
+                key_name: "KEY_A".into(),
                 actuation_point: DEFAULT_ACTUATION_POINT,
                 release_point: DEFAULT_ACTUATION_POINT - DEFAULT_HYSTERESIS,
                 second_actuation_point: None,
@@ -943,7 +943,7 @@ mod tests {
         keys.insert(
             "7".to_string(),
             AnalogKey {
-                key: "KEY_B".into(),
+                key_name: "KEY_B".into(),
                 actuation_point: DEFAULT_ACTUATION_POINT,
                 release_point: DEFAULT_ACTUATION_POINT - DEFAULT_HYSTERESIS,
                 second_actuation_point: None,
@@ -992,7 +992,7 @@ mod tests {
             keys.insert(
                 index.to_string(),
                 AnalogKey {
-                    key: name.into(),
+                    key_name: name.into(),
                     actuation_point: DEFAULT_ACTUATION_POINT,
                     release_point: DEFAULT_ACTUATION_POINT - DEFAULT_HYSTERESIS,
                     second_actuation_point: None,
@@ -1069,7 +1069,7 @@ mod tests {
         keys.insert(
             "5".to_string(),
             AnalogKey {
-                key: "KEY_Q".into(),
+                key_name: "KEY_Q".into(),
                 actuation_point: 0x60,
                 release_point: 0x80, // invalid: above actuation
                 second_actuation_point: None,
@@ -1100,7 +1100,7 @@ mod tests {
         keys.insert(
             "5".to_string(),
             AnalogKey {
-                key: "KEY_Q".into(),
+                key_name: "KEY_Q".into(),
                 actuation_point: 0,
                 release_point: 0,
                 second_actuation_point: Some(0),
@@ -1131,7 +1131,7 @@ mod tests {
         keys.insert(
             "5".to_string(),
             AnalogKey {
-                key: "KEY_Q".into(),
+                key_name: "KEY_Q".into(),
                 actuation_point: 0x60,
                 release_point: 0x50,
                 second_actuation_point: Some(0xC0),
@@ -1153,7 +1153,7 @@ mod tests {
 
     fn key_cfg(key: &str, act: u8, rel: u8) -> AnalogKey {
         AnalogKey {
-            key: key.into(),
+            key_name: key.into(),
             actuation_point: act,
             release_point: rel,
             second_actuation_point: None,
@@ -1271,7 +1271,7 @@ mod tests {
         keys.insert(
             "0".to_string(),
             AnalogKey {
-                key: "KEY_Q".into(),
+                key_name: "KEY_Q".into(),
                 actuation_point: 0x60,
                 release_point: 0x50,
                 second_actuation_point: None,
@@ -1288,7 +1288,7 @@ mod tests {
         keys.insert(
             "2".to_string(),
             AnalogKey {
-                key: "KEY_B".into(),
+                key_name: "KEY_B".into(),
                 actuation_point: 0x60,
                 release_point: 0x50,
                 second_actuation_point: Some(0xC0),
@@ -1320,7 +1320,7 @@ mod tests {
         a.apply_update(
             5,
             &AnalogKey {
-                key: "KEY_Q".into(),
+                key_name: "KEY_Q".into(),
                 actuation_point: 0x60,
                 release_point: 0x50,
                 second_actuation_point: Some(0xC0),

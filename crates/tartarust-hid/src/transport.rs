@@ -107,7 +107,7 @@ impl Transport {
         #[allow(unsafe_code)]
         let res = unsafe { ioctl::hidiocsfeature(self.file.as_raw_fd(), &mut buf) };
         res.map_err(|source| HidError::Ioctl {
-            op: "HIDIOCSFEATURE",
+            operation: "HIDIOCSFEATURE",
             source,
         })?;
         Ok(())
@@ -124,7 +124,7 @@ impl Transport {
     /// `== FEATURE_BUF_LEN`: an unnumbered report-id-0 GET may legitimately
     /// return 90 body bytes (no report-id prefix counted), per the framing note
     /// at the top of this module — a `== 91` check would reject every valid read.
-    pub fn recv(&self) -> Result<RazerReport, HidError> {
+    pub fn receive(&self) -> Result<RazerReport, HidError> {
         let mut buf = [0u8; FEATURE_BUF_LEN];
         buf[0] = 0x00; // report id to request (unnumbered)
 
@@ -132,7 +132,7 @@ impl Transport {
         #[allow(unsafe_code)]
         let res = unsafe { ioctl::hidiocgfeature(self.file.as_raw_fd(), &mut buf) };
         let count = res.map_err(|source| HidError::Ioctl {
-            op: "HIDIOCGFEATURE",
+            operation: "HIDIOCGFEATURE",
             source,
         })?;
 
@@ -161,7 +161,7 @@ impl Transport {
 
             self.send(request)?;
             std::thread::sleep(SET_GET_DELAY);
-            let response = self.recv()?;
+            let response = self.receive()?;
 
             // Header echo check — also our offset-correctness discriminator.
             if response.command_class != request.command_class

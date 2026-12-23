@@ -26,7 +26,7 @@ use evdev::uinput::VirtualDevice;
 use evdev::{AttributeSet, Device, EventType, KeyCode, KeyEvent};
 
 use tartarust_daemon::engine::Engine;
-use tartarust_daemon::ipc_server::EngineMsg;
+use tartarust_daemon::ipc_server::EngineMessage;
 use tartarust_daemon::state::{AnalogConfig, Config, InputMode};
 use tartarust_daemon::{input, output, pipeline};
 
@@ -175,16 +175,16 @@ fn test_config() -> Config {
             name: "hi".into(),
             steps: vec![
                 MacroStep::Press {
-                    key: "KEY_H".into(),
+                    key_name: "KEY_H".into(),
                 },
                 MacroStep::Release {
-                    key: "KEY_H".into(),
+                    key_name: "KEY_H".into(),
                 },
                 MacroStep::Press {
-                    key: "KEY_I".into(),
+                    key_name: "KEY_I".into(),
                 },
                 MacroStep::Release {
-                    key: "KEY_I".into(),
+                    key_name: "KEY_I".into(),
                 },
             ],
         },
@@ -273,7 +273,7 @@ fn synthetic_loopback_remaps_keys_hypershift_and_macros() {
     input::grab_unchecked(&mut node).expect("grab source");
 
     // 5. Wire the REAL pipeline: reader -> engine -> output sink.
-    let (engine_tx, engine_rx) = mpsc::channel::<EngineMsg>();
+    let (engine_tx, engine_rx) = mpsc::channel::<EngineMessage>();
     let device = tartarust_daemon::device::spawn(); // no real device; lighting no-ops
     let _reader = pipeline::spawn_reader(node, engine_tx, Arc::new(RwLock::new(HashSet::new())));
     let engine = Engine::new(test_config());
@@ -340,7 +340,7 @@ fn synthetic_loopback_remaps_keys_hypershift_and_macros() {
 }
 
 /// Regression (#2): if the reader's fd dies while a key is held, the reader's
-/// exit must trigger `EngineMsg::ReleaseAll` so the held output key is released
+/// exit must trigger `EngineMessage::ReleaseAll` so the held output key is released
 /// on the sink (no stuck key).
 ///
 /// The fd is severed via `EVIOCREVOKE` — the real-world case ReleaseAll
@@ -351,7 +351,7 @@ fn synthetic_loopback_remaps_keys_hypershift_and_macros() {
 /// the ordinary key-up path and a deleted ReleaseAll send would keep this test
 /// green (the exact regression it exists to catch). A revoked client gets
 /// `ENODEV` with NO synthesized ups, so the KEY_B(0) asserted below can only
-/// come from `EngineMsg::ReleaseAll`.
+/// come from `EngineMessage::ReleaseAll`.
 #[test]
 fn revoke_mid_hold_releases_held_keys() {
     use std::os::fd::{AsRawFd, BorrowedFd};
@@ -396,7 +396,7 @@ fn revoke_mid_hold_releases_held_keys() {
         .try_clone_to_owned()
         .expect("dup source fd");
 
-    let (engine_tx, engine_rx) = mpsc::channel::<EngineMsg>();
+    let (engine_tx, engine_rx) = mpsc::channel::<EngineMessage>();
     let device = tartarust_daemon::device::spawn();
     let _reader = pipeline::spawn_reader(node, engine_tx, Arc::new(RwLock::new(HashSet::new())));
     let engine = Engine::new(test_config()); // KEY_A -> KEY_B
@@ -423,7 +423,7 @@ fn revoke_mid_hold_releases_held_keys() {
 
     // Sever the reader via EVIOCREVOKE (see the test doc for why NOT
     // `drop(source)`): its next read errors with ENODEV — with no synthesized
-    // key-ups — so the reader sends EngineMsg::ReleaseAll and the engine
+    // key-ups — so the reader sends EngineMessage::ReleaseAll and the engine
     // releases the held output (KEY_B) on the sink. `ioctl` is declared
     // locally to avoid a libc dependency for one call.
     const EVIOCREVOKE: std::os::raw::c_ulong = 0x4004_4591; // _IOW('E', 0x91, int)
@@ -541,7 +541,7 @@ fn nkro_eight_simultaneous_keys_pass_through() {
     input::grab_unchecked(&mut node).expect("grab source");
 
     // 5. Wire the REAL pipeline with a passthrough config.
-    let (engine_tx, engine_rx) = mpsc::channel::<EngineMsg>();
+    let (engine_tx, engine_rx) = mpsc::channel::<EngineMessage>();
     let device = tartarust_daemon::device::spawn();
     let _reader = pipeline::spawn_reader(node, engine_tx, Arc::new(RwLock::new(HashSet::new())));
     let engine = Engine::new(passthrough_config());
@@ -656,7 +656,7 @@ fn drop_set_filters_claimed_key_but_passes_unclaimed() {
     //    analog source's role as the set's single writer.
     let drop_keys: tartarust_daemon::analog_source::ClaimedKeys =
         Arc::new(RwLock::new(HashSet::from([KeyCode::KEY_A.0])));
-    let (engine_tx, engine_rx) = mpsc::channel::<EngineMsg>();
+    let (engine_tx, engine_rx) = mpsc::channel::<EngineMessage>();
     let device = tartarust_daemon::device::spawn();
     let _reader = pipeline::spawn_reader(node, engine_tx, drop_keys.clone());
     let engine = Engine::new(test_config()); // KEY_A -> KEY_B; KEY_B -> macro(H, I)
@@ -807,7 +807,7 @@ fn thumb_alt_base_remap_in_four_way_mode() {
     let mut node = input::open_node(&source_path).expect("open source node");
     input::grab_unchecked(&mut node).expect("grab source");
 
-    let (engine_tx, engine_rx) = mpsc::channel::<EngineMsg>();
+    let (engine_tx, engine_rx) = mpsc::channel::<EngineMessage>();
     let device = tartarust_daemon::device::spawn();
     let _reader = pipeline::spawn_reader(node, engine_tx, Arc::new(RwLock::new(HashSet::new())));
     let engine = Engine::new(config);
@@ -900,7 +900,7 @@ fn two_source_nodes_feed_one_engine() {
         .set_nonblocking(true)
         .expect("set sink non-blocking");
 
-    let (engine_tx, engine_rx) = mpsc::channel::<EngineMsg>();
+    let (engine_tx, engine_rx) = mpsc::channel::<EngineMessage>();
     let no_drop: Arc<RwLock<HashSet<u16>>> = Arc::new(RwLock::new(HashSet::new()));
     for path in [&grid_path, &thumb_path] {
         drop(open_with_retry(path));

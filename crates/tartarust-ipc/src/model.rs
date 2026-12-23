@@ -138,18 +138,18 @@ pub enum WaveDirection {
 /// An 8-bit-per-channel RGB color.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rgb {
-    /// Red.
-    pub r: u8,
-    /// Green.
-    pub g: u8,
-    /// Blue.
-    pub b: u8,
+    #[serde(rename = "r")]
+    pub red: u8,
+    #[serde(rename = "g")]
+    pub green: u8,
+    #[serde(rename = "b")]
+    pub blue: u8,
 }
 
 impl Rgb {
     /// Construct a color.
-    pub const fn new(r: u8, g: u8, b: u8) -> Self {
-        Self { r, g, b }
+    pub const fn new(red: u8, green: u8, blue: u8) -> Self {
+        Self { red, green, blue }
     }
 }
 
@@ -178,17 +178,20 @@ pub enum MacroStep {
     /// Press a key (evdev name), no release.
     Press {
         /// Key to press.
-        key: String,
+        #[serde(rename = "key")]
+        key_name: String,
     },
     /// Release a key.
     Release {
         /// Key to release.
-        key: String,
+        #[serde(rename = "key")]
+        key_name: String,
     },
     /// Wait this many milliseconds.
     Delay {
         /// Milliseconds.
-        ms: u64,
+        #[serde(rename = "ms")]
+        milliseconds: u64,
     },
 }
 
@@ -222,7 +225,7 @@ impl Macro {
     /// layers them on at its boundary.
     pub fn validate(&self) -> Result<(), String> {
         for step in &self.steps {
-            if let MacroStep::Delay { ms } = step
+            if let MacroStep::Delay { milliseconds: ms } = step
                 && *ms > MAX_MACRO_DELAY_MS
             {
                 return Err(format!(
@@ -418,12 +421,12 @@ mod tests {
         let mut m = Macro {
             name: "m".into(),
             steps: vec![MacroStep::Delay {
-                ms: MAX_MACRO_DELAY_MS,
+                milliseconds: MAX_MACRO_DELAY_MS,
             }],
         };
         assert_eq!(m.validate(), Ok(()));
         m.steps.push(MacroStep::Delay {
-            ms: MAX_MACRO_DELAY_MS + 1,
+            milliseconds: MAX_MACRO_DELAY_MS + 1,
         });
         let err = m.validate().unwrap_err();
         assert!(err.contains("delay"), "want a delay-cap error, got: {err}");

@@ -51,19 +51,19 @@ const EXT_MATRIX_FRAME_ID: u8 = 0x03; // command_id for set_custom_frame
 
 /// Matrix geometry for the Tartarus Pro: 1 row × 21 columns.
 pub const MATRIX_ROWS: usize = 1;
-pub const MATRIX_COLS: usize = 21;
+pub const MATRIX_COLUMNS: usize = 21;
 
 /// An 8-bit-per-channel RGB colour.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rgb {
-    pub r: u8,
-    pub g: u8,
-    pub b: u8,
+    pub red: u8,
+    pub green: u8,
+    pub blue: u8,
 }
 
 impl Rgb {
-    pub const fn new(r: u8, g: u8, b: u8) -> Self {
-        Self { r, g, b }
+    pub const fn new(red: u8, green: u8, blue: u8) -> Self {
+        Self { red, green, blue }
     }
 }
 
@@ -82,7 +82,7 @@ pub enum WaveDirection {
 
 /// Build the shared effect base command: args[0]=storage, args[1]=led,
 /// args[2]=effect; `data_size = arg_size`. Callers layer effect-specific bytes
-/// onto `cmd.args`, then frame it with [`Command::to_report`] — so the crc is
+/// onto `cmd.arguments`, then frame it with [`Command::to_report`] — so the crc is
 /// computed exactly once, after all mutation.
 fn effect_base(tid: TransactionId, arg_size: u8, effect_id: u8) -> Command {
     Command::new(
@@ -110,10 +110,10 @@ pub fn effect_spectrum() -> RazerReport {
 /// args[5]=0x01, args[6..9]=R,G,B.
 pub fn effect_static(c: Rgb) -> RazerReport {
     let mut cmd = effect_base(TransactionId::Lighting, 0x09, EFFECT_STATIC);
-    cmd.args[5] = 0x01;
-    cmd.args[6] = c.r;
-    cmd.args[7] = c.g;
-    cmd.args[8] = c.b;
+    cmd.arguments[5] = 0x01;
+    cmd.arguments[6] = c.red;
+    cmd.arguments[7] = c.green;
+    cmd.arguments[8] = c.blue;
     cmd.to_report()
 }
 
@@ -121,8 +121,8 @@ pub fn effect_static(c: Rgb) -> RazerReport {
 /// args[3]=direction, args[4]=0x28 (fixed speed).
 pub fn effect_wave(direction: WaveDirection) -> RazerReport {
     let mut cmd = effect_base(TransactionId::Lighting, 0x06, EFFECT_WAVE);
-    cmd.args[3] = direction as u8;
-    cmd.args[4] = 0x28; // fixed speed; lower is faster (OpenRazer default)
+    cmd.arguments[3] = direction as u8;
+    cmd.arguments[4] = 0x28; // fixed speed; lower is faster (OpenRazer default)
     cmd.to_report()
 }
 
@@ -130,11 +130,11 @@ pub fn effect_wave(direction: WaveDirection) -> RazerReport {
 /// args[4]=speed (clamped 1..=4), args[5]=0x01, args[6..9]=R,G,B.
 pub fn effect_reactive(speed: u8, c: Rgb) -> RazerReport {
     let mut cmd = effect_base(TransactionId::Lighting, 0x09, EFFECT_REACTIVE);
-    cmd.args[4] = speed.clamp(0x01, 0x04);
-    cmd.args[5] = 0x01;
-    cmd.args[6] = c.r;
-    cmd.args[7] = c.g;
-    cmd.args[8] = c.b;
+    cmd.arguments[4] = speed.clamp(0x01, 0x04);
+    cmd.arguments[5] = 0x01;
+    cmd.arguments[6] = c.red;
+    cmd.arguments[7] = c.green;
+    cmd.arguments[8] = c.blue;
     cmd.to_report()
 }
 
@@ -142,11 +142,11 @@ pub fn effect_reactive(speed: u8, c: Rgb) -> RazerReport {
 /// args[5]=0x01, args[6..9]=R,G,B. **Uses transaction id 0x3F.**
 pub fn effect_breathing_single(c: Rgb) -> RazerReport {
     let mut cmd = effect_base(TransactionId::Breathing, 0x09, EFFECT_BREATHING);
-    cmd.args[3] = 0x01;
-    cmd.args[5] = 0x01;
-    cmd.args[6] = c.r;
-    cmd.args[7] = c.g;
-    cmd.args[8] = c.b;
+    cmd.arguments[3] = 0x01;
+    cmd.arguments[5] = 0x01;
+    cmd.arguments[6] = c.red;
+    cmd.arguments[7] = c.green;
+    cmd.arguments[8] = c.blue;
     cmd.to_report()
 }
 
@@ -154,14 +154,14 @@ pub fn effect_breathing_single(c: Rgb) -> RazerReport {
 /// args[5]=0x02, args[6..9]=RGB1, args[9..12]=RGB2. **Uses transaction id 0x3F.**
 pub fn effect_breathing_dual(c1: Rgb, c2: Rgb) -> RazerReport {
     let mut cmd = effect_base(TransactionId::Breathing, 0x0C, EFFECT_BREATHING);
-    cmd.args[3] = 0x02;
-    cmd.args[5] = 0x02;
-    cmd.args[6] = c1.r;
-    cmd.args[7] = c1.g;
-    cmd.args[8] = c1.b;
-    cmd.args[9] = c2.r;
-    cmd.args[10] = c2.g;
-    cmd.args[11] = c2.b;
+    cmd.arguments[3] = 0x02;
+    cmd.arguments[5] = 0x02;
+    cmd.arguments[6] = c1.red;
+    cmd.arguments[7] = c1.green;
+    cmd.arguments[8] = c1.blue;
+    cmd.arguments[9] = c2.red;
+    cmd.arguments[10] = c2.green;
+    cmd.arguments[11] = c2.blue;
     cmd.to_report()
 }
 
@@ -175,7 +175,7 @@ pub fn effect_breathing_random() -> RazerReport {
 /// (clamped 1..=3).
 pub fn effect_starlight_random(speed: u8) -> RazerReport {
     let mut cmd = effect_base(TransactionId::Lighting, 0x06, EFFECT_STARLIGHT);
-    cmd.args[4] = speed.clamp(0x01, 0x03);
+    cmd.arguments[4] = speed.clamp(0x01, 0x03);
     cmd.to_report()
 }
 
@@ -183,11 +183,11 @@ pub fn effect_starlight_random(speed: u8) -> RazerReport {
 /// (1..=3), args[5]=0x01, args[6..9]=R,G,B.
 pub fn effect_starlight_single(speed: u8, c: Rgb) -> RazerReport {
     let mut cmd = effect_base(TransactionId::Lighting, 0x09, EFFECT_STARLIGHT);
-    cmd.args[4] = speed.clamp(0x01, 0x03);
-    cmd.args[5] = 0x01;
-    cmd.args[6] = c.r;
-    cmd.args[7] = c.g;
-    cmd.args[8] = c.b;
+    cmd.arguments[4] = speed.clamp(0x01, 0x03);
+    cmd.arguments[5] = 0x01;
+    cmd.arguments[6] = c.red;
+    cmd.arguments[7] = c.green;
+    cmd.arguments[8] = c.blue;
     cmd.to_report()
 }
 
@@ -195,14 +195,14 @@ pub fn effect_starlight_single(speed: u8, c: Rgb) -> RazerReport {
 /// args[5]=0x02, args[6..9]=RGB1, args[9..12]=RGB2.
 pub fn effect_starlight_dual(speed: u8, c1: Rgb, c2: Rgb) -> RazerReport {
     let mut cmd = effect_base(TransactionId::Lighting, 0x0C, EFFECT_STARLIGHT);
-    cmd.args[4] = speed.clamp(0x01, 0x03);
-    cmd.args[5] = 0x02;
-    cmd.args[6] = c1.r;
-    cmd.args[7] = c1.g;
-    cmd.args[8] = c1.b;
-    cmd.args[9] = c2.r;
-    cmd.args[10] = c2.g;
-    cmd.args[11] = c2.b;
+    cmd.arguments[4] = speed.clamp(0x01, 0x03);
+    cmd.arguments[5] = 0x02;
+    cmd.arguments[6] = c1.red;
+    cmd.arguments[7] = c1.green;
+    cmd.arguments[8] = c1.blue;
+    cmd.arguments[9] = c2.red;
+    cmd.arguments[10] = c2.green;
+    cmd.arguments[11] = c2.blue;
     cmd.to_report()
 }
 
@@ -250,7 +250,7 @@ pub fn set_custom_frame(
             "custom frame stop_col < start_col",
         ));
     }
-    if (stop_col as usize) >= MATRIX_COLS {
+    if (stop_col as usize) >= MATRIX_COLUMNS {
         return Err(ProtocolError::InvalidArgument(
             "custom frame stop_col beyond matrix width",
         ));
@@ -274,9 +274,9 @@ pub fn set_custom_frame(
     args[4] = stop_col;
     for (i, c) in colors.iter().enumerate() {
         let base = 5 + i * 3;
-        args[base] = c.r;
-        args[base + 1] = c.g;
-        args[base + 2] = c.b;
+        args[base] = c.red;
+        args[base + 1] = c.green;
+        args[base + 2] = c.blue;
     }
 
     Ok(Command::new(
@@ -415,8 +415,10 @@ mod tests {
     #[test]
     fn set_custom_frame_full_row() {
         // 21 columns -> 0..=20, 21 colours, 5 + 63 = 68 bytes ≤ 80.
-        let colors: Vec<Rgb> = (0..MATRIX_COLS as u8).map(|i| Rgb::new(i, i, i)).collect();
-        let r = set_custom_frame(0, 0, (MATRIX_COLS - 1) as u8, &colors).unwrap();
+        let colors: Vec<Rgb> = (0..MATRIX_COLUMNS as u8)
+            .map(|i| Rgb::new(i, i, i))
+            .collect();
+        let r = set_custom_frame(0, 0, (MATRIX_COLUMNS - 1) as u8, &colors).unwrap();
         assert_eq!(r.arguments[4], 20);
         assert_eq!(&r.arguments[5..8], &[0, 0, 0]);
         assert_eq!(&r.arguments[5 + 60..5 + 63], &[20, 20, 20]);

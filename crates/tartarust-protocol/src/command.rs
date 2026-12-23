@@ -40,7 +40,7 @@ pub struct Command {
     pub command_class: u8,
     pub command_id: u8,
     pub data_size: u8,
-    pub args: [u8; 80],
+    pub arguments: [u8; 80],
 }
 
 impl Command {
@@ -65,7 +65,7 @@ impl Command {
             command_class,
             command_id,
             data_size,
-            args: buf,
+            arguments: buf,
         }
     }
 
@@ -78,7 +78,7 @@ impl Command {
         report.data_size = self.data_size;
         report.command_class = self.command_class;
         report.command_id = self.command_id;
-        report.arguments = self.args;
+        report.arguments = self.arguments;
         report.update_crc();
         report
     }

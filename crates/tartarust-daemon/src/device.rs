@@ -2,7 +2,7 @@
 //!
 //! Exactly one thread holds the control-interface transport and serializes all
 //! lighting / brightness / info traffic to the device. The engine and IPC
-//! layers never touch hidraw directly — they post [`DeviceCmd`]s here. This
+//! layers never touch hidraw directly — they post [`DeviceCommand`]s here. This
 //! mirrors the uinput output thread: one owner, fed by a channel.
 //!
 //! ## Brightness needs no "acquire" step
@@ -34,7 +34,7 @@ const EPIPE_RETRY_DELAY: Duration = Duration::from_millis(20);
 
 /// A command for the device thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DeviceCmd {
+pub enum DeviceCommand {
     /// Apply a full lighting state (effect + brightness).
     ApplyLighting(LightingState),
     /// Set just the brightness. Applied directly — no acquire step needed.
@@ -49,13 +49,13 @@ pub struct DeviceHandle {
 
 /// Internal job: a command plus an optional reply slot for queries.
 enum Job {
-    Cmd(DeviceCmd),
+    Cmd(DeviceCommand),
     Query(std::sync::mpsc::Sender<DeviceInfo>),
 }
 
 impl DeviceHandle {
     /// Post a fire-and-forget command (lighting / brightness).
-    pub fn send(&self, cmd: DeviceCmd) {
+    pub fn send(&self, cmd: DeviceCommand) {
         let _ = self.tx.send(Job::Cmd(cmd));
     }
 
@@ -129,12 +129,12 @@ fn device_loop(rx: Receiver<Job>) {
 
     for job in rx {
         match job {
-            Job::Cmd(DeviceCmd::ApplyLighting(state)) => {
+            Job::Cmd(DeviceCommand::ApplyLighting(state)) => {
                 if let Some(t) = transport.as_mut() {
                     apply_lighting(t, &state);
                 }
             }
-            Job::Cmd(DeviceCmd::SetBrightness(level)) => {
+            Job::Cmd(DeviceCommand::SetBrightness(level)) => {
                 if let Some(t) = transport.as_mut() {
                     send(t, device::set_brightness(level), "brightness");
                 }
@@ -213,7 +213,7 @@ fn effect_report(effect: &Effect) -> RazerReport {
 }
 
 fn rgb(c: Rgb) -> lighting::Rgb {
-    lighting::Rgb::new(c.r, c.g, c.b)
+    lighting::Rgb::new(c.red, c.green, c.blue)
 }
 
 fn wave_dir(d: WaveDirection) -> lighting::WaveDirection {

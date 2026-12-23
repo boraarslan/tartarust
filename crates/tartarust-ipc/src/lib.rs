@@ -90,16 +90,20 @@ pub enum Request {
     /// to the same app would make auto-switch ambiguous.
     DuplicateProfile {
         /// Profile to copy.
-        from: String,
+        #[serde(rename = "from")]
+        source_name: String,
         /// Name for the copy (must be unique).
-        to: String,
+        #[serde(rename = "to")]
+        new_name: String,
     },
     /// Rename an existing profile.
     RenameProfile {
         /// Current name.
-        from: String,
+        #[serde(rename = "from")]
+        current_name: String,
         /// New name.
-        to: String,
+        #[serde(rename = "to")]
+        new_name: String,
     },
     /// Delete a profile. The active/last profile cannot be deleted.
     DeleteProfile {
@@ -194,7 +198,8 @@ pub enum Request {
         /// Which layer (base or Hypershift).
         layer: Layer,
         /// Physical key, by evdev name (`KEY_*`).
-        key: String,
+        #[serde(rename = "key")]
+        key_name: String,
         /// New action; `None` removes the bind (falls back to passthrough).
         action: Option<BindAction>,
     },
@@ -346,7 +351,8 @@ pub struct AnalogKeyConfig {
     /// Analog byte index (`0..23`).
     pub index: u8,
     /// The evdev key this index maps to (`"KEY_Q"`).
-    pub key: String,
+    #[serde(rename = "key")]
+    pub key_name: String,
     /// Pressure at/above which the key registers as DOWN.
     pub actuation_point: u8,
     /// Pressure below which a held key registers as UP.
@@ -493,12 +499,12 @@ mod tests {
             Request::GetProfile { name: "fps".into() },
             Request::CreateProfile { name: "fps".into() },
             Request::DuplicateProfile {
-                from: "fps".into(),
-                to: "fps (copy)".into(),
+                source_name: "fps".into(),
+                new_name: "fps (copy)".into(),
             },
             Request::RenameProfile {
-                from: "a".into(),
-                to: "b".into(),
+                current_name: "a".into(),
+                new_name: "b".into(),
             },
             Request::DeleteProfile { name: "fps".into() },
             Request::SwitchProfile { name: "fps".into() },
@@ -521,7 +527,7 @@ mod tests {
                 profile: Profile::new("fps"),
                 macros: vec![Macro {
                     name: "m".into(),
-                    steps: vec![MacroStep::Delay { ms: 10 }],
+                    steps: vec![MacroStep::Delay { milliseconds: 10 }],
                 }],
                 rename: Some("fps (imported)".into()),
                 overwrite: true,
@@ -529,7 +535,7 @@ mod tests {
             Request::SetBind {
                 profile: "default".into(),
                 layer: Layer::Hypershift,
-                key: "KEY_A".into(),
+                key_name: "KEY_A".into(),
                 action: Some(BindAction::Key {
                     keys: vec!["KEY_LEFTCTRL".into(), "KEY_C".into()],
                 }),
@@ -546,7 +552,7 @@ mod tests {
                 r#macro: Macro {
                     name: "m".into(),
                     steps: vec![MacroStep::Press {
-                        key: "KEY_A".into(),
+                        key_name: "KEY_A".into(),
                     }],
                 },
             },
@@ -611,7 +617,7 @@ mod tests {
                 vec![Macro {
                     name: "m".into(),
                     steps: vec![MacroStep::Press {
-                        key: "KEY_A".into(),
+                        key_name: "KEY_A".into(),
                     }],
                 }],
             )),
@@ -622,7 +628,7 @@ mod tests {
             Response::Macro(Macro {
                 name: "m1".into(),
                 steps: vec![MacroStep::Press {
-                    key: "KEY_A".into(),
+                    key_name: "KEY_A".into(),
                 }],
             }),
             Response::AnalogState(AnalogState {
@@ -630,7 +636,7 @@ mod tests {
                 pressures: vec![0, 0, 0x60, 0, 0xC0],
                 keys: vec![AnalogKeyConfig {
                     index: 2,
-                    key: "KEY_Q".into(),
+                    key_name: "KEY_Q".into(),
                     actuation_point: 0x60,
                     release_point: 0x50,
                     second_actuation_point: Some(0xC0),

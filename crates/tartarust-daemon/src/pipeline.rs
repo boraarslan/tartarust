@@ -18,12 +18,12 @@ use crate::analog_source::ClaimedKeys;
 use crate::device::DeviceHandle;
 use crate::engine::{Command, Engine};
 use crate::input::DeviceNode;
-use crate::ipc_server::EngineMsg;
-use crate::output::{self, OutputCmd};
+use crate::ipc_server::EngineMessage;
+use crate::output::{self, OutputCommand};
 use crate::state::Config;
 
 /// Spawn a reader thread for one grabbed node, forwarding key events to the
-/// engine as [`EngineMsg::Input`]. The thread exits cleanly (no hot-spin) when
+/// engine as [`EngineMessage::Input`]. The thread exits cleanly (no hot-spin) when
 /// the device read errors — e.g. the device is unplugged — or when the engine
 /// channel closes.
 ///
@@ -44,7 +44,7 @@ use crate::state::Config;
 /// repeats either way).
 pub fn spawn_reader(
     mut node: DeviceNode,
-    tx: Sender<EngineMsg>,
+    tx: Sender<EngineMessage>,
     drop_keys: ClaimedKeys,
 ) -> JoinHandle<()> {
     let path = node.path.clone();
@@ -79,7 +79,7 @@ pub fn spawn_reader(
                                 // Autorepeat (or any exotic value): ditto.
                                 _ => forwarded_down.contains(&key.0),
                             };
-                            if forward && tx.send(EngineMsg::Input(key.0, value)).is_err() {
+                            if forward && tx.send(EngineMessage::Input(key.0, value)).is_err() {
                                 return; // engine gone
                             }
                         }
@@ -92,7 +92,7 @@ pub fn spawn_reader(
                         // down when the device vanished doesn't stay stuck on the
                         // virtual device (no key-up would ever arrive for it).
                         tracing::error!(path = %path.display(), ?err, "read error; reader stopping");
-                        let _ = tx.send(EngineMsg::ReleaseAll);
+                        let _ = tx.send(EngineMessage::ReleaseAll);
                         return;
                     }
                 }
@@ -102,7 +102,7 @@ pub fn spawn_reader(
 }
 
 /// Spawn the engine actor thread: the sole owner of all state. Consumes
-/// [`EngineMsg`]s, drives the output/device threads, and persists config after
+/// [`EngineMessage`]s, drives the output/device threads, and persists config after
 /// mutating IPC requests. Applies the startup profile's lighting once on entry.
 ///
 /// `daemon_version` is threaded through to `GetStatus` replies. `config_path` is
@@ -111,8 +111,8 @@ pub fn spawn_reader(
 /// the same NORMAL-restore + grab-release exit path as the tray and SIGTERM.
 pub fn spawn_engine(
     mut engine: Engine,
-    rx: std::sync::mpsc::Receiver<EngineMsg>,
-    out_tx: Sender<OutputCmd>,
+    rx: std::sync::mpsc::Receiver<EngineMessage>,
+    out_tx: Sender<OutputCommand>,
     device: DeviceHandle,
     config_path: PathBuf,
     daemon_version: &'static str,
@@ -122,11 +122,11 @@ pub fn spawn_engine(
         .name("tartarust-engine".into())
         .spawn(move || {
             // Apply the startup profile's lighting once.
-            device.send(engine.active_lighting_cmd());
+            device.send(engine.active_lighting_command());
 
             for msg in rx {
                 match msg {
-                    EngineMsg::Input(code, value) => {
+                    EngineMessage::Input(code, value) => {
                         let outcome = engine.handle_key(KeyCode(code), value);
                         emit_and_dispatch(
                             &engine,
@@ -136,7 +136,7 @@ pub fn spawn_engine(
                             &device,
                         );
                     }
-                    EngineMsg::Ipc(request, reply) => {
+                    EngineMessage::Ipc(request, reply) => {
                         // For requests that expose device connection state, do a
                         // LIVE device probe first so the answer reflects the
                         // current state (e.g. connected:false after unplug)
@@ -188,20 +188,20 @@ pub fn spawn_engine(
                             let _ = quit_tx.send(());
                         }
                     }
-                    EngineMsg::DeviceInfo(info) => engine.set_device_info(info),
-                    EngineMsg::FocusedApp(class) => {
+                    EngineMessage::DeviceInfo(info) => engine.set_device_info(info),
+                    EngineMessage::FocusedApp(class) => {
                         // Auto-switch by focused app. Deliberately NOT persisted —
                         // it must not churn the on-disk startup profile.
                         for cmd in engine.on_focused_app(&class) {
                             device.send(cmd);
                         }
                     }
-                    EngineMsg::ReleaseAll => {
+                    EngineMessage::ReleaseAll => {
                         // A reader exited (unplug). Release any keys held at that
                         // instant so none stay stuck-down on the virtual device.
                         let events = engine.release_all().events;
                         if !events.is_empty() {
-                            let _ = out_tx.send(OutputCmd::Emit(events));
+                            let _ = out_tx.send(OutputCommand::Emit(events));
                         }
                     }
                 }
@@ -216,11 +216,11 @@ fn emit_and_dispatch(
     engine: &Engine,
     events: Vec<evdev::InputEvent>,
     commands: Vec<Command>,
-    out_tx: &Sender<OutputCmd>,
+    out_tx: &Sender<OutputCommand>,
     device: &DeviceHandle,
 ) {
     if !events.is_empty() {
-        let _ = out_tx.send(OutputCmd::Emit(events));
+        let _ = out_tx.send(OutputCommand::Emit(events));
     }
     for command in commands {
         match command {
@@ -228,7 +228,7 @@ fn emit_and_dispatch(
                 Some(m) => output::run_macro(out_tx, &m.steps),
                 None => tracing::warn!(%name, "macro not found at dispatch"),
             },
-            Command::DeviceCmd(cmd) => device.send(cmd),
+            Command::DeviceCommand(cmd) => device.send(cmd),
             Command::LaunchProgram(argv) => launch_program(argv),
         }
     }

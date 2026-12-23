@@ -2,7 +2,7 @@
 //!
 //! A single thread owns the uinput [`VirtualDevice`] and is the *only* writer
 //! to it. The engine thread (and any macro request) talks to it over a channel
-//! of [`OutputCmd`]. This keeps the device write path serialized and — crucial
+//! of [`OutputCommand`]. This keeps the device write path serialized and — crucial
 //! for macros — means a macro's inter-step sleeps never block the engine thread
 //! that is reading physical events; at worst they queue behind the macro on the
 //! output thread, which is the desired "macro plays out atomically" behavior.
@@ -27,7 +27,7 @@ use tartarust_ipc::model::MacroStep;
 use crate::macros::{MacroAction, lower};
 
 /// A command for the output thread.
-pub enum OutputCmd {
+pub enum OutputCommand {
     /// Emit a batch of events immediately (uinput appends one `SYN_REPORT`).
     Emit(Vec<InputEvent>),
     /// Play a macro (already-lowered) once, honoring its delays.
@@ -43,7 +43,7 @@ pub enum OutputCmd {
 /// Handle to the output thread. Drop it (or call [`OutputHandle::shutdown`]) to
 /// stop the thread and destroy the virtual device.
 pub struct OutputHandle {
-    tx: Sender<OutputCmd>,
+    tx: Sender<OutputCommand>,
     join: Option<JoinHandle<()>>,
     /// The `/dev/input/eventN` node(s) the kernel created for our virtual sink.
     /// Used by the loopback integration test to read what the engine emits;
@@ -54,7 +54,7 @@ pub struct OutputHandle {
 impl OutputHandle {
     /// A cloneable sender for the output thread. Hand one to anything that needs
     /// to emit (the engine loop) so it can post events/macros.
-    pub fn sender(&self) -> Sender<OutputCmd> {
+    pub fn sender(&self) -> Sender<OutputCommand> {
         self.tx.clone()
     }
 
@@ -94,7 +94,7 @@ pub fn spawn() -> anyhow::Result<OutputHandle> {
     // kernel may not have populated sysfs yet, so retry briefly. Non-fatal: the
     // daemon doesn't need these (only the loopback test does).
     let node_paths = resolve_node_paths(&mut device);
-    let (tx, rx) = mpsc::channel::<OutputCmd>();
+    let (tx, rx) = mpsc::channel::<OutputCommand>();
     let join = thread::Builder::new()
         .name("tartarust-output".into())
         .spawn(move || output_loop(device, rx))
@@ -131,11 +131,11 @@ fn resolve_node_paths(device: &mut VirtualDevice) -> Vec<std::path::PathBuf> {
 /// engine's later release is then a no-op the kernel filters — and its Press is
 /// a no-op anyway (the key is already down). Skipping both keeps the macro's
 /// own press/release pairing consistent without tracking macro-held keys.
-fn output_loop(mut device: VirtualDevice, rx: Receiver<OutputCmd>) {
+fn output_loop(mut device: VirtualDevice, rx: Receiver<OutputCommand>) {
     let mut engine_held: HashSet<u16> = HashSet::new();
     for cmd in rx {
         match cmd {
-            OutputCmd::Emit(events) => {
+            OutputCommand::Emit(events) => {
                 for event in &events {
                     if event.event_type() == EventType::KEY {
                         match event.value() {
@@ -153,7 +153,7 @@ fn output_loop(mut device: VirtualDevice, rx: Receiver<OutputCmd>) {
                     tracing::warn!(?err, "failed to emit events");
                 }
             }
-            OutputCmd::RunMacro { actions, in_flight } => {
+            OutputCommand::RunMacro { actions, in_flight } => {
                 for action in actions {
                     match action {
                         MacroAction::Emit(events) => {
@@ -212,7 +212,7 @@ thread_local! {
 /// dispatch is the sole caller — so per-thread IS per-output-thread here; a
 /// second posting thread would just get its own one-macro budget, which still
 /// bounds the queue.
-pub fn run_macro(tx: &Sender<OutputCmd>, steps: &[MacroStep]) {
+pub fn run_macro(tx: &Sender<OutputCommand>, steps: &[MacroStep]) {
     IN_FLIGHT.with_borrow_mut(|slot| {
         let in_flight = slot.get_or_insert_with(|| Arc::new(AtomicBool::new(false)));
         // false -> true claims the slot. Err means a macro is still in flight
@@ -225,7 +225,7 @@ pub fn run_macro(tx: &Sender<OutputCmd>, steps: &[MacroStep]) {
             return;
         }
         let actions = lower(steps);
-        let cmd = OutputCmd::RunMacro {
+        let cmd = OutputCommand::RunMacro {
             actions,
             in_flight: Arc::clone(in_flight),
         };
@@ -278,10 +278,10 @@ mod tests {
     fn steps() -> Vec<MacroStep> {
         vec![
             MacroStep::Press {
-                key: "KEY_A".into(),
+                key_name: "KEY_A".into(),
             },
             MacroStep::Release {
-                key: "KEY_A".into(),
+                key_name: "KEY_A".into(),
             },
         ]
     }
@@ -291,7 +291,7 @@ mod tests {
     #[test]
     fn macro_request_dropped_while_one_is_in_flight() {
         reset_guard();
-        let (tx, rx) = mpsc::channel::<OutputCmd>();
+        let (tx, rx) = mpsc::channel::<OutputCommand>();
 
         run_macro(&tx, &steps());
         run_macro(&tx, &steps());
@@ -300,7 +300,7 @@ mod tests {
         assert_eq!(queued.len(), 1, "only the first macro may be queued");
 
         // Clear the guard the way the output thread does when playback ends.
-        let OutputCmd::RunMacro { in_flight, .. } = &queued[0] else {
+        let OutputCommand::RunMacro { in_flight, .. } = &queued[0] else {
             panic!("expected a RunMacro command");
         };
         in_flight.store(false, Ordering::SeqCst);
@@ -318,11 +318,11 @@ mod tests {
     #[test]
     fn failed_send_releases_the_guard() {
         reset_guard();
-        let (dead_tx, dead_rx) = mpsc::channel::<OutputCmd>();
+        let (dead_tx, dead_rx) = mpsc::channel::<OutputCommand>();
         drop(dead_rx);
         run_macro(&dead_tx, &steps());
 
-        let (tx, rx) = mpsc::channel::<OutputCmd>();
+        let (tx, rx) = mpsc::channel::<OutputCommand>();
         run_macro(&tx, &steps());
         assert_eq!(rx.try_iter().count(), 1);
     }

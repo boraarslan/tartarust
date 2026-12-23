@@ -483,7 +483,7 @@ impl Calibration {
                 *v += delta * 0.35;
                 animating = true;
             }
-            if let Some(key) = cap_of_evdev(&cfg.key) {
+            if let Some(key) = cap_of_evdev(&cfg.key_name) {
                 shown.set(key, v.round() as u8);
             }
         }
@@ -526,7 +526,7 @@ impl Calibration {
             .as_ref()?
             .keys
             .iter()
-            .find(|c| c.key == name)
+            .find(|c| c.key_name == name)
             .cloned()
     }
 
@@ -545,7 +545,7 @@ impl Calibration {
                 a.keys
                     .iter()
                     .filter(|c| c.is_custom())
-                    .map(|c| c.key.clone())
+                    .map(|c| c.key_name.clone())
                     .collect()
             })
             .unwrap_or_default()
@@ -1124,7 +1124,7 @@ impl Calibration {
         let Some(e) = self.edit.as_ref() else {
             return div().into_any_element();
         };
-        let cap = pretty_key(&cfg.key);
+        let cap = pretty_key(&cfg.key_name);
         let mut marks = vec![(e.release, theme::mute()), (e.actuation, theme::rust())];
         if e.second_on {
             marks.push((e.second_point, theme::amber()));
@@ -1291,7 +1291,7 @@ impl Calibration {
             .unwrap_or(0);
         let names: String = cfgs
             .iter()
-            .map(|c| pretty_key(&c.key))
+            .map(|c| pretty_key(&c.key_name))
             .collect::<Vec<_>>()
             .join(", ");
 
@@ -1953,7 +1953,7 @@ mod tests {
     fn cfg(second: Option<u8>, action: Option<&str>) -> AnalogKeyConfig {
         AnalogKeyConfig {
             index: 3,
-            key: "KEY_Q".to_string(),
+            key_name: "KEY_Q".to_string(),
             actuation_point: DEFAULT_ACTUATION_POINT,
             release_point: DEFAULT_RELEASE_POINT,
             second_actuation_point: second,

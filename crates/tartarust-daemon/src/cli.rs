@@ -11,7 +11,7 @@
 //!
 //! Concurrency model: one tokio runtime hosts the IPC server and the signal
 //! handler. The engine is the single state authority on its own OS thread,
-//! consuming an `EngineMsg` channel fed by the input reader threads and the IPC
+//! consuming an `EngineMessage` channel fed by the input reader threads and the IPC
 //! tasks. The uinput output device and the hidraw device each have their own
 //! owner thread. Nothing shares the device behind a lock.
 
@@ -32,7 +32,7 @@ use crate::appfocus;
 use crate::device;
 use crate::engine::Engine;
 use crate::input::{self, NodeKind};
-use crate::ipc_server::{self, EngineMsg};
+use crate::ipc_server::{self, EngineMessage};
 use crate::output;
 use crate::pipeline;
 use crate::state::{Config, InputMode};
@@ -169,7 +169,7 @@ fn run(config_path: Option<PathBuf>) -> Result<()> {
     let device = device::spawn();
 
     // The engine channel: input readers + IPC tasks both feed it.
-    let (engine_tx, engine_rx) = mpsc::channel::<EngineMsg>();
+    let (engine_tx, engine_rx) = mpsc::channel::<EngineMessage>();
 
     // Acquire the physical input source(s). Digital mode grabs + reads the NKRO
     // keyboard node. Analog (DRIVER) mode is HYBRID: the grid goes digitally
@@ -178,7 +178,7 @@ fn run(config_path: Option<PathBuf>) -> Result<()> {
     // emitting classic digital reports on the boot keyboard interface — so
     // analog mode ALSO grabs the keyboard nodes and reads the boot one, or
     // thumb-area binds would be silently dead (raw events leaking to the OS).
-    // Every source feeds the SAME engine channel with `EngineMsg::Input`, so the
+    // Every source feeds the SAME engine channel with `EngineMessage::Input`, so the
     // engine, binds, Hypershift, and macros are identical on top of any path.
     // The handles are kept alive for the daemon's lifetime and torn down
     // explicitly before exit (see the shutdown block).
@@ -262,7 +262,7 @@ fn run(config_path: Option<PathBuf>) -> Result<()> {
                     continue;
                 }
                 input::grab(&mut node).context("grabbing device node")?;
-                // Reader thread forwards key events as EngineMsg::Input.
+                // Reader thread forwards key events as EngineMessage::Input.
                 pipeline::spawn_reader(node, engine_tx.clone(), no_drop.clone());
                 grabbed_any = true;
             }
@@ -276,7 +276,7 @@ fn run(config_path: Option<PathBuf>) -> Result<()> {
         InputMode::Analog => {
             // HYBRID: spawn the analog source FIRST — it owns the AnalogReader
             // (entering DRIVER mode) and derives key-down/up from raw pressure,
-            // forwarding the same `EngineMsg::Input` events as the digital
+            // forwarding the same `EngineMessage::Input` events as the digital
             // readers. `ANALOG_ARMED` arms the panic hook's NORMAL restore. The
             // `?` here is only safe while NOTHING is grabbed yet: it happens
             // before the engine thread takes `out_tx`, so `output`/`device` drop
@@ -350,7 +350,7 @@ fn run(config_path: Option<PathBuf>) -> Result<()> {
                 input::grab(&mut node).context("grabbing device node")?;
                 if do_read {
                     // Reader thread forwards the thumb-area digital keys as
-                    // EngineMsg::Input, minus the analog-claimed drop set.
+                    // EngineMessage::Input, minus the analog-claimed drop set.
                     pipeline::spawn_reader(node, engine_tx.clone(), drop_keys.clone());
                     read_any = true;
                 } else {
@@ -379,7 +379,7 @@ fn run(config_path: Option<PathBuf>) -> Result<()> {
 
     // Prime the device-info cache (connection state) before serving.
     let info = device.query_info();
-    let _ = engine_tx.send(EngineMsg::DeviceInfo(info));
+    let _ = engine_tx.send(EngineMessage::DeviceInfo(info));
 
     // Read the tray opt-out before `config` is moved into the engine below.
     let tray_enabled = config.tray;

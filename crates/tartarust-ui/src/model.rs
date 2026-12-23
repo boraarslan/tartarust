@@ -693,15 +693,15 @@ pub fn mock_state() -> AppState {
             name: "Reload + Aim".into(),
             steps: vec![
                 MacroStep::Press {
-                    key: "KEY_R".into(),
+                    key_name: "KEY_R".into(),
                 },
-                MacroStep::Delay { ms: 40 },
+                MacroStep::Delay { milliseconds: 40 },
                 MacroStep::Release {
-                    key: "KEY_R".into(),
+                    key_name: "KEY_R".into(),
                 },
-                MacroStep::Delay { ms: 120 },
+                MacroStep::Delay { milliseconds: 120 },
                 MacroStep::Press {
-                    key: "BTN_RIGHT".into(),
+                    key_name: "BTN_RIGHT".into(),
                 },
             ],
         },
@@ -709,18 +709,18 @@ pub fn mock_state() -> AppState {
             name: "Build Wall".into(),
             steps: vec![
                 MacroStep::Press {
-                    key: "KEY_Q".into(),
+                    key_name: "KEY_Q".into(),
                 },
-                MacroStep::Delay { ms: 20 },
+                MacroStep::Delay { milliseconds: 20 },
                 MacroStep::Release {
-                    key: "KEY_Q".into(),
+                    key_name: "KEY_Q".into(),
                 },
                 MacroStep::Press {
-                    key: "BTN_LEFT".into(),
+                    key_name: "BTN_LEFT".into(),
                 },
-                MacroStep::Delay { ms: 20 },
+                MacroStep::Delay { milliseconds: 20 },
                 MacroStep::Release {
-                    key: "BTN_LEFT".into(),
+                    key_name: "BTN_LEFT".into(),
                 },
             ],
         },
@@ -728,11 +728,11 @@ pub fn mock_state() -> AppState {
             name: "Spam F".into(),
             steps: vec![
                 MacroStep::Press {
-                    key: "KEY_F".into(),
+                    key_name: "KEY_F".into(),
                 },
-                MacroStep::Delay { ms: 30 },
+                MacroStep::Delay { milliseconds: 30 },
                 MacroStep::Release {
-                    key: "KEY_F".into(),
+                    key_name: "KEY_F".into(),
                 },
             ],
         },

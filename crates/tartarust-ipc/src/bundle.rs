@@ -126,9 +126,9 @@ mod tests {
                 name: "burst".into(),
                 steps: vec![
                     MacroStep::Press {
-                        key: "KEY_1".into(),
+                        key_name: "KEY_1".into(),
                     },
-                    MacroStep::Delay { ms: 30 },
+                    MacroStep::Delay { milliseconds: 30 },
                 ],
             }],
         );
@@ -150,7 +150,7 @@ mod tests {
             vec![Macro {
                 name: "stall".into(),
                 steps: vec![MacroStep::Delay {
-                    ms: crate::model::MAX_MACRO_DELAY_MS + 1,
+                    milliseconds: crate::model::MAX_MACRO_DELAY_MS + 1,
                 }],
             }],
         );

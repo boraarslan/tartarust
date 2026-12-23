@@ -8,7 +8,7 @@
 //!   * [`Engine::handle_key`] — a physical key event from the grabbed device,
 //!     producing output events + side-effect [`Command`]s.
 //!   * [`Engine::apply`] — an IPC [`Request`], producing a [`Response`] and any
-//!     [`DeviceCmd`]s the daemon must forward to the device thread.
+//!     [`DeviceCommand`]s the daemon must forward to the device thread.
 //!
 //! The config authority is the shared `tartarust-ipc` model directly (profiles
 //! keyed by evdev name strings); there is no second internal representation to
@@ -35,7 +35,7 @@ use tartarust_ipc::{
     DaemonStatus, DeviceInfo, PROTOCOL_VERSION, ProfileList, ProfileSummary, Request, Response,
 };
 
-use crate::device::DeviceCmd;
+use crate::device::DeviceCommand;
 use crate::state::{AnalogConfig, AnalogKey, Config, InputMode};
 
 /// A side effect the engine cannot perform itself (no device / process access).
@@ -45,7 +45,7 @@ pub enum Command {
     /// Play the named macro once.
     RunMacro(String),
     /// Apply this profile's lighting to the device (after a profile switch).
-    DeviceCmd(DeviceCmd),
+    DeviceCommand(DeviceCommand),
     /// Launch this program (argv; first element is the executable).
     LaunchProgram(Vec<String>),
 }
@@ -246,14 +246,14 @@ impl Engine {
             || self.macros != self.saved.macros
     }
 
-    /// The active profile's lighting as a [`DeviceCmd`] to apply it.
-    pub fn active_lighting_cmd(&self) -> DeviceCmd {
+    /// The active profile's lighting as a [`DeviceCommand`] to apply it.
+    pub fn active_lighting_command(&self) -> DeviceCommand {
         let lighting = self
             .profiles
             .get(&self.active_profile)
             .map(|p| p.lighting.clone())
             .unwrap_or_default();
-        DeviceCmd::ApplyLighting(lighting)
+        DeviceCommand::ApplyLighting(lighting)
     }
 
     // ===================== physical input path ==========================
@@ -359,7 +359,7 @@ impl Engine {
             }
             Some(BindAction::SwitchProfile { name }) => {
                 for cmd in self.activate_profile(&name) {
-                    outcome.commands.push(Command::DeviceCmd(cmd));
+                    outcome.commands.push(Command::DeviceCommand(cmd));
                 }
             }
             Some(BindAction::LaunchProgram { command }) => {
@@ -449,12 +449,12 @@ impl Engine {
     /// — important under auto-switch, where the focus stream emits on every
     /// window change and would otherwise spam the device thread with redundant
     /// lighting re-applies.
-    fn activate_profile(&mut self, name: &str) -> Vec<DeviceCmd> {
+    fn activate_profile(&mut self, name: &str) -> Vec<DeviceCommand> {
         if !self.profiles.contains_key(name) || name == self.active_profile {
             return Vec::new();
         }
         self.active_profile = name.to_string();
-        vec![self.active_lighting_cmd()]
+        vec![self.active_lighting_command()]
     }
 
     // ===================== auto-switch (M4) ==========================
@@ -484,7 +484,7 @@ impl Engine {
     ///
     /// Note: this is deliberately NOT persisted by the daemon — auto-switch must
     /// not churn the on-disk startup profile with whatever was last focused.
-    pub fn on_focused_app(&mut self, class: &str) -> Vec<DeviceCmd> {
+    pub fn on_focused_app(&mut self, class: &str) -> Vec<DeviceCommand> {
         if !self.auto_switch {
             return Vec::new();
         }
@@ -511,7 +511,11 @@ impl Engine {
     /// writes the config to disk on an explicit `SaveProfile` (it marks the
     /// engine dirty otherwise). Pure device reads (`GetDeviceInfo`) are routed
     /// straight to the device thread without calling `apply`.
-    pub fn apply(&mut self, request: Request, daemon_version: &str) -> (Response, Vec<DeviceCmd>) {
+    pub fn apply(
+        &mut self,
+        request: Request,
+        daemon_version: &str,
+    ) -> (Response, Vec<DeviceCommand>) {
         match request {
             Request::Ping => (Response::Pong, vec![]),
             Request::GetStatus => (
@@ -555,8 +559,14 @@ impl Engine {
                 None => (err(format!("no such profile: {name}")), vec![]),
             },
             Request::CreateProfile { name } => self.create_profile(name),
-            Request::DuplicateProfile { from, to } => self.duplicate_profile(from, to),
-            Request::RenameProfile { from, to } => self.rename_profile(from, to),
+            Request::DuplicateProfile {
+                source_name,
+                new_name,
+            } => self.duplicate_profile(source_name, new_name),
+            Request::RenameProfile {
+                current_name,
+                new_name,
+            } => self.rename_profile(current_name, new_name),
             Request::DeleteProfile { name } => self.delete_profile(name),
             Request::SwitchProfile { name } => self.switch_profile(name),
             Request::SetProfileLinkedApp { name, linked_app } => {
@@ -585,7 +595,7 @@ impl Engine {
             Request::SetBind {
                 profile,
                 layer,
-                key,
+                key_name: key,
                 action,
             } => self.set_bind(profile, layer, key, action),
             Request::GetLighting { profile } => self.get_lighting(profile),
@@ -665,7 +675,7 @@ impl Engine {
                 }
                 Some(tartarust_ipc::AnalogKeyConfig {
                     index,
-                    key: k.key.clone(),
+                    key_name: k.key_name.clone(),
                     actuation_point: k.actuation_point,
                     release_point: k.release_point,
                     second_actuation_point: k.second_actuation_point,
@@ -693,7 +703,7 @@ impl Engine {
         release_point: u8,
         second_actuation_point: Option<u8>,
         second_action: Option<String>,
-    ) -> (Response, Vec<DeviceCmd>) {
+    ) -> (Response, Vec<DeviceCommand>) {
         if (index as usize) >= tartarust_protocol::ANALOG_KEY_COUNT {
             return (
                 err(format!(
@@ -708,7 +718,7 @@ impl Engine {
         // does not introduce a new mapping — that's a config-file concern until
         // the byte->key map is finalized on hardware).
         let key_name = match self.analog.keys.get(&index.to_string()) {
-            Some(existing) => existing.key.clone(),
+            Some(existing) => existing.key_name.clone(),
             None => {
                 return (
                     err(format!(
@@ -734,7 +744,7 @@ impl Engine {
         }
 
         let new_key = AnalogKey {
-            key: key_name,
+            key_name,
             actuation_point,
             release_point,
             second_actuation_point,
@@ -747,7 +757,7 @@ impl Engine {
         if let Some(tx) = &self.analog_update_tx {
             let _ = tx.send(crate::analog_source::ActuationUpdate {
                 index: index as usize,
-                key: new_key,
+                settings: new_key,
             });
         }
         (Response::Ack, vec![])
@@ -757,7 +767,7 @@ impl Engine {
     /// last-saved snapshot (`self.saved`) and re-activate, so the device drops
     /// the session's binds/lighting too. `is_dirty` reads clean afterwards by
     /// construction — every field it diffs is restored from the snapshot.
-    fn discard_changes(&mut self) -> (Response, Vec<DeviceCmd>) {
+    fn discard_changes(&mut self) -> (Response, Vec<DeviceCommand>) {
         let saved = self.saved.clone();
         self.configured_default = saved.default_profile;
         self.auto_switch = saved.auto_switch;
@@ -774,7 +784,7 @@ impl Engine {
                 if let Ok(index) = index.parse::<usize>() {
                     let _ = tx.send(crate::analog_source::ActuationUpdate {
                         index,
-                        key: key.clone(),
+                        settings: key.clone(),
                     });
                 }
             }
@@ -790,7 +800,7 @@ impl Engine {
         (Response::Ack, cmds)
     }
 
-    fn create_profile(&mut self, name: String) -> (Response, Vec<DeviceCmd>) {
+    fn create_profile(&mut self, name: String) -> (Response, Vec<DeviceCommand>) {
         // Empty names are invalid — the rule `import_profile` already
         // enforces. An empty-named profile lists blank in every client,
         // persists as a quoted-empty TOML key, and exports a bundle every
@@ -808,7 +818,7 @@ impl Engine {
     /// Deep-copy an existing profile (binds, lighting, thumb-axis mode) under a
     /// new name. The app link is deliberately NOT copied: two profiles linked to
     /// the same app would make auto-switch ambiguous.
-    fn duplicate_profile(&mut self, from: String, to: String) -> (Response, Vec<DeviceCmd>) {
+    fn duplicate_profile(&mut self, from: String, to: String) -> (Response, Vec<DeviceCommand>) {
         // Same empty-name rule as `create_profile` / `import_profile`.
         if to.is_empty() {
             return (err("profile name must not be empty".into()), vec![]);
@@ -829,7 +839,7 @@ impl Engine {
     /// Build a portable [`ProfileExport`] bundle: the profile plus the macros
     /// its binds reference (only those that exist — a dangling macro bind is
     /// exported as-is, matching how it behaves here).
-    fn export_profile(&self, name: String) -> (Response, Vec<DeviceCmd>) {
+    fn export_profile(&self, name: String) -> (Response, Vec<DeviceCommand>) {
         let Some(profile) = self.profiles.get(&name) else {
             return (err(format!("no such profile: {name}")), vec![]);
         };
@@ -872,7 +882,7 @@ impl Engine {
         macros: Vec<Macro>,
         rename: Option<String>,
         overwrite: bool,
-    ) -> (Response, Vec<DeviceCmd>) {
+    ) -> (Response, Vec<DeviceCommand>) {
         let target = rename.unwrap_or_else(|| profile.name.clone());
         if target.is_empty() {
             return (err("imported profile has an empty name".into()), vec![]);
@@ -976,12 +986,12 @@ impl Engine {
             // every key event, but lighting is push-on-change — re-apply it.
             // (Not `activate_profile`: that no-ops when the name is already
             // active, which is exactly this case.)
-            return (Response::Ack, vec![self.active_lighting_cmd()]);
+            return (Response::Ack, vec![self.active_lighting_command()]);
         }
         (Response::Ack, vec![])
     }
 
-    fn rename_profile(&mut self, from: String, to: String) -> (Response, Vec<DeviceCmd>) {
+    fn rename_profile(&mut self, from: String, to: String) -> (Response, Vec<DeviceCommand>) {
         // Same empty-name rule as `create_profile` / `import_profile` — this
         // path could otherwise migrate even the active/default profile onto "".
         if to.is_empty() {
@@ -1005,7 +1015,7 @@ impl Engine {
         (Response::Ack, vec![])
     }
 
-    fn delete_profile(&mut self, name: String) -> (Response, Vec<DeviceCmd>) {
+    fn delete_profile(&mut self, name: String) -> (Response, Vec<DeviceCommand>) {
         if !self.profiles.contains_key(&name) {
             return (err(format!("no such profile: {name}")), vec![]);
         }
@@ -1025,7 +1035,7 @@ impl Engine {
         (Response::Ack, vec![])
     }
 
-    fn switch_profile(&mut self, name: String) -> (Response, Vec<DeviceCmd>) {
+    fn switch_profile(&mut self, name: String) -> (Response, Vec<DeviceCommand>) {
         if !self.profiles.contains_key(&name) {
             return (err(format!("no such profile: {name}")), vec![]);
         }
@@ -1040,7 +1050,7 @@ impl Engine {
         &mut self,
         name: String,
         linked_app: Option<String>,
-    ) -> (Response, Vec<DeviceCmd>) {
+    ) -> (Response, Vec<DeviceCommand>) {
         let Some(p) = self.profiles.get_mut(&name) else {
             return (err(format!("no such profile: {name}")), vec![]);
         };
@@ -1052,7 +1062,7 @@ impl Engine {
     /// app match applies. Validates it exists; persisted via `config_snapshot`
     /// (which writes `configured_default` as the on-disk `default_profile`). Does
     /// NOT change the live `active_profile`.
-    fn set_default_profile(&mut self, name: String) -> (Response, Vec<DeviceCmd>) {
+    fn set_default_profile(&mut self, name: String) -> (Response, Vec<DeviceCommand>) {
         if !self.profiles.contains_key(&name) {
             return (err(format!("no such profile: {name}")), vec![]);
         }
@@ -1068,7 +1078,7 @@ impl Engine {
         &mut self,
         profile: String,
         mode: ThumbAxisMode,
-    ) -> (Response, Vec<DeviceCmd>) {
+    ) -> (Response, Vec<DeviceCommand>) {
         let Some(p) = self.profiles.get_mut(&profile) else {
             return (err(format!("no such profile: {profile}")), vec![]);
         };
@@ -1082,7 +1092,7 @@ impl Engine {
         layer: Layer,
         key: String,
         action: Option<BindAction>,
-    ) -> (Response, Vec<DeviceCmd>) {
+    ) -> (Response, Vec<DeviceCommand>) {
         // Validate the key name at the boundary AND canonicalize it: store the
         // bind under the same `key_name(code)` form that `resolve` looks up by,
         // so an aliased name (e.g. a different valid spelling that parses to the
@@ -1106,7 +1116,7 @@ impl Engine {
         (Response::Ack, vec![])
     }
 
-    fn get_lighting(&self, profile: Option<String>) -> (Response, Vec<DeviceCmd>) {
+    fn get_lighting(&self, profile: Option<String>) -> (Response, Vec<DeviceCommand>) {
         let name = profile.as_deref().unwrap_or(&self.active_profile);
         match self.profiles.get(name) {
             Some(p) => (Response::Lighting(p.lighting.clone()), vec![]),
@@ -1118,7 +1128,7 @@ impl Engine {
         &mut self,
         profile: Option<String>,
         lighting: LightingState,
-    ) -> (Response, Vec<DeviceCmd>) {
+    ) -> (Response, Vec<DeviceCommand>) {
         let name = profile.unwrap_or_else(|| self.active_profile.clone());
         let Some(p) = self.profiles.get_mut(&name) else {
             return (err(format!("no such profile: {name}")), vec![]);
@@ -1126,19 +1136,19 @@ impl Engine {
         p.lighting = lighting.clone();
         // Only push to the device if the edited profile is the active one.
         let cmds = if name == self.active_profile {
-            vec![DeviceCmd::ApplyLighting(lighting)]
+            vec![DeviceCommand::ApplyLighting(lighting)]
         } else {
             vec![]
         };
         (Response::Ack, cmds)
     }
 
-    fn set_brightness(&mut self, level: u8) -> (Response, Vec<DeviceCmd>) {
+    fn set_brightness(&mut self, level: u8) -> (Response, Vec<DeviceCommand>) {
         // Brightness lives in the active profile's lighting state.
         if let Some(p) = self.profiles.get_mut(&self.active_profile) {
             p.lighting.brightness = level;
         }
-        (Response::Ack, vec![DeviceCmd::SetBrightness(level)])
+        (Response::Ack, vec![DeviceCommand::SetBrightness(level)])
     }
 }
 
@@ -1168,7 +1178,7 @@ fn validate_macro(m: &Macro) -> Result<(), String> {
     }
     m.validate()?;
     for step in &m.steps {
-        if let MacroStep::Press { key } | MacroStep::Release { key } = step
+        if let MacroStep::Press { key_name: key } | MacroStep::Release { key_name: key } = step
             && parse_key(key).is_none()
         {
             return Err(format!("unknown key name in macro step: {key}"));
@@ -1479,10 +1489,10 @@ mod tests {
         let mut e = Engine::new(config_with("p1", vec![p1, p2]));
         let out = e.handle_key(KeyCode::KEY_A, 1);
         assert_eq!(e.active_profile(), "p2");
-        // A DeviceCmd applying p2's lighting must be among the commands.
+        // A DeviceCommand applying p2's lighting must be among the commands.
         assert!(out.commands.iter().any(|c| matches!(
             c,
-            Command::DeviceCmd(DeviceCmd::ApplyLighting(l)) if l.brightness == 100
+            Command::DeviceCommand(DeviceCommand::ApplyLighting(l)) if l.brightness == 100
         )));
     }
 
@@ -1701,8 +1711,8 @@ mod tests {
         assert_eq!(
             e.apply(
                 Request::RenameProfile {
-                    from: "fps".into(),
-                    to: "shooter".into()
+                    current_name: "fps".into(),
+                    new_name: "shooter".into()
                 },
                 "t"
             )
@@ -1746,8 +1756,8 @@ mod tests {
         assert!(matches!(
             e.apply(
                 Request::DuplicateProfile {
-                    from: "default".into(),
-                    to: "".into()
+                    source_name: "default".into(),
+                    new_name: "".into()
                 },
                 "t"
             )
@@ -1757,8 +1767,8 @@ mod tests {
         assert!(matches!(
             e.apply(
                 Request::RenameProfile {
-                    from: "default".into(),
-                    to: "".into()
+                    current_name: "default".into(),
+                    new_name: "".into()
                 },
                 "t"
             )
@@ -1777,7 +1787,7 @@ mod tests {
             Request::SetBind {
                 profile: "default".into(),
                 layer: Layer::Base,
-                key: "KEY_A".into(),
+                key_name: "KEY_A".into(),
                 action: Some(key_action(&["KEY_F1"])),
             },
             "t",
@@ -1794,7 +1804,7 @@ mod tests {
                 Request::SetBind {
                     profile: "default".into(),
                     layer: Layer::Base,
-                    key: "KEY_NOPE".into(),
+                    key_name: "KEY_NOPE".into(),
                     action: None,
                 },
                 "t",
@@ -1817,7 +1827,7 @@ mod tests {
             Request::SetBind {
                 profile: "default".into(),
                 layer: Layer::Base,
-                key: key_str,
+                key_name: key_str,
                 action: Some(key_action(&["KEY_F1"])),
             },
             "t",
@@ -1856,7 +1866,7 @@ mod tests {
             "t",
         );
         assert_eq!(r, Response::Ack);
-        assert_eq!(cmds, vec![DeviceCmd::ApplyLighting(light.clone())]);
+        assert_eq!(cmds, vec![DeviceCommand::ApplyLighting(light.clone())]);
         // inactive profile -> no device cmd, but state is stored
         let (r2, cmds2) = e.apply(
             Request::SetLighting {
@@ -1874,7 +1884,7 @@ mod tests {
         let mut e = single_profile_engine();
         let (r, cmds) = e.apply(Request::SetBrightness { level: 42 }, "t");
         assert_eq!(r, Response::Ack);
-        assert_eq!(cmds, vec![DeviceCmd::SetBrightness(42)]);
+        assert_eq!(cmds, vec![DeviceCommand::SetBrightness(42)]);
         // stored in active profile lighting
         if let (Response::Lighting(l), _) = e.apply(Request::GetLighting { profile: None }, "t") {
             assert_eq!(l.brightness, 42);
@@ -1889,7 +1899,7 @@ mod tests {
         let m = Macro {
             name: "m".into(),
             steps: vec![MacroStep::Press {
-                key: "KEY_A".into(),
+                key_name: "KEY_A".into(),
             }],
         };
         assert_eq!(
@@ -1938,7 +1948,7 @@ mod tests {
                 r#macro: Macro {
                     name: "burst".into(),
                     steps: vec![MacroStep::Press {
-                        key: "KEY_TPYO".into(),
+                        key_name: "KEY_TPYO".into(),
                     }],
                 },
             },
@@ -1958,7 +1968,7 @@ mod tests {
                     r#macro: Macro {
                         name: "stall".into(),
                         steps: vec![MacroStep::Delay {
-                            ms: tartarust_ipc::model::MAX_MACRO_DELAY_MS + 1,
+                            milliseconds: tartarust_ipc::model::MAX_MACRO_DELAY_MS + 1,
                         }],
                     },
                 },
@@ -1989,12 +1999,12 @@ mod tests {
                     r#macro: Macro {
                         name: "ok".into(),
                         steps: vec![
-                            MacroStep::Delay { ms: 5 },
+                            MacroStep::Delay { milliseconds: 5 },
                             MacroStep::Press {
-                                key: "KEY_A".into(),
+                                key_name: "KEY_A".into(),
                             },
                             MacroStep::Release {
-                                key: "KEY_A".into(),
+                                key_name: "KEY_A".into(),
                             },
                         ],
                     },
@@ -2108,7 +2118,7 @@ mod tests {
         analog.keys.insert(
             "5".to_string(),
             crate::state::AnalogKey {
-                key: "KEY_Q".into(),
+                key_name: "KEY_Q".into(),
                 actuation_point: 0x60,
                 release_point: 0x50,
                 second_actuation_point: Some(0xC0),
@@ -2125,7 +2135,7 @@ mod tests {
             Request::SetBind {
                 profile: "default".into(),
                 layer: Layer::Base,
-                key: "KEY_A".into(),
+                key_name: "KEY_A".into(),
                 action: Some(key_action(&["KEY_F1"])),
             },
             "t",
@@ -2152,7 +2162,7 @@ mod tests {
         analog.keys.insert(
             "5".to_string(),
             AnalogKey {
-                key: "KEY_Q".into(),
+                key_name: "KEY_Q".into(),
                 actuation_point: 0x60,
                 release_point: 0x50,
                 second_actuation_point: None,
@@ -2187,7 +2197,7 @@ mod tests {
         assert_eq!(k.second_actuation_point, Some(0xC0));
         assert_eq!(k.second_action.as_deref(), Some("KEY_LEFTSHIFT"));
         // The primary key identity is preserved (SetActuation edits thresholds).
-        assert_eq!(k.key, "KEY_Q");
+        assert_eq!(k.key_name, "KEY_Q");
     }
 
     #[test]
@@ -2273,7 +2283,7 @@ mod tests {
         assert!(state.pressures.is_empty());
         assert_eq!(state.keys.len(), 1);
         assert_eq!(state.keys[0].index, 5);
-        assert_eq!(state.keys[0].key, "KEY_Q");
+        assert_eq!(state.keys[0].key_name, "KEY_Q");
     }
 
     /// A hand-edited `[analog.keys.N]` with N >= ANALOG_KEY_COUNT is invisible
@@ -2290,7 +2300,7 @@ mod tests {
             analog.keys.insert(
                 index.to_string(),
                 AnalogKey {
-                    key: key.into(),
+                    key_name: key.into(),
                     actuation_point: 0x60,
                     release_point: 0x50,
                     second_actuation_point: None,
@@ -2368,8 +2378,8 @@ mod tests {
         // The edit was pushed to the live actuator channel.
         let update = update_rx.try_recv().expect("an ActuationUpdate was sent");
         assert_eq!(update.index, 5);
-        assert_eq!(update.key.actuation_point, 0x40);
-        assert_eq!(update.key.key, "KEY_Q");
+        assert_eq!(update.settings.actuation_point, 0x40);
+        assert_eq!(update.settings.key_name, "KEY_Q");
     }
 
     /// Discard restores the live config from the last-saved snapshot: a
@@ -2428,7 +2438,7 @@ mod tests {
         let bind = |action: Option<BindAction>| Request::SetBind {
             profile: "default".into(),
             layer: Layer::Base,
-            key: "KEY_A".into(),
+            key_name: "KEY_A".into(),
             action,
         };
 
@@ -2476,8 +2486,8 @@ mod tests {
 
         let (resp, cmds) = e.apply(
             Request::DuplicateProfile {
-                from: "default".into(),
-                to: "copy".into(),
+                source_name: "default".into(),
+                new_name: "copy".into(),
             },
             "v",
         );
@@ -2512,8 +2522,8 @@ mod tests {
         assert!(matches!(
             e.apply(
                 Request::DuplicateProfile {
-                    from: "ghost".into(),
-                    to: "x".into()
+                    source_name: "ghost".into(),
+                    new_name: "x".into()
                 },
                 "v"
             )
@@ -2523,8 +2533,8 @@ mod tests {
         assert!(matches!(
             e.apply(
                 Request::DuplicateProfile {
-                    from: "default".into(),
-                    to: "copy".into()
+                    source_name: "default".into(),
+                    new_name: "copy".into()
                 },
                 "v"
             )
@@ -2553,7 +2563,7 @@ mod tests {
             "used".into(),
             Macro {
                 name: "used".into(),
-                steps: vec![MacroStep::Delay { ms: 5 }],
+                steps: vec![MacroStep::Delay { milliseconds: 5 }],
             },
         );
         config.macros.insert(
@@ -2616,7 +2626,7 @@ mod tests {
             Macro {
                 name: "burst".into(),
                 steps: vec![MacroStep::Press {
-                    key: "KEY_1".into(),
+                    key_name: "KEY_1".into(),
                 }],
             },
         );
@@ -2678,7 +2688,7 @@ mod tests {
             "m".into(),
             Macro {
                 name: "m".into(),
-                steps: vec![MacroStep::Delay { ms: 1 }],
+                steps: vec![MacroStep::Delay { milliseconds: 1 }],
             },
         );
         let mut e = Engine::new(config);
@@ -2705,7 +2715,7 @@ mod tests {
                 profile: Profile::new("fresh"),
                 macros: vec![Macro {
                     name: "m".into(),
-                    steps: vec![MacroStep::Delay { ms: 99 }],
+                    steps: vec![MacroStep::Delay { milliseconds: 99 }],
                 }],
                 rename: None,
                 overwrite: false,
@@ -2729,7 +2739,7 @@ mod tests {
         let (Response::Macro(m), _) = e.apply(Request::GetMacro { name: "m".into() }, "v") else {
             panic!("expected the original macro");
         };
-        assert_eq!(m.steps, vec![MacroStep::Delay { ms: 1 }]);
+        assert_eq!(m.steps, vec![MacroStep::Delay { milliseconds: 1 }]);
         assert!(!e.is_dirty(), "a rejected import must not dirty the config");
 
         // An IDENTICAL bundled macro is not a conflict.
@@ -2738,7 +2748,7 @@ mod tests {
                 profile: Profile::new("fresh"),
                 macros: vec![Macro {
                     name: "m".into(),
-                    steps: vec![MacroStep::Delay { ms: 1 }],
+                    steps: vec![MacroStep::Delay { milliseconds: 1 }],
                 }],
                 rename: None,
                 overwrite: false,
@@ -2774,7 +2784,7 @@ mod tests {
         assert_eq!(resp, Response::Ack);
         assert_eq!(
             cmds,
-            vec![DeviceCmd::ApplyLighting(LightingState {
+            vec![DeviceCommand::ApplyLighting(LightingState {
                 effect: Effect::Static {
                     color: Rgb::new(1, 2, 3),
                 },
@@ -2796,11 +2806,11 @@ mod tests {
         let twins = vec![
             Macro {
                 name: "burst".into(),
-                steps: vec![MacroStep::Delay { ms: 1 }],
+                steps: vec![MacroStep::Delay { milliseconds: 1 }],
             },
             Macro {
                 name: "burst".into(),
-                steps: vec![MacroStep::Delay { ms: 2 }],
+                steps: vec![MacroStep::Delay { milliseconds: 2 }],
             },
         ];
         for overwrite in [false, true] {
@@ -3049,7 +3059,7 @@ mod tests {
                 macros: vec![Macro {
                     name: "bad".into(),
                     steps: vec![MacroStep::Press {
-                        key: "KEY_TPYO".into(),
+                        key_name: "KEY_TPYO".into(),
                     }],
                 }],
                 rename: None,
