@@ -14,10 +14,10 @@ pub const CONTROL_INTERFACE: u8 = 0x02;
 pub const INPUT_INTERFACE: u8 = 0x01;
 
 pub fn discover_control_node() -> Result<PathBuf, HidError> {
-    discover_node_for_interface(CONTROL_INTERFACE)
+    discover_node(PRODUCT_ID, CONTROL_INTERFACE)
 }
 
-pub fn discover_node_for_interface(interface: u8) -> Result<PathBuf, HidError> {
+pub fn discover_node(product: u16, interface: u8) -> Result<PathBuf, HidError> {
     let entries = match fs::read_dir(SYSFS_HIDRAW_DIRECTORY) {
         Ok(entries) => entries,
         Err(_) => return Err(HidError::DeviceNotFound),
@@ -31,12 +31,12 @@ pub fn discover_node_for_interface(interface: u8) -> Result<PathBuf, HidError> {
         }
         let sysfs_node = entry.path();
 
-        if !hid_id_matches(&sysfs_node, VENDOR_ID, PRODUCT_ID) {
+        if !hid_id_matches(&sysfs_node, VENDOR_ID, product) {
             continue;
         }
         if interface_number(&sysfs_node) == Some(interface) {
             let device_node = PathBuf::from("/dev").join(name.as_ref());
-            tracing::debug!(node = %device_node.display(), interface, "found Tartarus Pro interface");
+            tracing::debug!(node = %device_node.display(), product, interface, "found an interface");
             return Ok(device_node);
         }
     }

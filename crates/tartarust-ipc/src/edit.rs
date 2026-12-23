@@ -6,6 +6,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 use tartarust_protocol::control::{ControlId, GridKey};
+use tartarust_protocol::dock::MouseProduct;
 
 use crate::config::{Config, KeyActuation};
 use crate::model::{
@@ -75,6 +76,14 @@ pub enum Edit {
         profile: ProfileName,
         brightness: u8,
     },
+    /// `None` leaves the effect to the dock, which shows the one it has stored.
+    SetDockEffect {
+        effect: Option<Effect>,
+    },
+    /// `None` leaves the brightness to the dock.
+    SetDockBrightness {
+        brightness: Option<u8>,
+    },
     /// Creates the macro or replaces its steps.
     SetMacro {
         name: MacroName,
@@ -124,13 +133,21 @@ pub enum Refusal {
     DelayTooLong {
         macro_name: MacroName,
     },
-    /// An effect has a speed or a number of colours that the keypad does not know.
+    /// The device does not know the effect, or its speed or number of colours.
     BadEffect,
     /// The points of a key are not in order: release, actuation, second step.
     BadActuation {
         key: GridKey,
     },
     NothingToLaunch,
+    NoDock,
+    /// The dock does not remember this mouse.
+    NoSuchMouse {
+        mouse: MouseProduct,
+    },
+    DockFailed {
+        detail: String,
+    },
     SaveFailed {
         detail: String,
     },
@@ -165,14 +182,20 @@ impl fmt::Display for Refusal {
                 formatter,
                 "macro “{macro_name}” has a delay of more than {MAX_MACRO_DELAY_MS} ms"
             ),
-            Refusal::BadEffect => formatter
-                .write_str("the effect has a speed or colours that the keypad does not know"),
+            Refusal::BadEffect => formatter.write_str(
+                "the device does not know this effect, or not with this speed or these colours",
+            ),
             Refusal::BadActuation { key } => write!(
                 formatter,
                 "{key} has to be released at less pressure than it is pressed, and its second step \
                  needs more"
             ),
             Refusal::NothingToLaunch => formatter.write_str("the command to launch is empty"),
+            Refusal::NoDock => formatter.write_str("no dock is plugged in"),
+            Refusal::NoSuchMouse { mouse } => {
+                write!(formatter, "the dock has no mouse {mouse} paired")
+            }
+            Refusal::DockFailed { detail } => write!(formatter, "the dock did not do it: {detail}"),
             Refusal::SaveFailed { detail } => write!(formatter, "saving failed: {detail}"),
             Refusal::DaemonFailed => formatter.write_str("the daemon could not handle the request"),
         }
@@ -265,6 +288,8 @@ impl Config {
                 profile,
                 brightness,
             } => self.profile_mut(&profile)?.lighting.brightness = brightness,
+            Edit::SetDockEffect { effect } => self.dock.effect = effect,
+            Edit::SetDockBrightness { brightness } => self.dock.brightness = brightness,
             Edit::SetMacro { name, steps } => {
                 self.macros.insert(name, Macro { steps });
             }

@@ -15,11 +15,13 @@ use tokio::sync::{oneshot, watch};
 use tartarust_ipc::config::Config;
 use tartarust_ipc::{
     BUILD_VERSION, DaemonState, Edit, FocusState, Greeting, GreetingReply, KeyDelays,
-    MAX_LINE_BYTES, PROTOCOL_VERSION, Problem, ProfileName, Refusal, Request, ServerMessage,
+    MAX_LINE_BYTES, MouseProduct, PROTOCOL_VERSION, Problem, ProfileName, Refusal, Request,
+    ServerMessage,
 };
 use tartarust_protocol::ANALOG_KEY_COUNT;
 
 use crate::controls::ControlEvent;
+use crate::dock::DockEvent;
 use crate::link::Attachment;
 use crate::pipeline::WriteFrame;
 
@@ -55,8 +57,15 @@ pub enum EngineMessage {
     Detached,
     /// The system is back from sleep, and every key counts as released.
     Resumed,
-    /// The focused window class; empty means no window has focus.
     Focus(FocusState),
+    PairMouse(Reply),
+    UnpairMouse(MouseProduct, Reply),
+    Dock(DockEvent),
+    /// The engine passes it on after it has published what has changed.
+    DockAnswer {
+        outcome: Result<(), Refusal>,
+        reply_sender: Reply,
+    },
     SaveFinished {
         /// The config that is now on disk, or why it is not.
         outcome: Result<Box<Config>, String>,
@@ -280,6 +289,11 @@ impl Connection {
             Request::SelectProfile { profile } => {
                 let message = |reply| EngineMessage::SelectProfile(profile, reply);
                 return Ok(self.ask_engine(message).await);
+            }
+            Request::PairMouse => return Ok(self.ask_engine(EngineMessage::PairMouse).await),
+            Request::UnpairMouse { mouse } => {
+                let to_message = |reply_sender| EngineMessage::UnpairMouse(mouse, reply_sender);
+                return Ok(self.ask_engine(to_message).await);
             }
             Request::Save => return Ok(self.ask_engine(EngineMessage::Save).await),
             Request::Discard => return Ok(self.ask_engine(EngineMessage::Discard).await),

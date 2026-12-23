@@ -17,6 +17,7 @@ use tartarust_protocol::device::DeviceMode;
 
 use crate::appfocus;
 use crate::controls::keypad_control;
+use crate::dock;
 use crate::engine::Engine;
 use crate::input::{self, DeviceNode};
 use crate::ipc_server::{self, EngineMessage, Sources};
@@ -141,6 +142,7 @@ fn run(config_path: Option<PathBuf>) -> Result<()> {
     let outputs = EngineOutputs {
         write_frame: None,
         device: None,
+        dock: None,
         services: service_sender.clone(),
         state: state_sender,
     };
@@ -192,8 +194,15 @@ fn run(config_path: Option<PathBuf>) -> Result<()> {
             let _ = engine_sender.send(EngineMessage::Output(Box::new(write_frame)));
             supervisor.run(async || hotplug.wait().await).await
         };
+        let dock_work = async {
+            match has_settings {
+                true => dock::supervise(Hotplug::listen(), engine_sender.clone()).await,
+                false => std::future::pending().await,
+            }
+        };
         let is_engine_alive = tokio::select! {
             never = keypad_work => match never {},
+            never = dock_work => match never {},
             () = wait_for_shutdown_signal(
                 &mut interrupt_signal,
                 &mut terminate_signal,

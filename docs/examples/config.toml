@@ -73,6 +73,12 @@ key-02 = { type = "key", keys = ["KEY_LEFTCTRL"] }
 key-03 = { type = "key", keys = ["KEY_R"] }
 key-06 = { type = "switch_profile", name = "default" }
 
+# The light of the Mouse Dock Pro: static, breathing, spectrum, wave or none. What is not given here
+# stays as the dock has it stored.
+[dock]
+effect = { effect = "static", color = { r = 0, g = 255, b = 0 } }
+brightness = 120
+
 # A macro plays once per press. Pressing its key again stops it.
 [macros.gg_wp]
 steps = [

@@ -9,6 +9,7 @@ pub mod analog;
 pub mod command;
 pub mod control;
 pub mod device;
+pub mod dock;
 pub mod error;
 pub mod lighting;
 pub mod report;
@@ -22,7 +23,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_udev_rule_names_the_keypad() {
+    fn the_udev_rule_names_the_devices() {
         let rule = include_str!("../../../docs/packaging/70-tartarust.rules");
         let ids = format!(
             "ATTRS{{idVendor}}==\"{VENDOR_ID:04x}\", ATTRS{{idProduct}}==\"{PRODUCT_ID:04x}\""
@@ -30,5 +31,19 @@ mod tests {
         for subsystem in ["input", "hidraw"] {
             assert!(rule.contains(&format!("SUBSYSTEM==\"{subsystem}\", {ids}")));
         }
+
+        let dock = format!("ATTRS{{idProduct}}==\"{:04x}\"", dock::PRODUCT_ID);
+        let mut dock_lines = rule.lines().filter(|line| line.contains(&dock));
+        assert!(
+            dock_lines
+                .next()
+                .unwrap()
+                .starts_with("SUBSYSTEM==\"hidraw\"")
+        );
+        assert_eq!(
+            dock_lines.next(),
+            None,
+            "the pointer is behind its input nodes"
+        );
     }
 }

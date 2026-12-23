@@ -129,6 +129,7 @@ impl Loopback {
                 virtual_keyboard.emit(frame)
             })),
             device: None,
+            dock: None,
             services: tokio::sync::mpsc::unbounded_channel().0,
             state: watch::channel(Arc::new(engine.state())).0,
         };
@@ -293,6 +294,7 @@ impl TestDaemon {
                 Ok(())
             })),
             device: None,
+            dock: None,
             services: service_sender,
             state: state_sender,
         };

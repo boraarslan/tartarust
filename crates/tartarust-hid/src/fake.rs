@@ -209,3 +209,168 @@ impl ControlNode for FakeKeypad {
         Ok(answer)
     }
 }
+
+/// A dock that exists only in memory, with a stored and a live light and two slots.
+#[derive(Clone)]
+pub struct FakeDock(Arc<Mutex<FakeDockState>>);
+
+struct FakeDockState {
+    is_gone: bool,
+    is_refusing: bool,
+    is_charging: bool,
+    /// The arguments behind the zone.
+    stored_effect: [u8; 10],
+    live_effect: [u8; 10],
+    stored_brightness: u8,
+    live_brightness: u8,
+    /// Whether a mouse is linked, and its product.
+    slots: [[u8; 3]; 2],
+    writes: Vec<RazerReport>,
+    answer: RazerReport,
+}
+
+impl FakeDock {
+    const STORED_EFFECT: [u8; 10] = [3, 1, 0x28, 1, 9, 9, 9, 9, 9, 9];
+    const CHARGE_EFFECT: [u8; 10] = [1, 1, 0x28, 1, 0, 0xFF, 0, 0, 0xFF, 0];
+    const EMPTY_SLOT: [u8; 3] = [0, 0xFF, 0xFF];
+
+    pub fn new() -> Self {
+        FakeDock(Arc::new(Mutex::new(FakeDockState {
+            is_gone: false,
+            is_refusing: false,
+            is_charging: false,
+            stored_effect: Self::STORED_EFFECT,
+            live_effect: Self::STORED_EFFECT,
+            stored_brightness: 0xFF,
+            live_brightness: 0xFF,
+            slots: [Self::EMPTY_SLOT; 2],
+            writes: Vec::new(),
+            answer: RazerReport::new(),
+        })))
+    }
+
+    pub fn unplug(&self) {
+        self.state().is_gone = true;
+    }
+
+    /// Refuses every command from now on.
+    pub fn refuse(&self) {
+        self.state().is_refusing = true;
+    }
+
+    /// Puts a linked mouse on the dock, which then shows its charge as a colour.
+    pub fn charge(&self) {
+        let mut state = self.state();
+        state.is_charging = true;
+        state.slots[0] = [1, 0x00, 0xE8];
+        state.live_effect = Self::CHARGE_EFFECT;
+    }
+
+    /// Takes it off again, which brings the stored light back.
+    pub fn end_charging(&self) {
+        let mut state = self.state();
+        state.is_charging = false;
+        state.live_effect = state.stored_effect;
+        state.live_brightness = state.stored_brightness;
+    }
+
+    /// The number of the effect that shows, and the brightness.
+    pub fn light(&self) -> (u8, u8) {
+        let state = self.state();
+        (state.live_effect[0], state.live_brightness)
+    }
+
+    pub fn has_stored_light(&self) -> bool {
+        let state = self.state();
+        state.stored_effect == Self::STORED_EFFECT && state.stored_brightness == 0xFF
+    }
+
+    /// Every command that is not a read, oldest first.
+    pub fn writes(&self) -> Vec<RazerReport> {
+        self.state().writes.clone()
+    }
+
+    fn state(&self) -> MutexGuard<'_, FakeDockState> {
+        self.0.lock().expect("another test thread panicked")
+    }
+}
+
+impl Default for FakeDock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ControlNode for FakeDock {
+    fn set_feature(&self, report: &RazerReport) -> Result<(), HidError> {
+        let mut state = self.state();
+        if state.is_gone {
+            return Err(HidError::Ioctl {
+                operation: "HIDIOCSFEATURE",
+                source: Errno::ENODEV,
+            });
+        }
+
+        let mut answer = report.clone();
+        answer.status = match state.is_refusing {
+            true => Status::NotSupported,
+            false => Status::Successful,
+        } as u8;
+        let arguments = &report.arguments;
+        let is_stored = arguments[0] == 1;
+        let is_write = report.command_id & 0x80 == 0;
+        if is_write {
+            state.writes.push(report.clone());
+        }
+
+        match (report.command_class, report.command_id) {
+            _ if state.is_refusing => {}
+            (0x00, 0x87) => answer.arguments[..2].copy_from_slice(&[2, 2]),
+            (0x00, 0xBF) => {
+                answer.arguments[0] = 2;
+                answer.arguments[1..7].copy_from_slice(state.slots.as_flattened());
+            }
+            (0x00, 0x41) => state.slots[0] = [0, arguments[1], arguments[2]],
+            (0x00, 0x42) => {
+                let mouse = [arguments[0], arguments[1]];
+                for slot in &mut state.slots {
+                    if slot[1..] == mouse {
+                        *slot = Self::EMPTY_SLOT;
+                    }
+                }
+            }
+            (0x0F, 0x02) => {
+                let effect = arguments[2..12].try_into().expect("ten bytes");
+                match is_stored {
+                    true => state.stored_effect = effect,
+                    false => state.live_effect = effect,
+                }
+            }
+            (0x0F, 0x04) => match is_stored {
+                true => state.stored_brightness = arguments[2],
+                false => state.live_brightness = arguments[2],
+            },
+            (0x0F, 0x82) => {
+                let effect = match is_stored {
+                    true => state.stored_effect,
+                    false => state.live_effect,
+                };
+                answer.arguments[2..12].copy_from_slice(&effect);
+            }
+            (0x0F, 0x84) => {
+                answer.arguments[2] = match is_stored {
+                    true => state.stored_brightness,
+                    false => state.live_brightness,
+                };
+            }
+            (0x07, 0x84) => answer.arguments[1] = state.is_charging.into(),
+            _ => {}
+        }
+        state.answer = answer;
+        Ok(())
+    }
+
+    fn get_feature(&self) -> Result<RazerReport, HidError> {
+        Ok(self.state().answer.clone())
+    }
+}

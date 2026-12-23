@@ -5,12 +5,15 @@ use std::time::Instant;
 use tartarust_ipc::config::{Config, InputMode};
 use tartarust_ipc::model::Profile;
 use tartarust_ipc::names::ProfileName;
-use tartarust_ipc::{DaemonState, Edit, FocusState, KeypadPresence, KeypadState, Problem, Refusal};
+use tartarust_ipc::{
+    DaemonState, DockState, Edit, FocusState, KeypadPresence, KeypadState, Problem, Refusal,
+};
 use tartarust_protocol::control::GridKey;
 
 use crate::actuator::ActuationUpdate;
 use crate::controls::{ControlEvent, LinkKind};
 use crate::device::DeviceCommand;
+use crate::dock::DockEvent;
 use crate::input_thread::InputMessage;
 use crate::key_delay::KeyDelayHistogram;
 use crate::key_machine::{Frame, KeyCommand, KeyMachine, KeyOutcome, Keymap};
@@ -39,6 +42,7 @@ pub struct Engine {
 
     keypad: KeypadState,
     analog_link: Option<AnalogLink>,
+    dock: Option<DockState>,
     problems: Vec<Problem>,
     pub key_delays: KeyDelayHistogram,
 }
@@ -52,6 +56,7 @@ impl Engine {
             keys: KeyMachine::default(),
             keypad: KeypadState::default(),
             analog_link: None,
+            dock: None,
             problems: Vec::new(),
             key_delays: KeyDelayHistogram::default(),
         }
@@ -88,6 +93,25 @@ impl Engine {
         self.keypad = KeypadState::default();
         self.analog_link = None;
         self.keys.release_link(LinkKind::Keypad)
+    }
+
+    pub fn on_dock(&mut self, event: DockEvent) {
+        match (event, &mut self.dock) {
+            (DockEvent::Attached { firmware, .. }, _) => {
+                self.dock = Some(DockState {
+                    firmware,
+                    ..DockState::default()
+                });
+                self.solve(|problem| matches!(problem, Problem::DockUnusable { .. }));
+            }
+            (DockEvent::Detached, _) => {
+                self.dock = None;
+                self.solve(|problem| matches!(problem, Problem::DockUnusable { .. }));
+            }
+            (DockEvent::Slots(slots), Some(dock)) => dock.slots = slots,
+            (DockEvent::Pairing(pairing), Some(dock)) => dock.pairing = pairing,
+            (_, None) => {}
+        }
     }
 
     /// Sends those that differ from `previous`.
@@ -263,6 +287,7 @@ impl Engine {
                 has_pressure,
                 ..self.keypad.clone()
             },
+            dock: self.dock.clone(),
             problems,
         }
     }

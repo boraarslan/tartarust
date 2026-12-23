@@ -143,7 +143,7 @@ pub fn read_identity<Node: ControlNode>(
     (firmware.ok(), serial)
 }
 
-fn effect_reports(effect: &Effect) -> Vec<RazerReport> {
+pub fn effect_reports(effect: &Effect) -> Vec<RazerReport> {
     let report = match effect {
         Effect::None => lighting::effect_none(),
         Effect::Spectrum => lighting::effect_spectrum(),

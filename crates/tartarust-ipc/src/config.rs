@@ -24,6 +24,8 @@ pub struct Config {
     #[serde(default = "enabled")]
     pub tray: bool,
     pub tartarus: TartarusConfig,
+    #[serde(default, skip_serializing_if = "DockConfig::is_empty")]
+    pub dock: DockConfig,
     #[serde(default)]
     pub macros: BTreeMap<MacroName, Macro>,
 }
@@ -40,6 +42,22 @@ pub struct TartarusConfig {
     /// The profile that is active after the daemon has started.
     pub default_profile: ProfileName,
     pub profiles: BTreeMap<ProfileName, Profile>,
+}
+
+/// The light of the Mouse Dock Pro. Without a value here, the dock shows what it has stored.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DockConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effect: Option<Effect>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub brightness: Option<u8>,
+}
+
+impl DockConfig {
+    pub fn is_empty(&self) -> bool {
+        *self == DockConfig::default()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -148,6 +166,7 @@ impl Config {
                 default_profile: name.clone(),
                 profiles: BTreeMap::from([(name, Profile::default())]),
             },
+            dock: DockConfig::default(),
             macros: BTreeMap::new(),
         }
     }
@@ -197,6 +216,17 @@ impl Config {
                 return Err(Refusal::EmptyName);
             }
             check_profile(profile)?;
+        }
+        let is_dock_effect = match &self.dock.effect {
+            None | Some(Effect::None | Effect::Static { .. } | Effect::Spectrum) => true,
+            Some(Effect::Wave { .. }) => true,
+            Some(Effect::Breathing { colors }) => colors.len() <= 2,
+            Some(Effect::Reactive { .. } | Effect::Starlight { .. } | Effect::Custom { .. }) => {
+                false
+            }
+        };
+        if !is_dock_effect {
+            return Err(Refusal::BadEffect);
         }
 
         for (name, definition) in &self.macros {
@@ -320,6 +350,10 @@ mod tests {
         };
 
         let mut config = Config::default_single();
+        config.dock = DockConfig {
+            effect: Some(Effect::Spectrum),
+            brightness: Some(0),
+        };
         config.tartarus.input_mode = InputMode::Analog;
         config
             .tartarus
@@ -352,6 +386,7 @@ mod tests {
              { actuation_point = 200, key = \"KEY_LEFTSHIFT\" } }",
             "effect = { effect = \"static\", color = { r = 1, g = 2, b = 3 } }",
             "thumb-button = { type = \"hypershift\" }",
+            "[dock]",
             "[macros.hi]",
             "    { step = \"delay\", ms = 5 },",
         ];
@@ -488,5 +523,19 @@ key-02 = { second_step = { actuation_point = 0xC0, key = "KEY_LEFTSHIFT" } }
             };
             assert_eq!(config.apply(edit), Err(Refusal::BadEffect));
         }
+    }
+
+    #[test]
+    fn the_dock_knows_fewer_effects() {
+        let set = |effect| {
+            let mut config = Config::default_single();
+            let edit = Edit::SetDockEffect { effect };
+            config.apply(edit).map(|()| config.dock.is_empty())
+        };
+        let color = Rgb::new(1, 2, 3);
+        assert_eq!(set(Some(Effect::Static { color })), Ok(false));
+        assert_eq!(set(None), Ok(true));
+        let reactive = Effect::Reactive { speed: 2, color };
+        assert_eq!(set(Some(reactive)), Err(Refusal::BadEffect));
     }
 }

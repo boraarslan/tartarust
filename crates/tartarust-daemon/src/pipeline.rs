@@ -12,6 +12,7 @@ use tokio::sync::{oneshot, watch};
 use tartarust_ipc::{DaemonState, Problem, Refusal};
 
 use crate::device::DeviceCommand;
+use crate::dock::{DockEvent, DockMessage};
 use crate::engine::{Command, Engine};
 use crate::ipc_server::{EngineMessage, Reply};
 use crate::key_machine::Frame;
@@ -28,6 +29,8 @@ pub struct EngineOutputs {
     pub write_frame: Option<WriteFrame>,
     /// `None` while no keypad is attached.
     pub device: Option<Sender<DeviceCommand>>,
+    /// `None` while no dock is plugged in.
+    pub dock: Option<Sender<DockMessage>>,
     pub services: UnboundedSender<ServiceRequest>,
     /// The newest state. Slow readers skip older ones.
     pub state: watch::Sender<Arc<DaemonState>>,
@@ -129,9 +132,37 @@ pub fn spawn_engine(
                     EngineMessage::Resumed => {
                         // The keypad may have lost it with the power.
                         outputs.send_to_device([engine.active_lighting_command()]);
+                        if let Some(dock) = &outputs.dock {
+                            let _ = dock.send(DockMessage::Resumed);
+                        }
                     }
                     EngineMessage::Focus(focus) => {
                         outputs.send_to_device(engine.on_focus(focus));
+                    }
+                    EngineMessage::PairMouse(reply_sender) => {
+                        outputs.ask_dock(DockMessage::Pair(reply_sender));
+                    }
+                    EngineMessage::UnpairMouse(mouse, reply_sender) => {
+                        outputs.ask_dock(DockMessage::Unpair(mouse, reply_sender));
+                    }
+                    EngineMessage::Dock(event) => {
+                        match &event {
+                            DockEvent::Attached { messages, .. } => {
+                                let light = engine.settings.live().dock.clone();
+                                let _ = messages.send(DockMessage::Start(light));
+                                outputs.dock = Some(messages.clone());
+                            }
+                            DockEvent::Detached => outputs.dock = None,
+                            DockEvent::Slots(_) | DockEvent::Pairing(_) => {}
+                        }
+                        engine.on_dock(event);
+                    }
+                    EngineMessage::DockAnswer {
+                        outcome,
+                        reply_sender,
+                    } => {
+                        outputs.publish(&engine);
+                        let _ = reply_sender.send(outcome);
                     }
                     EngineMessage::Problem(problem) => engine.report(problem),
                     EngineMessage::KeypadAbsent => {
@@ -169,6 +200,17 @@ impl EngineOutputs {
         }
     }
 
+    fn ask_dock(&self, message: DockMessage) {
+        let unsent = match &self.dock {
+            Some(dock) => dock.send(message).err().map(|error| error.0),
+            None => Some(message),
+        };
+        if let Some(DockMessage::Pair(reply_sender) | DockMessage::Unpair(_, reply_sender)) = unsent
+        {
+            let _ = reply_sender.send(Err(Refusal::NoDock));
+        }
+    }
+
     /// Publishes before it replies, so that the client never hears of the change too late.
     fn finish_change(
         &self,
@@ -177,6 +219,9 @@ impl EngineOutputs {
         reply_sender: Reply,
     ) {
         let outcome = outcome.map(|commands| self.send_to_device(commands));
+        if let Some(dock) = &self.dock {
+            let _ = dock.send(DockMessage::Light(engine.settings.live().dock.clone()));
+        }
         self.publish(engine);
         let _ = reply_sender.send(outcome);
     }
@@ -225,6 +270,7 @@ mod tests {
         let outputs = EngineOutputs {
             write_frame: Some(Box::new(|_| panic!("a panic for the test"))),
             device: None,
+            dock: None,
             services: tokio::sync::mpsc::unbounded_channel().0,
             state: watch::channel(Arc::new(engine.state())).0,
         };

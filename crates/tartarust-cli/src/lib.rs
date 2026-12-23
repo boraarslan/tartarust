@@ -5,15 +5,15 @@ use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
 
 use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 use serde_json::json;
 
 use tartarust_ipc::bundle::{self, Bundle};
 use tartarust_ipc::client::Client;
 use tartarust_ipc::{
-    Config, DaemonState, Edit, Effect, MacroName, Problem, ProfileName, Refusal, Request, Rgb,
-    ServerMessage, Settings,
+    Config, DaemonState, Edit, Effect, MacroName, MouseProduct, Pairing, Problem, ProfileName,
+    Refusal, Request, Rgb, ServerMessage, Settings,
 };
 
 use crate::service::ServiceCommand;
@@ -48,7 +48,7 @@ enum CliCommand {
 
     /// Print the version of the running daemon.
     Ping,
-    /// Show the state of the daemon and the keypad, problems and key delays.
+    /// Show the state of the daemon, the keypad and the dock, problems and key delays.
     Info,
     /// Profile operations.
     Profile {
@@ -60,10 +60,18 @@ enum CliCommand {
         #[command(subcommand)]
         operation: LightingOperation,
     },
-    /// Set the device brightness (0–255).
+    /// Set the brightness (0–255).
     Brightness {
         /// Brightness level.
         level: u8,
+        /// The keypad's brightness belongs to the active profile.
+        #[arg(long, value_enum, default_value_t)]
+        device: LitDevice,
+    },
+    /// The Mouse Dock Pro and the mice paired to it.
+    Dock {
+        #[command(subcommand)]
+        operation: DockOperation,
     },
     /// Enable or disable per-application auto-switch.
     AutoSwitch {
@@ -126,16 +134,42 @@ enum MacroOperation {
 
 #[derive(Debug, Subcommand)]
 enum LightingOperation {
-    /// Show the active profile's lighting.
-    Get,
-    /// Set the active profile's lighting effect.
+    /// Show the lighting of the active profile or the dock.
+    Get {
+        #[arg(long, value_enum, default_value_t)]
+        device: LitDevice,
+    },
+    /// Set the lighting effect of the active profile or the dock.
     Set {
-        /// Effect: none, static, spectrum, wave, reactive, breathing, starlight.
+        /// Effect: none, static, spectrum, wave, reactive, breathing, starlight. The dock does not know
+        /// reactive and starlight.
         effect: String,
+        #[arg(long, value_enum, default_value_t)]
+        device: LitDevice,
         /// Color as a hex string `RRGGBB` (for static/reactive/breathing/starlight).
         #[arg(long)]
         color: Option<String>,
     },
+}
+
+#[derive(Debug, Clone, Copy, Default, ValueEnum)]
+enum LitDevice {
+    #[default]
+    Keypad,
+    Dock,
+}
+
+#[derive(Debug, Subcommand)]
+enum DockOperation {
+    /// Pair the mouse next to the dock. Switch it to 2.4 GHz and hold one of its buttons.
+    Pair,
+    /// Make the dock forget a mouse.
+    Unpair {
+        /// Its number from `tartarust info`. Not needed for the only one.
+        mouse: Option<MouseProduct>,
+    },
+    /// Leave the light to the dock, which shows the one it has stored.
+    ResetLight,
 }
 
 pub fn main() -> Result<()> {
@@ -160,26 +194,60 @@ pub fn main() -> Result<()> {
         CliCommand::Info => print_info(),
         CliCommand::Profile { operation } => profile_command(operation),
         CliCommand::Lighting { operation } => match operation {
-            LightingOperation::Get => {
+            LightingOperation::Get { device } => {
                 let mut daemon = Daemon::connect()?;
                 let (config, state) = daemon.settings()?;
-                print_json(&config.tartarus.profiles[&state.active_profile].lighting)
+                match device {
+                    LitDevice::Keypad => {
+                        print_json(&config.tartarus.profiles[&state.active_profile].lighting)
+                    }
+                    LitDevice::Dock => print_json(&config.dock),
+                }
             }
-            LightingOperation::Set { effect, color } => {
+            LightingOperation::Set {
+                effect,
+                device,
+                color,
+            } => {
                 let effect = build_effect(&effect, color.as_deref())?;
                 let mut daemon = Daemon::connect()?;
-                let profile = daemon.state()?.active_profile;
-                daemon.edit(Edit::SetEffect { profile, effect })
+                let edit = match device {
+                    LitDevice::Keypad => Edit::SetEffect {
+                        profile: daemon.state()?.active_profile,
+                        effect,
+                    },
+                    LitDevice::Dock => Edit::SetDockEffect {
+                        effect: Some(effect),
+                    },
+                };
+                daemon.edit(edit)
             }
         },
-        CliCommand::Brightness { level: brightness } => {
+        CliCommand::Brightness {
+            level: brightness,
+            device,
+        } => {
             let mut daemon = Daemon::connect()?;
-            let profile = daemon.state()?.active_profile;
-            daemon.edit(Edit::SetBrightness {
-                profile,
-                brightness,
-            })
+            let edit = match device {
+                LitDevice::Keypad => Edit::SetBrightness {
+                    profile: daemon.state()?.active_profile,
+                    brightness,
+                },
+                LitDevice::Dock => Edit::SetDockBrightness {
+                    brightness: Some(brightness),
+                },
+            };
+            daemon.edit(edit)
         }
+        CliCommand::Dock { operation } => match operation {
+            DockOperation::Pair => pair_mouse(),
+            DockOperation::Unpair { mouse } => unpair_mouse(mouse),
+            DockOperation::ResetLight => {
+                let mut daemon = Daemon::connect()?;
+                daemon.edit(Edit::SetDockEffect { effect: None })?;
+                daemon.edit(Edit::SetDockBrightness { brightness: None })
+            }
+        },
         CliCommand::AutoSwitch { state } => {
             let enabled = state == "on";
             Daemon::connect()?.edit(Edit::SetAutoSwitch { enabled })
@@ -258,6 +326,7 @@ fn print_info() -> Result<()> {
     print_json(&json!({
         "daemon": daemon.0.daemon_build,
         "keypad": state.keypad,
+        "dock": state.dock,
         "active_profile": state.active_profile,
         "focus": state.focus,
         "unsaved": state.unsaved,
@@ -265,6 +334,64 @@ fn print_info() -> Result<()> {
         "problems": problems,
         "key_delays": key_delays,
     }))
+}
+
+/// Follows the state until the dock is done, which takes at most 40 seconds.
+fn pair_mouse() -> Result<()> {
+    let mut daemon = Daemon::connect()?;
+    daemon.request(&Request::Subscribe)?;
+    // The last one, because an earlier one can still tell how the pairing before this one ended.
+    let mut newest = daemon.request(&Request::PairMouse)?.pop();
+    println!("Searching for 30 seconds. Switch the mouse to 2.4 GHz and hold one of its buttons.");
+    daemon.0.reader.wait_without_limit()?;
+
+    loop {
+        let message = match newest.take() {
+            Some(message) => message,
+            None => daemon.0.reader.read().context("the daemon has ended")?,
+        };
+        let ServerMessage::State(state) = message else {
+            continue;
+        };
+        match state.dock.map(|dock| dock.pairing) {
+            None => bail!("the dock was unplugged"),
+            Some(Pairing::Searching | Pairing::Connecting { .. }) => {}
+            Some(Pairing::Paired { mouse }) => {
+                println!("Paired {} ({mouse}).", mouse.name());
+                return Ok(());
+            }
+            Some(Pairing::Idle | Pairing::NotFound) => bail!("the dock has found no mouse"),
+            Some(Pairing::Failed { mouse }) => {
+                bail!(
+                    "the dock has found {} ({mouse}), but did not pair it",
+                    mouse.name()
+                )
+            }
+        }
+    }
+}
+
+fn unpair_mouse(mouse: Option<MouseProduct>) -> Result<()> {
+    let mut daemon = Daemon::connect()?;
+    let dock = daemon.state()?.dock.context(Refusal::NoDock)?;
+    let paired: Vec<MouseProduct> = dock
+        .slots
+        .iter()
+        .flatten()
+        .map(|slot| slot.product)
+        .collect();
+    let mouse = match (mouse, &paired[..]) {
+        (Some(mouse), _) => mouse,
+        (None, [mouse]) => *mouse,
+        (None, []) => bail!("no mouse is paired to the dock"),
+        (None, _) => bail!(
+            "more than one mouse is paired: name one of {}",
+            join(&paired)
+        ),
+    };
+    daemon.request(&Request::UnpairMouse { mouse })?;
+    println!("Unpaired {} ({mouse}).", mouse.name());
+    Ok(())
 }
 
 fn profile_command(operation: ProfileOperation) -> Result<()> {
@@ -388,14 +515,15 @@ fn import_profiles(
         bail!(
             "{} of {total} profile(s) failed to import: {}",
             failures.len(),
-            failures
-                .iter()
-                .map(ProfileName::as_str)
-                .collect::<Vec<_>>()
-                .join(", ")
+            join(&failures)
         );
     }
     Ok(())
+}
+
+fn join(names: &[impl ToString]) -> String {
+    let names: Vec<String> = names.iter().map(ToString::to_string).collect();
+    names.join(", ")
 }
 
 fn build_effect(effect: &str, color: Option<&str>) -> Result<Effect> {

@@ -31,12 +31,13 @@ pub use model::{
 };
 pub use names::{MacroName, ProfileName, WindowClass};
 pub use tartarust_protocol::control::{ControlId, GridKey, ThumbDirection};
+pub use tartarust_protocol::dock::{MouseProduct, PairedMouse};
 
 /// The version and the commit it was built from.
 pub const BUILD_VERSION: &str = env!("TARTARUST_BUILD_VERSION");
 
 /// Raise it with every change to a message. `samples/` has one file per number.
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// What the desktop calls the window of the UI.
 pub const UI_WINDOW_CLASS: &str = "tartarust-ui";
@@ -94,6 +95,11 @@ pub enum Request {
         profile: ProfileName,
     },
     Edit(Edit),
+    /// Done as soon as the dock searches. [`DockState::pairing`] tells how it goes on.
+    PairMouse,
+    UnpairMouse {
+        mouse: MouseProduct,
+    },
     /// Writes the config file.
     Save,
     /// Goes back to the last saved config.
@@ -123,6 +129,8 @@ pub struct DaemonState {
     pub active_profile: ProfileName,
     pub focus: FocusState,
     pub keypad: KeypadState,
+    /// `None` while no dock is plugged in.
+    pub dock: Option<DockState>,
     pub problems: Vec<Problem>,
 }
 
@@ -169,6 +177,34 @@ pub enum KeypadPresence {
     Attached,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct DockState {
+    pub firmware: Option<String>,
+    /// One entry for each mouse that the dock can remember.
+    pub slots: Vec<Option<PairedMouse>>,
+    pub pairing: Pairing,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum Pairing {
+    #[default]
+    Idle,
+    Searching,
+    Connecting {
+        mouse: MouseProduct,
+    },
+    Paired {
+        mouse: MouseProduct,
+    },
+    /// No mouse in pairing mode was in reach.
+    NotFound,
+    /// The dock has found a mouse, but did not get it.
+    Failed {
+        mouse: MouseProduct,
+    },
+}
+
 /// Something that does not work and that the user can do something about.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(tag = "problem", rename_all = "snake_case")]
@@ -177,6 +213,9 @@ pub enum Problem {
         reason: String,
     },
     KeypadUnusable {
+        reason: String,
+    },
+    DockUnusable {
         reason: String,
     },
     /// Analog mode is on, but the keypad does not stay in the mode it needs.
@@ -196,6 +235,7 @@ impl std::fmt::Display for Problem {
             Problem::KeypadUnusable { reason } => {
                 write!(formatter, "cannot use the keypad: {reason}")
             }
+            Problem::DockUnusable { reason } => write!(formatter, "cannot use the dock: {reason}"),
             Problem::NoPressure => formatter.write_str(
                 "the keypad does not stay in analog mode, so its grid works without pressure",
             ),
@@ -310,6 +350,13 @@ mod tests {
                 name: name.clone(),
                 steps,
             },
+            Edit::SetDockEffect { effect: None },
+            Edit::SetDockEffect {
+                effect: Some(Effect::Static { color }),
+            },
+            Edit::SetDockBrightness {
+                brightness: Some(9),
+            },
             Edit::RenameMacro {
                 name: name.clone(),
                 new_name: "hello".into(),
@@ -373,6 +420,7 @@ mod tests {
         let name = || ProfileName::from("x");
         let macro_name = || MacroName::from("x");
         let detail = String::from("why");
+        let mouse = || "00e8".parse::<MouseProduct>().unwrap();
         let refusals = [
             Refusal::Malformed {
                 detail: detail.clone(),
@@ -394,12 +442,30 @@ mod tests {
                 key: GridKey::at(9).unwrap(),
             },
             Refusal::NothingToLaunch,
+            Refusal::NoDock,
+            Refusal::NoSuchMouse { mouse: mouse() },
+            Refusal::DockFailed {
+                detail: detail.clone(),
+            },
             Refusal::SaveFailed {
                 detail: detail.clone(),
             },
             Refusal::DaemonFailed,
         ];
-        let state = |settings, presence, problems| {
+        let dock = |pairing| {
+            Some(DockState {
+                firmware: Some("v2.02".into()),
+                slots: vec![
+                    Some(PairedMouse {
+                        product: mouse(),
+                        is_linked: true,
+                    }),
+                    None,
+                ],
+                pairing,
+            })
+        };
+        let state = |settings, presence, dock, problems| {
             ServerMessage::State(Box::new(DaemonState {
                 settings,
                 unsaved: true,
@@ -413,6 +479,7 @@ mod tests {
                     serial: None,
                     has_pressure: true,
                 },
+                dock,
                 problems,
             }))
         };
@@ -420,8 +487,12 @@ mod tests {
             state(
                 Settings::Loaded(Box::new(Config::default_single())),
                 KeypadPresence::Attached,
+                dock(Pairing::Idle),
                 vec![
                     Problem::NoVirtualKeyboard {
+                        reason: detail.clone(),
+                    },
+                    Problem::DockUnusable {
                         reason: detail.clone(),
                     },
                     Problem::KeypadUnusable {
@@ -437,11 +508,13 @@ mod tests {
                     reason: detail,
                 },
                 KeypadPresence::Absent,
+                None,
                 vec![],
             ),
             state(
                 Settings::Loaded(Box::new(Config::default_single())),
                 KeypadPresence::KeyHeld,
+                dock(Pairing::Searching),
                 vec![],
             ),
             ServerMessage::Pressure {
@@ -455,6 +528,16 @@ mod tests {
             }),
             ServerMessage::Done,
         ];
+        let pairings = [
+            Pairing::Connecting { mouse: mouse() },
+            Pairing::Paired { mouse: mouse() },
+            Pairing::NotFound,
+            Pairing::Failed { mouse: mouse() },
+        ];
+        messages.extend(pairings.map(|pairing| {
+            let settings = Settings::Loaded(Box::new(Config::default_single()));
+            state(settings, KeypadPresence::Absent, dock(pairing), vec![])
+        }));
         messages.extend(refusals.map(|refusal| ServerMessage::Refused { refusal }));
         messages
     }
@@ -471,6 +554,10 @@ mod tests {
             Request::GetKeyDelays,
             Request::SelectProfile {
                 profile: "game".into(),
+            },
+            Request::PairMouse,
+            Request::UnpairMouse {
+                mouse: "00e8".parse().unwrap(),
             },
             Request::Save,
             Request::Discard,

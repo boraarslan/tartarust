@@ -6,10 +6,10 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum HidError {
-    #[error("no Tartarus Pro control interface (1532:0244, interface 2) found")]
+    #[error("the device is not plugged in")]
     DeviceNotFound,
 
-    #[error("another program controls the keypad through {path}")]
+    #[error("another program controls the device through {path}")]
     InUse { path: PathBuf },
 
     #[error("hidraw I/O error on {path}: {source}")]

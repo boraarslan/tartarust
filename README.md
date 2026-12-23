@@ -25,6 +25,8 @@ socket.
   machines. A profile linked to an application is active while that application
   has the focus; after that, the profile you chose last is active again.
 - **Macros** — recorded key/button/delay sequences.
+- **Mouse Dock Pro** — its light, and pairing a mouse to it (CLI only so far). The
+  driver changes what the dock shows, never what it has stored.
 - **Analog actuation** — per-key actuation points / dual-step, working out of
   the box: the byte→key map is a device-family constant and ships built into
   the daemon (see [`docs/research/03-analog-actuation.md`](docs/research/03-analog-actuation.md)).
@@ -136,7 +138,15 @@ tartarust run [--config PATH] # config defaults to $XDG_CONFIG_HOME/tartarust/co
 tartarust profile list
 tartarust profile switch "MMO Grind"
 tartarust brightness 200
+tartarust lighting set static --color 00ff00
 tartarust auto-switch on
+
+# The Mouse Dock Pro: its light, and the mice paired to it
+tartarust lighting set static --color 00ff00 --device dock
+tartarust brightness 120 --device dock
+tartarust dock reset-light    # show the light that the dock has stored
+tartarust dock pair           # with the mouse on 2.4 GHz and one of its buttons held
+tartarust dock unpair
 
 # Move profiles between machines / installs (bundles include referenced macros)
 tartarust profile export "MMO Grind" -o grind.toml

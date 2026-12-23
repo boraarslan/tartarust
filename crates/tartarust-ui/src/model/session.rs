@@ -302,6 +302,7 @@ mod tests {
             active_profile: active_profile.into(),
             focus: FocusState::default(),
             keypad: KeypadState::default(),
+            dock: None,
             problems: Vec::new(),
         }
     }

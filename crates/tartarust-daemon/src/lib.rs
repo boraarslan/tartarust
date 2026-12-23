@@ -5,6 +5,7 @@ pub mod appfocus;
 pub mod cli;
 pub mod controls;
 pub mod device;
+pub mod dock;
 pub mod engine;
 pub mod input;
 pub mod input_thread;

@@ -63,6 +63,7 @@ pub fn sample_state() -> DaemonState {
             serial: Some("PM2148E000000".into()),
             has_pressure: true,
         },
+        dock: None,
         problems: Vec::new(),
     }
 }

@@ -7,9 +7,9 @@ use std::time::Duration;
 
 use nix::errno::Errno;
 use nix::poll::{PollFd, PollFlags, PollTimeout};
-use tartarust_protocol::AnalogFrame;
+use tartarust_protocol::{AnalogFrame, PRODUCT_ID};
 
-use crate::discover::{INPUT_INTERFACE, discover_node_for_interface};
+use crate::discover::{INPUT_INTERFACE, discover_node};
 use crate::error::HidError;
 
 const READ_BUFFER_LENGTH: usize = 64;
@@ -31,7 +31,7 @@ pub struct AnalogReader {
 
 impl AnalogReader {
     pub fn open() -> Result<Self, HidError> {
-        let input_node = discover_node_for_interface(INPUT_INTERFACE)?;
+        let input_node = discover_node(PRODUCT_ID, INPUT_INTERFACE)?;
         let input = OpenOptions::new()
             .read(true)
             .custom_flags(nix::libc::O_NONBLOCK)

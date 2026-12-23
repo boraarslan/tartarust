@@ -8,18 +8,20 @@ use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use tartarust_daemon::dock;
 use tartarust_daemon::ipc_server::EngineMessage;
 use tartarust_daemon::state::ConfigFile;
-use tartarust_hid::fake::{Condition, FakeKeypad};
+use tartarust_hid::fake::{Condition, FakeDock, FakeKeypad};
+use tartarust_hid::{DockControl, Transport};
 use tartarust_ipc::client::Client;
 use tartarust_ipc::config::Config;
 use tartarust_ipc::{
     BindAction, ControlId, Edit, Effect, GreetingReply, Layer, MAX_LINE_BYTES, PROTOCOL_VERSION,
-    Refusal, Request, ServerMessage, Settings,
+    Pairing, Refusal, Request, ServerMessage, Settings,
 };
 use tartarust_protocol::{device, lighting};
 
-use support::{TestDaemon, ask, has_keypad, wait_until};
+use support::{TestDaemon, ask, has_keypad, state, wait_until};
 
 fn start(test_name: &str) -> TestDaemon {
     let keypad = FakeKeypad::new(Duration::ZERO);
@@ -284,4 +286,41 @@ fn discard_brings_the_saved_light_back() {
 
     ask(&daemon.socket, &Request::Discard).unwrap();
     wait_until("the saved light", || light_ends_with(saved_light.clone()));
+}
+
+#[test]
+fn a_client_sets_the_light_of_the_dock_and_takes_it_back() {
+    let daemon = start("dock");
+    assert_eq!(
+        ask(&daemon.socket, &Request::PairMouse),
+        Err(Refusal::NoDock)
+    );
+
+    let fake_dock = FakeDock::new();
+    let (notices, reader) = UnixStream::pair().unwrap();
+    let control = DockControl::over(Transport::over(fake_dock.clone()));
+    let ended = dock::spawn(control, reader, daemon.engine_sender.clone());
+    let dock_state = || state(&daemon.socket).dock;
+    wait_until("the dock", || {
+        dock_state().is_some_and(|dock| dock.slots.len() == 2)
+    });
+
+    let effect = Some(Effect::None);
+    let edit = Request::Edit(Edit::SetDockEffect { effect });
+    ask(&daemon.socket, &edit).unwrap();
+    assert!(state(&daemon.socket).unsaved);
+    wait_until("no light", || fake_dock.light() == (0, 0xFF));
+    ask(&daemon.socket, &Request::Discard).unwrap();
+    wait_until("the light from before", || fake_dock.light() == (3, 0xFF));
+    assert!(fake_dock.has_stored_light());
+
+    ask(&daemon.socket, &Request::PairMouse).unwrap();
+    assert_eq!(dock_state().unwrap().pairing, Pairing::Searching);
+    let mouse = "00e8".parse().unwrap();
+    assert_eq!(
+        ask(&daemon.socket, &Request::UnpairMouse { mouse }),
+        Err(Refusal::NoSuchMouse { mouse })
+    );
+    drop(notices);
+    ended.blocking_recv().unwrap();
 }
