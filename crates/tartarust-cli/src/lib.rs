@@ -1,3 +1,5 @@
+mod service;
+
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
@@ -12,9 +14,11 @@ use tartarust_ipc::bundle::ImportSource;
 use tartarust_ipc::model::{Effect, LightingState, Rgb};
 use tartarust_ipc::{Request, Response};
 
+use crate::service::ServiceCommand;
+
 /// Command-line client for the Razer Tartarus Pro daemon.
 #[derive(Debug, Parser)]
-#[command(name = "tartarust", version, about)]
+#[command(name = "tartarust", version = tartarust_ipc::BUILD_VERSION, about)]
 struct CommandLine {
     #[command(subcommand)]
     command: CliCommand,
@@ -28,7 +32,12 @@ enum CliCommand {
     DiscoverKeys,
     /// Make the keypad type again if a killed daemon left it silent.
     RestoreNormal,
-    /// Run the remap engine + IPC server (grabs the device; needs udev rule).
+    /// Manage the daemon as a systemd user service.
+    Service {
+        #[command(subcommand)]
+        command: ServiceCommand,
+    },
+    /// Run the remap engine + IPC server in this terminal (grabs the device; needs udev rule).
     Run {
         /// Path to the config file (defaults to the XDG config location).
         #[arg(short, long)]
@@ -158,6 +167,7 @@ async fn socket_command(command: CliCommand) -> Result<()> {
         CliCommand::Ping => {
             print_response(send(&socket, &Request::Ping).await?);
         }
+        CliCommand::Service { command } => service::run(command, &socket).await?,
         CliCommand::Info => {
             print_response(send(&socket, &Request::GetDeviceInfo).await?);
             print_response(send(&socket, &Request::GetKeyDelays).await?);

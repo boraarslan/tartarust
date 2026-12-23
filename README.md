@@ -59,17 +59,26 @@ The bin targets live in the root `tartarust` package (thin shims over the member
 crates), so a single `cargo install` ships all three binaries.
 
 System deps (Arch): `libxkbcommon fontconfig` (linked by the GPUI UI) and
-`systemd-libs` (libudev, linked by the daemon), usually already installed, and a Vulkan driver at runtime, plus `cage` + `grim` for
-headless UI dev.
+`systemd-libs` (libudev, linked by the daemon), usually already installed, and a
+Vulkan driver at runtime, plus `cage` + `grim` for headless UI dev.
 
 ## Install
 
 ```sh
-cargo install --path .       # installs tartarust-daemon, tartarust, tartarust-ui
+cargo install --path .              # installs tartarust-daemon, tartarust, tartarust-ui
+sudo ./scripts/install-udev.sh      # access to the keypad, see Device access
+tartarust service install           # starts the daemon now and at every login
 ```
 
-Before first use, set up device permissions (udev rule / `input` group) — see
-**Device access** below; the daemon cannot grab the keypad without them.
+After an update, run the first and the last command again. The service is
+`~/.config/systemd/user/tartarust.service`. If the daemon is killed, systemd takes
+the keypad out of analog mode, so that it types, and starts the daemon again.
+
+```sh
+journalctl --user -u tartarust                 # its log
+tartarust service restart
+systemctl --user disable --now tartarust       # stop it and do not start it again
+```
 
 The installed `tartarust-ui` integrates itself with the desktop on launch:
 
@@ -78,14 +87,13 @@ The installed `tartarust-ui` integrates itself with the desktop on launch:
   window managers match the window to the entry) and a scalable icon
   (refreshed automatically if the binary moves). To (re)install explicitly
   without opening a window: `tartarust-ui install-desktop`.
-- **Daemon autostart** — if no daemon answers on the control socket, the UI
-  spawns `tartarust-daemon run` detached and connects once it is up. The
-  daemon's output goes to `~/.local/state/tartarust/daemon.log`. If the daemon
-  is missing or fails to start, the UI stays in its offline mode.
+- **Daemon start** — if no daemon answers on the control socket, the UI asks
+  systemd to start the service. If that fails, the UI stays in its offline mode
+  and the menu at the bottom left says why.
 
 Opt-outs (set to `1`): `TARTARUST_UI_NO_DESKTOP_INSTALL` skips the entry/icon
-install, `TARTARUST_UI_NO_AUTOSTART` skips the daemon probe/spawn (the headless
-screenshot harness sets both).
+install, `TARTARUST_UI_NO_AUTOSTART` skips the daemon start (the headless screenshot
+harness sets both).
 
 ## Device access
 
@@ -94,7 +102,7 @@ The control `hidraw` node, the keypad's `/dev/input/event*` nodes, and
 your user (via `uaccess`/`plugdev`) access:
 
 ```sh
-sudo ./scripts/install-udev.sh     # installs docs/packaging/99-tartarust.rules
+sudo ./scripts/install-udev.sh     # installs docs/packaging/70-tartarust.rules
 ```
 
 On some systems `systemd-logind` already grants the seat user an ACL on these
@@ -113,7 +121,7 @@ tartarust discover-keys       # grabs the keypad; prints KEY_* per press; Ctrl-C
 # Make the keypad type again after the daemon was killed in analog mode
 tartarust restore-normal
 
-# Run the daemon (grabs the device, applies your profile, serves IPC)
+# Run the daemon in this terminal, after stopping the service
 tartarust run [--config PATH] # config defaults to $XDG_CONFIG_HOME/tartarust/config.toml
 
 # Drive a running daemon

@@ -36,7 +36,6 @@ pub fn run_app() {
         return;
     }
     desktop::ensure_desktop_integration();
-    desktop::ensure_daemon_running();
 
     Application::new().run(|app_context: &mut App| {
         gpui_component::init(app_context);

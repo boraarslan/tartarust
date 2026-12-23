@@ -6,12 +6,16 @@ use std::path::PathBuf;
 #[cfg(feature = "bundle")]
 pub mod bundle;
 pub mod model;
+pub mod service;
 
 pub use model::{
     BindAction, DeviceInfo, Effect, Layer, LightingState, Macro, MacroStep, PROFILE_EXPORT_FORMAT,
     PROFILE_EXPORT_VERSION, Profile, ProfileExport, Rgb, ThumbAxisMode, WaveDirection,
     referenced_macro_names,
 };
+
+/// The version and the commit it was built from.
+pub const BUILD_VERSION: &str = env!("TARTARUST_BUILD_VERSION");
 
 /// Bump on any breaking change to `Request` or `Response`.
 pub const PROTOCOL_VERSION: u32 = 0;

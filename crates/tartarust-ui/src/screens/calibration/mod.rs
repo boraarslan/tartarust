@@ -503,7 +503,7 @@ impl Calibration {
             AnalogLink::Offline => Some(Notice {
                 glyph: "○",
                 headline: "Daemon offline",
-                detail: " — start tartarust-daemon to read live key pressure and edit actuation.",
+                detail: " — start it from the menu at the bottom left to read live key pressure and edit actuation.",
             }),
             AnalogLink::Live(state) if !state.analog_active => Some(Notice {
                 glyph: "⚠",

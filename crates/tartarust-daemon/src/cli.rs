@@ -1,3 +1,4 @@
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::thread;
@@ -24,14 +25,12 @@ use crate::state::Config;
 use crate::supervisor::{Hotplug, Supervisor, create_virtual_keyboard, find_keypad};
 use crate::tray;
 
-const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
-
 /// How long the exit waits for a save that is still running.
 const FINISH_DEADLINE: Duration = Duration::from_secs(2);
 
 /// Razer Tartarus Pro remap + control daemon.
 #[derive(Debug, Parser)]
-#[command(name = "tartarust-daemon", version, about)]
+#[command(name = "tartarust-daemon", version = tartarust_ipc::BUILD_VERSION, about)]
 struct Cli {
     #[command(subcommand)]
     command: DaemonCommand,
@@ -59,6 +58,8 @@ pub fn main() -> Result<()> {
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
+        // The journal would show the codes for colours as text.
+        .with_ansi(std::io::stdout().is_terminal())
         .init();
 
     let arguments = Cli::parse();
@@ -128,7 +129,7 @@ fn run(config_path: Option<PathBuf>) -> Result<()> {
         Engine::new(config),
         engine_receiver,
         outputs,
-        DAEMON_VERSION,
+        tartarust_ipc::BUILD_VERSION,
     );
 
     // Outside of the runtime, so that a panic in this thread drops it, which restores NORMAL mode.

@@ -61,10 +61,10 @@ impl Shell {
             (Some(version), false) => format!("tartarust-daemon v{version}"),
             (None, false) => "tartarust-daemon (version unknown)".to_string(),
         };
-        let restart_label = if chrome.offline {
-            "Start daemon"
-        } else {
-            "Restart daemon"
+        let restart_label = match (chrome.offline, chrome.unsaved) {
+            (true, _) => "Start daemon",
+            (false, true) => "Discard edits and restart",
+            (false, false) => "Restart daemon",
         };
 
         popup_panel()
@@ -84,6 +84,14 @@ impl Shell {
                     })
                     .child(version),
             )
+            .when_some(chrome.start_failure.clone(), |menu, failure| {
+                menu.child(
+                    div()
+                        .text_scaled(11.)
+                        .text_color(palette::amber())
+                        .child(failure),
+                )
+            })
             .child(
                 Button::quiet("daemon-restart", restart_label)
                     .flex()

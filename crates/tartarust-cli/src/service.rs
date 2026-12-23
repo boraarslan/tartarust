@@ -1,0 +1,95 @@
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use clap::Subcommand;
+
+use tartarust_ipc::service::{self, ServiceAction, UNIT_NAME};
+use tartarust_ipc::{Request, Response};
+
+const UNIT_TEMPLATE: &str = include_str!("../../../docs/packaging/tartarust.service");
+const DAEMON_PLACEHOLDER: &str = "@DAEMON@";
+
+#[derive(Debug, Subcommand)]
+pub enum ServiceCommand {
+    /// Start the daemon now and at every login. Run it again after an update.
+    Install,
+    /// Restart the daemon.
+    Restart,
+}
+
+pub async fn run(command: ServiceCommand, socket: &Path) -> Result<()> {
+    let status = match crate::send(socket, &Request::GetStatus).await {
+        Ok(Response::Status(status)) => Some(status),
+        _ => None,
+    };
+    if status.is_some() && !service::is_active() {
+        bail!(
+            "a daemon runs outside of the service. Quit it from its tray icon, then run this again"
+        );
+    }
+    if status.is_some_and(|status| status.unsaved_changes) && !confirm_loss()? {
+        bail!("nothing was changed");
+    }
+
+    if let ServiceCommand::Install = command {
+        let daemon = crate::sibling_daemon()
+            .context("tartarust-daemon has to be in the same directory as tartarust")?;
+        let path = unit_path()?;
+        std::fs::create_dir_all(path.parent().expect("a file in a directory"))
+            .and_then(|()| std::fs::write(&path, unit_text(&daemon)))
+            .with_context(|| format!("writing {}", path.display()))?;
+        println!("Wrote {}", path.display());
+        service::reload_units()?;
+        service::control(ServiceAction::Enable)?;
+    }
+    service::control(ServiceAction::Restart)?;
+    println!("The daemon runs. Its log: journalctl --user -u {UNIT_NAME}");
+    Ok(())
+}
+
+fn confirm_loss() -> Result<bool> {
+    print!("The daemon has unsaved edits, which a restart discards. Go on? [y/N] ");
+    std::io::stdout().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    Ok(answer.trim().eq_ignore_ascii_case("y"))
+}
+
+fn unit_path() -> Result<PathBuf> {
+    let config_home = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+        .context("HOME is not set")?;
+    Ok(config_home.join("systemd/user").join(UNIT_NAME))
+}
+
+/// The path stands in quotes, where systemd still replaces `%` and reads escapes.
+fn unit_text(daemon: &Path) -> String {
+    let escaped = daemon
+        .display()
+        .to_string()
+        .replace('\\', r"\\")
+        .replace('"', "\\\"")
+        .replace('%', "%%");
+    UNIT_TEMPLATE.replace(DAEMON_PLACEHOLDER, &escaped)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_unit_runs_and_cleans_up_after_the_given_daemon() {
+        let unit = unit_text(Path::new("/home/some one/100%/tartarust-daemon"));
+        let lines: Vec<&str> = unit.lines().collect();
+        assert!(lines.contains(&r#"ExecStart="/home/some one/100%%/tartarust-daemon" run"#));
+        assert!(
+            lines.contains(
+                &r#"ExecStopPost=-"/home/some one/100%%/tartarust-daemon" restore-normal"#
+            )
+        );
+        assert!(!unit.contains(DAEMON_PLACEHOLDER));
+    }
+}

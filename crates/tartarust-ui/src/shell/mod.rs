@@ -26,6 +26,7 @@ enum ShellMenu {
 
 struct ChromeState {
     offline: bool,
+    start_failure: Option<String>,
     device_connected: bool,
     unsaved: bool,
     profile_names: Vec<String>,
@@ -37,6 +38,7 @@ impl ChromeState {
     fn new(state: &AppState) -> Self {
         Self {
             offline: state.offline,
+            start_failure: state.start_failure.clone().filter(|_| state.offline),
             device_connected: state.device.connected,
             unsaved: state.unsaved && !state.offline,
             profile_names: state

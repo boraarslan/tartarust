@@ -5,12 +5,13 @@
 #   sudo scripts/install-udev.sh
 #
 # After this finishes the daemon can run as your normal user. No re-login is
-# needed (the rule grants /dev/uinput to "plugdev", and uaccess handles the
-# device nodes for the active seat) — UNLESS you were just added to "plugdev"
-# below, in which case start a new login session first.
+# needed: the rule gives the nodes to the user at the screen. Only a session
+# without a screen needs the "plugdev" group, and a new login after it was added.
 set -euo pipefail
 
-RULE_NAME="99-tartarust.rules"
+RULE_NAME="70-tartarust.rules"
+# Its number was too high for the access of the logged-in user.
+OLD_RULE_NAME="99-tartarust.rules"
 DEST_DIR="/etc/udev/rules.d"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SRC_RULE="${SCRIPT_DIR}/../docs/packaging/${RULE_NAME}"
@@ -46,6 +47,7 @@ echo uinput > /etc/modules-load.d/uinput.conf
 
 echo "==> Installing ${RULE_NAME} to ${DEST_DIR}"
 install -m 0644 "${SRC_RULE}" "${DEST_DIR}/${RULE_NAME}"
+rm -f -- "${DEST_DIR}/${OLD_RULE_NAME}"
 
 echo "==> Reloading udev rules and re-triggering matching devices"
 udevadm control --reload

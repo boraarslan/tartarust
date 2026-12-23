@@ -8,6 +8,7 @@
 use std::time::Duration;
 
 use gpui::{App, AsyncApp, Entity};
+use tartarust_ipc::service::{self, ServiceAction};
 use tartarust_ipc::{Request, Response};
 
 use crate::desktop;
@@ -16,7 +17,6 @@ use crate::model::{AppState, Profile};
 
 const LOAD_RETRIES: u32 = 12;
 const LOAD_RETRY_DELAY: Duration = Duration::from_millis(500);
-const SOCKET_CLOSE_DELAY: Duration = Duration::from_millis(400);
 
 /// Overwrites only what the daemon owns, so the user's selection survives a reload.
 fn apply_snapshot(state: &mut AppState, snapshot: ipc::Snapshot) {
@@ -115,11 +115,38 @@ async fn load_with_retries(store: &Entity<AppState>, context: &mut AsyncApp) {
 pub fn reload(store: Entity<AppState>, app_context: &mut App) {
     app_context
         .spawn(async move |context| {
-            if !load(&store, context).await && desktop::daemon_was_spawned() {
-                load_with_retries(&store, context).await;
+            if !load(&store, context).await && desktop::may_start_daemon() {
+                control_daemon(&store, ServiceAction::Start, context).await;
             }
         })
         .detach();
+}
+
+/// Also starts a daemon that does not run. Unsaved edits are lost.
+pub fn restart_daemon(store: &Entity<AppState>, app_context: &mut App) {
+    let store = store.clone();
+    app_context
+        .spawn(async move |context| {
+            set_offline(&store, true, context);
+            control_daemon(&store, ServiceAction::Restart, context).await;
+        })
+        .detach();
+}
+
+async fn control_daemon(store: &Entity<AppState>, action: ServiceAction, context: &mut AsyncApp) {
+    let outcome = context
+        .background_executor()
+        .spawn(async move { service::control(action) })
+        .await;
+    let start_failure = outcome.err().map(|error| error.to_string());
+    let has_started = start_failure.is_none();
+    let _ = store.update(context, |state, context| {
+        state.start_failure = start_failure;
+        context.notify();
+    });
+    if has_started {
+        load_with_retries(store, context).await;
+    }
 }
 
 /// Sends an edit that is already applied locally. When the daemon refuses it, the real
@@ -335,25 +362,4 @@ fn select_profile_named(state: &mut AppState, name: &str) {
     {
         state.active_profile = index;
     }
-}
-
-/// Also starts a daemon when none is running: the shutdown request then just fails.
-pub fn restart_daemon(store: &Entity<AppState>, app_context: &mut App) {
-    let store = store.clone();
-    app_context
-        .spawn(async move |context| {
-            let _ = send_in_background(Request::Shutdown, context).await;
-            set_offline(&store, true, context);
-
-            context
-                .background_executor()
-                .timer(SOCKET_CLOSE_DELAY)
-                .await;
-            context
-                .background_executor()
-                .spawn(async { desktop::spawn_daemon_detached() })
-                .await;
-            load_with_retries(&store, context).await;
-        })
-        .detach();
 }

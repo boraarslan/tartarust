@@ -1,13 +1,11 @@
 //! Runs before the window opens. A failure here only logs: the UI has to come up even
 //! without a home directory, a writable disk or a daemon.
 
-mod daemon;
 mod entry;
 mod exec_line;
 
 use std::path::PathBuf;
 
-pub use daemon::{daemon_was_spawned, ensure_daemon_running, spawn_daemon_detached};
 pub use entry::{ensure_desktop_integration, install_desktop_cli};
 
 /// Also the Wayland `app_id` and the desktop entry's file name. Desktops match a window
@@ -15,6 +13,11 @@ pub use entry::{ensure_desktop_integration, install_desktop_cli};
 pub const WM_CLASS: &str = "tartarust-ui";
 
 const PRODUCT_NAME: &str = "tartarust";
+
+/// The headless harness sets this: a daemon started there would grab the real keypad.
+pub fn may_start_daemon() -> bool {
+    !is_switched_off("TARTARUST_UI_NO_AUTOSTART")
+}
 
 fn is_switched_off(variable: &str) -> bool {
     std::env::var_os(variable).is_some_and(|value| value == "1")

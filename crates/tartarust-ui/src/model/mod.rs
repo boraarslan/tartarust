@@ -47,6 +47,8 @@ pub fn cap_function(key_id: KeyId, action: Option<&BindAction>) -> String {
 #[derive(Clone, Debug, PartialEq)]
 pub struct AppState {
     pub offline: bool,
+    /// Why the daemon could not be started.
+    pub start_failure: Option<String>,
     pub status: Option<DaemonStatus>,
     /// As old as the last full load, so `connected` does not follow a replug.
     pub device: DeviceInfo,

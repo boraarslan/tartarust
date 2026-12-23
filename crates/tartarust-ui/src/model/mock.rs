@@ -49,6 +49,7 @@ pub fn mock_state() -> AppState {
     AppState {
         offline: true,
         status: None,
+        start_failure: None,
         device: DeviceInfo {
             firmware: Some("1.05".into()),
             serial: Some("PM2148E000000".into()),
