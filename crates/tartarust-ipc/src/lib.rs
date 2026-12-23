@@ -5,9 +5,11 @@ use std::path::PathBuf;
 
 #[cfg(feature = "bundle")]
 pub mod bundle;
+pub mod config;
 pub mod model;
 pub mod service;
 
+pub use config::{DEFAULT_ACTUATION_POINT, DEFAULT_RELEASE_POINT};
 pub use model::{
     BindAction, DeviceInfo, Effect, Layer, LightingState, Macro, MacroStep, PROFILE_EXPORT_FORMAT,
     PROFILE_EXPORT_VERSION, Profile, ProfileExport, Rgb, ThumbAxisMode, WaveDirection,
@@ -214,9 +216,6 @@ pub struct AnalogKeyConfig {
     /// An evdev `KEY_*` name, not an action. Present exactly when `second_actuation_point` is.
     pub second_action: Option<String>,
 }
-
-pub const DEFAULT_ACTUATION_POINT: u8 = 0x60;
-pub const DEFAULT_RELEASE_POINT: u8 = 0x50;
 
 impl AnalogKeyConfig {
     pub fn is_custom(&self) -> bool {

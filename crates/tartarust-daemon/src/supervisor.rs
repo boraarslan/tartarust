@@ -11,11 +11,11 @@ use tokio::time::Instant;
 use udev::{EventType, MonitorBuilder, MonitorSocket};
 
 use tartarust_hid::{AnalogReader, ControlNode, HidError, HidrawNode, Transport};
+use tartarust_ipc::config::InputMode;
 
 use crate::input::{self, BOOT_INTERFACE, NKRO_INTERFACE};
 use crate::ipc_server::EngineMessage;
 use crate::link::{Link, LinkEnd, LinkParts};
-use crate::state::InputMode;
 
 /// How long the end of the daemon waits for the keypad.
 const STOP_DEADLINE: Duration = Duration::from_secs(2);

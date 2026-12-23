@@ -9,9 +9,9 @@ use evdev::KeyCode;
 use evdev::uinput::VirtualDevice;
 
 use tartarust_daemon::input::NKRO_INTERFACE;
-use tartarust_daemon::state::Config;
 use tartarust_hid::AnalogReader;
 use tartarust_hid::fake::FakePressure;
+use tartarust_ipc::config::Config;
 use tartarust_protocol::device::DeviceMode;
 
 use support::{

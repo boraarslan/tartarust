@@ -12,10 +12,10 @@ use tokio::sync::Notify;
 
 use tartarust_daemon::input::{self, DeviceNode};
 use tartarust_daemon::link::LinkParts;
-use tartarust_daemon::state::{Config, InputMode};
 use tartarust_daemon::supervisor::{Supervisor, create_virtual_keyboard};
 use tartarust_hid::fake::{FakeKeypad, FakePressure};
 use tartarust_hid::{AnalogReader, ControlNode, HidError, Transport};
+use tartarust_ipc::config::{Config, InputMode};
 use tartarust_protocol::RazerReport;
 use tartarust_protocol::device::DeviceMode;
 

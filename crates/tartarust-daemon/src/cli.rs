@@ -21,7 +21,7 @@ use crate::ipc_server::{self, EngineMessage};
 use crate::output;
 use crate::pipeline::{self, EngineOutputs};
 use crate::services::{self, ServiceRequest};
-use crate::state::Config;
+use crate::state;
 use crate::supervisor::{Hotplug, Supervisor, create_virtual_keyboard, find_keypad};
 use crate::tray;
 
@@ -91,7 +91,7 @@ fn run(config_path: Option<PathBuf>) -> Result<()> {
         Some(explicit_path) => explicit_path,
         None => default_config_path()?,
     };
-    let config = Config::load(&config_path).context("loading config")?;
+    let config = state::load(&config_path).context("loading config")?;
     tracing::info!(path = %config_path.display(), profile = %config.default_profile, "config loaded");
 
     let runtime = tokio::runtime::Builder::new_current_thread()

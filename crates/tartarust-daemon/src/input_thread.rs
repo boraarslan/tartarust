@@ -541,7 +541,7 @@ mod tests {
     use evdev::{AttributeSet, KeyEvent};
     use tartarust_hid::fake::FakePressure;
 
-    use crate::state::AnalogConfig;
+    use tartarust_ipc::config::AnalogConfig;
 
     struct Harness {
         input_loop: InputLoop,

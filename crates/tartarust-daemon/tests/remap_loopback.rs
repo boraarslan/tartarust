@@ -5,7 +5,7 @@ mod support;
 
 use evdev::KeyCode;
 
-use tartarust_daemon::state::Config;
+use tartarust_ipc::config::Config;
 use tartarust_ipc::model::{BindAction, Macro, MacroStep, Profile, ThumbAxisMode};
 
 use support::{

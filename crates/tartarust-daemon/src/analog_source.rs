@@ -4,10 +4,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use evdev::KeyCode;
+use tartarust_ipc::config::{AnalogConfig, AnalogKey};
 use tartarust_protocol::{ANALOG_KEY_COUNT, AnalogFrame};
 
 use crate::engine::parse_key;
-use crate::state::{AnalogConfig, AnalogKey};
 
 pub struct ActuationUpdate {
     pub index: usize,
@@ -266,8 +266,8 @@ impl Actuator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::{AnalogKey, DEFAULT_ACTUATION_POINT, DEFAULT_HYSTERESIS};
     use std::collections::BTreeMap;
+    use tartarust_ipc::config::{AnalogKey, DEFAULT_ACTUATION_POINT, DEFAULT_HYSTERESIS};
 
     fn frame_at(index: usize, pressure: u8) -> AnalogFrame {
         let mut pressures = [0u8; ANALOG_KEY_COUNT];
@@ -277,7 +277,7 @@ mod tests {
 
     #[test]
     fn builtin_map_resolves_every_actuator() {
-        let keys = crate::state::default_analog_keys();
+        let keys = tartarust_ipc::config::default_analog_keys();
         assert_eq!(keys.len(), 20);
         for (index_text, settings) in &keys {
             let index: usize = index_text.parse().expect("built-in index is numeric");

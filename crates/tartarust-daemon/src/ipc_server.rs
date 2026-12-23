@@ -10,11 +10,11 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
 
+use tartarust_ipc::config::Config;
 use tartarust_ipc::{Request, Response};
 
 use crate::link::Attachment;
 use crate::pipeline::WriteFrame;
-use crate::state::Config;
 
 /// Caps a client that never sends a newline: running out of memory would take
 /// the device grab down with the daemon.

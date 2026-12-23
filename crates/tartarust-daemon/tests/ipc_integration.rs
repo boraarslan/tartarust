@@ -9,8 +9,9 @@ use std::process::Command;
 use std::time::Duration;
 
 use tartarust_daemon::ipc_server::EngineMessage;
-use tartarust_daemon::state::Config;
+use tartarust_daemon::state;
 use tartarust_hid::fake::{Condition, FakeKeypad};
+use tartarust_ipc::config::Config;
 use tartarust_ipc::{BindAction, Effect, Layer, LightingState, Request, Response};
 use tartarust_protocol::{device, lighting};
 
@@ -103,7 +104,7 @@ fn a_save_is_on_disk_when_it_is_answered() {
         daemon.client.request(&Request::SaveProfile { name: None }),
         Response::Ack
     );
-    let saved = Config::load(&daemon.config_path()).expect("saved config");
+    let saved = state::load(&daemon.config_path()).expect("saved config");
     assert_eq!(saved.profiles["default"].base["KEY_A"], BindAction::Disable);
     assert!(!daemon.client.status().unsaved_changes);
 }

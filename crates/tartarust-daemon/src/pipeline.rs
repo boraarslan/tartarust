@@ -159,8 +159,8 @@ impl EngineOutputs {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::Config;
     use evdev::KeyCode;
+    use tartarust_ipc::config::Config;
 
     #[test]
     fn a_panic_of_the_engine_is_noticed() {

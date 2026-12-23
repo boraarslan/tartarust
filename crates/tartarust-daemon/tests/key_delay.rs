@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use evdev::KeyCode;
 
 use tartarust_daemon::ipc_server::EngineMessage;
-use tartarust_daemon::state::Config;
 use tartarust_hid::fake::FakeKeypad;
+use tartarust_ipc::config::Config;
 use tartarust_ipc::{BindAction, Macro, MacroStep, Request};
 use tartarust_protocol::device;
 

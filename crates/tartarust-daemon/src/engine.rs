@@ -3,6 +3,7 @@ use std::time::Instant;
 
 use evdev::{InputEvent, KeyCode, KeyEvent};
 
+use tartarust_ipc::config::{AnalogKey, Config};
 use tartarust_ipc::model::{
     BindAction, Layer, LightingState, Macro, MacroStep, Profile, ThumbAxisMode,
 };
@@ -16,7 +17,6 @@ use crate::input_thread::InputMessage;
 use crate::key_delay::KeyDelayHistogram;
 use crate::link::AnalogLink;
 use crate::macros::{MacroEvent, Playback, Progress};
-use crate::state::{AnalogConfig, AnalogKey, Config, InputMode};
 use crate::thumb_pad::{self, DirectionChange, ThumbPad};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,16 +43,9 @@ fn key_event(code: KeyCode, down: bool) -> InputEvent {
 type HeldOutput = Vec<KeyCode>;
 
 pub struct Engine {
-    profiles: std::collections::BTreeMap<String, Profile>,
-    macros: std::collections::BTreeMap<String, Macro>,
-    /// Persisted as `default_profile`. Kept apart from `active_profile` so that
-    /// runtime switches do not change the startup profile on disk.
-    configured_default: String,
+    config: Config,
+    /// Not `default_profile`, which is the profile at the start and is saved.
     active_profile: String,
-    auto_switch: bool,
-    tray: bool,
-    input_mode: InputMode,
-    analog: AnalogConfig,
     /// Unsaved state is a diff against this rather than a sticky flag, so
     /// manually reverting an edit reads as clean again.
     saved: Config,
@@ -89,14 +82,8 @@ impl Engine {
         let saved = config.clone();
         Engine {
             active_profile: config.default_profile.clone(),
-            configured_default: config.default_profile,
-            auto_switch: config.auto_switch,
-            tray: config.tray,
-            input_mode: config.input_mode,
-            analog: config.analog,
+            config,
             saved,
-            profiles: config.profiles,
-            macros: config.macros,
             hypershift_held_by: std::collections::HashSet::new(),
             held: HashMap::new(),
             output_refcount: HashMap::new(),
@@ -129,7 +116,7 @@ impl Engine {
         let Some(link) = &self.analog_link else {
             return;
         };
-        for (index_text, analog_key) in &self.analog.keys {
+        for (index_text, analog_key) in &self.config.analog.keys {
             if let Ok(index) = index_text.parse::<usize>() {
                 link.input.send(InputMessage::Actuation(ActuationUpdate {
                     index,
@@ -144,7 +131,8 @@ impl Engine {
     }
 
     pub fn active_profile_thumb_axis_mode(&self) -> ThumbAxisMode {
-        self.profiles
+        self.config
+            .profiles
             .get(&self.active_profile)
             .map(|profile| profile.thumb_axis_mode)
             .unwrap_or_default()
@@ -155,15 +143,7 @@ impl Engine {
     }
 
     pub fn config_snapshot(&self) -> Config {
-        Config {
-            default_profile: self.configured_default.clone(),
-            auto_switch: self.auto_switch,
-            tray: self.tray,
-            input_mode: self.input_mode,
-            analog: self.analog.clone(),
-            profiles: self.profiles.clone(),
-            macros: self.macros.clone(),
-        }
+        self.config.clone()
     }
 
     /// Takes what was written, because edits can arrive while a save runs.
@@ -172,17 +152,12 @@ impl Engine {
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.configured_default != self.saved.default_profile
-            || self.auto_switch != self.saved.auto_switch
-            || self.tray != self.saved.tray
-            || self.input_mode != self.saved.input_mode
-            || self.analog != self.saved.analog
-            || self.profiles != self.saved.profiles
-            || self.macros != self.saved.macros
+        self.config != self.saved
     }
 
     pub fn active_lighting_command(&self) -> DeviceCommand {
         let lighting = self
+            .config
             .profiles
             .get(&self.active_profile)
             .map(|profile| profile.lighting.clone())
@@ -328,7 +303,7 @@ impl Engine {
                     tracing::warn!(%button, "bind references unknown button; skipping");
                 }
             }
-            Some(BindAction::Macro { name }) => match self.macros.get(&name) {
+            Some(BindAction::Macro { name }) => match self.config.macros.get(&name) {
                 Some(definition) => {
                     let playback = Playback::new(&definition.steps, code, now);
                     self.play(playback, now, &mut outcome.frames);
@@ -379,7 +354,7 @@ impl Engine {
     }
 
     fn resolve(&self, code: KeyCode) -> Option<BindAction> {
-        let profile = self.profiles.get(&self.active_profile)?;
+        let profile = self.config.profiles.get(&self.active_profile)?;
         let name = key_name(code);
         if self.hypershift_active()
             && let Some(action) = profile.hypershift.get(&name)
@@ -410,7 +385,7 @@ impl Engine {
     /// Re-activating the current profile returns nothing, because auto-switch calls
     /// this on every window change and would flood the device with lighting writes.
     fn activate_profile(&mut self, name: &str) -> Vec<DeviceCommand> {
-        if !self.profiles.contains_key(name) || name == self.active_profile {
+        if !self.config.profiles.contains_key(name) || name == self.active_profile {
             return Vec::new();
         }
         self.active_profile = name.to_string();
@@ -418,21 +393,22 @@ impl Engine {
     }
 
     pub fn auto_switch_enabled(&self) -> bool {
-        self.auto_switch
+        self.config.auto_switch
     }
 
     pub fn profile_for_app(&self, window_class: &str) -> Option<String> {
         if window_class.is_empty() {
             return None;
         }
-        self.profiles
+        self.config
+            .profiles
             .values()
             .find(|profile| profile.linked_app.as_deref() == Some(window_class))
             .map(|profile| profile.name.clone())
     }
 
     pub fn on_focused_app(&mut self, window_class: &str) -> Vec<DeviceCommand> {
-        if !self.auto_switch {
+        if !self.config.auto_switch {
             return Vec::new();
         }
         match self.profile_for_app(window_class) {
@@ -461,8 +437,8 @@ impl Engine {
                     daemon_version: daemon_version.to_string(),
                     device_connected: self.device_info.connected,
                     active_profile: self.active_profile.clone(),
-                    default_profile: self.configured_default.clone(),
-                    auto_switch: self.auto_switch,
+                    default_profile: self.config.default_profile.clone(),
+                    auto_switch: self.config.auto_switch,
                     unsaved_changes: self.is_dirty(),
                 }),
                 vec![],
@@ -471,6 +447,7 @@ impl Engine {
             Request::GetKeyDelays => (Response::KeyDelays(self.key_delays.summary()), vec![]),
             Request::ListProfiles => {
                 let profiles = self
+                    .config
                     .profiles
                     .values()
                     .map(|profile| ProfileSummary {
@@ -486,7 +463,7 @@ impl Engine {
                     vec![],
                 )
             }
-            Request::GetProfile { name } => match self.profiles.get(&name) {
+            Request::GetProfile { name } => match self.config.profiles.get(&name) {
                 Some(profile) => (Response::Profile(profile.clone()), vec![]),
                 None => (error_response(format!("no such profile: {name}")), vec![]),
             },
@@ -528,30 +505,30 @@ impl Engine {
             Request::SetBrightness { level } => self.set_brightness(level),
             Request::ListMacros => (
                 Response::Macros {
-                    names: self.macros.keys().cloned().collect(),
+                    names: self.config.macros.keys().cloned().collect(),
                 },
                 vec![],
             ),
-            Request::GetMacro { name } => match self.macros.get(&name) {
+            Request::GetMacro { name } => match self.config.macros.get(&name) {
                 Some(definition) => (Response::Macro(definition.clone()), vec![]),
                 None => (error_response(format!("no such macro: {name}")), vec![]),
             },
             Request::SaveMacro { r#macro } => match validate_macro(&r#macro) {
                 Err(message) => (error_response(message), vec![]),
                 Ok(()) => {
-                    self.macros.insert(r#macro.name.clone(), r#macro);
+                    self.config.macros.insert(r#macro.name.clone(), r#macro);
                     (Response::Ack, vec![])
                 }
             },
             Request::DeleteMacro { name } => {
-                if self.macros.remove(&name).is_some() {
+                if self.config.macros.remove(&name).is_some() {
                     (Response::Ack, vec![])
                 } else {
                     (error_response(format!("no such macro: {name}")), vec![])
                 }
             }
             Request::SetAutoSwitch { enabled } => {
-                self.auto_switch = enabled;
+                self.config.auto_switch = enabled;
                 (Response::Ack, vec![])
             }
             Request::GetAnalogState => (self.analog_state(), vec![]),
@@ -579,6 +556,7 @@ impl Engine {
         };
 
         let keys = self
+            .config
             .analog
             .keys
             .iter()
@@ -625,7 +603,7 @@ impl Engine {
             );
         }
 
-        let primary_key_name = match self.analog.keys.get(&index.to_string()) {
+        let primary_key_name = match self.config.analog.keys.get(&index.to_string()) {
             Some(existing) => existing.key_name.clone(),
             None => {
                 return (
@@ -660,7 +638,10 @@ impl Engine {
             second_actuation_point,
             second_action,
         };
-        self.analog.keys.insert(index.to_string(), new_key.clone());
+        self.config
+            .analog
+            .keys
+            .insert(index.to_string(), new_key.clone());
         // The analog source releases any key this edit orphans, so the engine
         // emits nothing.
         if let Some(link) = &self.analog_link {
@@ -673,19 +654,11 @@ impl Engine {
     }
 
     fn discard_changes(&mut self) -> (Response, Vec<DeviceCommand>) {
-        let saved = self.saved.clone();
-        self.configured_default = saved.default_profile;
-        self.auto_switch = saved.auto_switch;
-        self.tray = saved.tray;
-        self.input_mode = saved.input_mode;
-        self.analog = saved.analog;
-        self.profiles = saved.profiles;
-        self.macros = saved.macros;
-
+        self.config = self.saved.clone();
         self.send_actuation_points();
 
-        if !self.profiles.contains_key(&self.active_profile) {
-            self.active_profile = self.configured_default.clone();
+        if !self.config.profiles.contains_key(&self.active_profile) {
+            self.active_profile = self.config.default_profile.clone();
         }
         // The keypad may still show a discarded colour.
         (Response::Ack, vec![self.active_lighting_command()])
@@ -698,13 +671,15 @@ impl Engine {
                 vec![],
             );
         }
-        if self.profiles.contains_key(&name) {
+        if self.config.profiles.contains_key(&name) {
             return (
                 error_response(format!("profile already exists: {name}")),
                 vec![],
             );
         }
-        self.profiles.insert(name.clone(), Profile::new(name));
+        self.config
+            .profiles
+            .insert(name.clone(), Profile::new(name));
         (Response::Ack, vec![])
     }
 
@@ -719,13 +694,13 @@ impl Engine {
                 vec![],
             );
         }
-        let Some(source_profile) = self.profiles.get(&source_name) else {
+        let Some(source_profile) = self.config.profiles.get(&source_name) else {
             return (
                 error_response(format!("no such profile: {source_name}")),
                 vec![],
             );
         };
-        if self.profiles.contains_key(&new_name) {
+        if self.config.profiles.contains_key(&new_name) {
             return (
                 error_response(format!("profile already exists: {new_name}")),
                 vec![],
@@ -736,18 +711,19 @@ impl Engine {
         copy.name = new_name.clone();
         // Two profiles linked to one app would make auto-switch ambiguous.
         copy.linked_app = None;
-        self.profiles.insert(new_name, copy);
+        self.config.profiles.insert(new_name, copy);
         (Response::Ack, vec![])
     }
 
     fn export_profile(&self, name: String) -> (Response, Vec<DeviceCommand>) {
-        let Some(profile) = self.profiles.get(&name) else {
+        let Some(profile) = self.config.profiles.get(&name) else {
             return (error_response(format!("no such profile: {name}")), vec![]);
         };
         let macros = tartarust_ipc::referenced_macro_names(profile)
             .iter()
             .filter_map(|macro_name| {
-                self.macros
+                self.config
+                    .macros
                     .get(macro_name)
                     .cloned()
                     .map(|mut bundled_macro| {
@@ -805,7 +781,7 @@ impl Engine {
         }
 
         if !overwrite {
-            if self.profiles.contains_key(&target) {
+            if self.config.profiles.contains_key(&target) {
                 return (
                     error_response(format!(
                         "profile already exists: {target} (rename the import, or re-import with \
@@ -815,7 +791,8 @@ impl Engine {
                 );
             }
             if let Some(conflict) = macros.iter().find(|bundled_macro| {
-                self.macros
+                self.config
+                    .macros
                     .get(&bundled_macro.name)
                     .is_some_and(|existing| *existing != **bundled_macro)
             }) {
@@ -859,18 +836,19 @@ impl Engine {
         }
 
         for bundled_macro in macros {
-            self.macros
+            self.config
+                .macros
                 .insert(bundled_macro.name.clone(), bundled_macro);
         }
         if let Some(linked_app) = profile.linked_app.clone()
-            && self.profiles.values().any(|other| {
+            && self.config.profiles.values().any(|other| {
                 other.name != target && other.linked_app.as_deref() == Some(linked_app.as_str())
             })
         {
             profile.linked_app = None;
         }
         profile.name = target.clone();
-        self.profiles.insert(target.clone(), profile);
+        self.config.profiles.insert(target.clone(), profile);
         if self.active_profile == target {
             // `activate_profile` would no-op on the already active name.
             return (Response::Ack, vec![self.active_lighting_command()]);
@@ -889,33 +867,37 @@ impl Engine {
                 vec![],
             );
         }
-        if !self.profiles.contains_key(&current_name) {
+        if !self.config.profiles.contains_key(&current_name) {
             return (
                 error_response(format!("no such profile: {current_name}")),
                 vec![],
             );
         }
-        if self.profiles.contains_key(&new_name) {
+        if self.config.profiles.contains_key(&new_name) {
             return (
                 error_response(format!("profile already exists: {new_name}")),
                 vec![],
             );
         }
 
-        let mut profile = self.profiles.remove(&current_name).expect("checked above");
+        let mut profile = self
+            .config
+            .profiles
+            .remove(&current_name)
+            .expect("checked above");
         profile.name = new_name.clone();
-        self.profiles.insert(new_name.clone(), profile);
+        self.config.profiles.insert(new_name.clone(), profile);
         if self.active_profile == current_name {
             self.active_profile = new_name.clone();
         }
-        if self.configured_default == current_name {
-            self.configured_default = new_name;
+        if self.config.default_profile == current_name {
+            self.config.default_profile = new_name;
         }
         (Response::Ack, vec![])
     }
 
     fn delete_profile(&mut self, name: String) -> (Response, Vec<DeviceCommand>) {
-        if !self.profiles.contains_key(&name) {
+        if !self.config.profiles.contains_key(&name) {
             return (error_response(format!("no such profile: {name}")), vec![]);
         }
         if self.active_profile == name {
@@ -924,24 +906,24 @@ impl Engine {
                 vec![],
             );
         }
-        if self.configured_default == name {
+        if self.config.default_profile == name {
             return (
                 error_response("cannot delete the startup (default) profile".into()),
                 vec![],
             );
         }
-        if self.profiles.len() == 1 {
+        if self.config.profiles.len() == 1 {
             return (
                 error_response("cannot delete the last profile".into()),
                 vec![],
             );
         }
-        self.profiles.remove(&name);
+        self.config.profiles.remove(&name);
         (Response::Ack, vec![])
     }
 
     fn switch_profile(&mut self, name: String) -> (Response, Vec<DeviceCommand>) {
-        if !self.profiles.contains_key(&name) {
+        if !self.config.profiles.contains_key(&name) {
             return (error_response(format!("no such profile: {name}")), vec![]);
         }
         let device_commands = self.activate_profile(&name);
@@ -953,7 +935,7 @@ impl Engine {
         name: String,
         linked_app: Option<String>,
     ) -> (Response, Vec<DeviceCommand>) {
-        let Some(profile) = self.profiles.get_mut(&name) else {
+        let Some(profile) = self.config.profiles.get_mut(&name) else {
             return (error_response(format!("no such profile: {name}")), vec![]);
         };
         profile.linked_app = linked_app;
@@ -961,10 +943,10 @@ impl Engine {
     }
 
     fn set_default_profile(&mut self, name: String) -> (Response, Vec<DeviceCommand>) {
-        if !self.profiles.contains_key(&name) {
+        if !self.config.profiles.contains_key(&name) {
             return (error_response(format!("no such profile: {name}")), vec![]);
         }
-        self.configured_default = name;
+        self.config.default_profile = name;
         (Response::Ack, vec![])
     }
 
@@ -973,7 +955,7 @@ impl Engine {
         profile_name: String,
         mode: ThumbAxisMode,
     ) -> (Response, Vec<DeviceCommand>) {
-        let Some(profile) = self.profiles.get_mut(&profile_name) else {
+        let Some(profile) = self.config.profiles.get_mut(&profile_name) else {
             return (
                 error_response(format!("no such profile: {profile_name}")),
                 vec![],
@@ -998,7 +980,7 @@ impl Engine {
         };
         // Stored under the spelling `resolve` looks up, so that an alias still matches.
         let canonical_name = key_name(code);
-        let Some(profile) = self.profiles.get_mut(&profile_name) else {
+        let Some(profile) = self.config.profiles.get_mut(&profile_name) else {
             return (
                 error_response(format!("no such profile: {profile_name}")),
                 vec![],
@@ -1017,7 +999,7 @@ impl Engine {
 
     fn get_lighting(&self, profile_name: Option<String>) -> (Response, Vec<DeviceCommand>) {
         let name = profile_name.as_deref().unwrap_or(&self.active_profile);
-        match self.profiles.get(name) {
+        match self.config.profiles.get(name) {
             Some(profile) => (Response::Lighting(profile.lighting.clone()), vec![]),
             None => (error_response(format!("no such profile: {name}")), vec![]),
         }
@@ -1029,7 +1011,7 @@ impl Engine {
         lighting: LightingState,
     ) -> (Response, Vec<DeviceCommand>) {
         let name = profile_name.unwrap_or_else(|| self.active_profile.clone());
-        let Some(profile) = self.profiles.get_mut(&name) else {
+        let Some(profile) = self.config.profiles.get_mut(&name) else {
             return (error_response(format!("no such profile: {name}")), vec![]);
         };
         let previous = std::mem::replace(&mut profile.lighting, lighting.clone());
@@ -1047,6 +1029,7 @@ impl Engine {
 
     fn set_brightness(&mut self, level: u8) -> (Response, Vec<DeviceCommand>) {
         let mut lighting = self
+            .config
             .profiles
             .get(&self.active_profile)
             .map(|profile| profile.lighting.clone())
@@ -1103,6 +1086,7 @@ mod tests {
     use crate::input_thread::input_channel;
     use evdev::EventType;
     use std::collections::BTreeMap;
+    use tartarust_ipc::config::{AnalogConfig, InputMode};
     use tartarust_ipc::model::{Effect, LightingState, MacroStep, Rgb};
 
     impl Engine {
@@ -1701,7 +1685,7 @@ mod tests {
             },
             "t",
         );
-        let profile = engine.profiles.get("default").unwrap();
+        let profile = engine.config.profiles.get("default").unwrap();
         assert!(
             profile.base.contains_key(&canonical_name),
             "bind must be stored under the canonical key name `{canonical_name}`"
@@ -1861,7 +1845,7 @@ mod tests {
         };
         assert!(message.contains("KEY_TPYO"));
         assert!(
-            !engine.macros.contains_key("burst"),
+            !engine.config.macros.contains_key("burst"),
             "nothing must be stored"
         );
 
@@ -1883,7 +1867,7 @@ mod tests {
             Response::Error { .. }
         ));
         assert!(
-            !engine.macros.contains_key("stall"),
+            !engine.config.macros.contains_key("stall"),
             "nothing must be stored"
         );
 
@@ -2010,7 +1994,7 @@ mod tests {
         };
         analog.keys.insert(
             "5".to_string(),
-            crate::state::AnalogKey {
+            AnalogKey {
                 key_name: "KEY_Q".into(),
                 actuation_point: 0x60,
                 release_point: 0x50,
@@ -2893,7 +2877,7 @@ mod tests {
             panic!("expected profile list");
         };
         assert_eq!(list.profiles[0].name, "default");
-        assert_eq!(engine.macros.get("burst").unwrap().name, "burst");
+        assert_eq!(engine.config.macros.get("burst").unwrap().name, "burst");
         assert!(!engine.is_dirty());
     }
 
@@ -2982,7 +2966,7 @@ mod tests {
             panic!("a typo'd macro step must reject the import");
         };
         assert!(message.contains("KEY_TPYO"));
-        assert!(!engine.macros.contains_key("bad"));
+        assert!(!engine.config.macros.contains_key("bad"));
         assert!(matches!(
             engine
                 .apply(

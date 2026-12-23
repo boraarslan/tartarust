@@ -19,9 +19,9 @@ use tartarust_daemon::link::{Link, LinkParts};
 use tartarust_daemon::output;
 use tartarust_daemon::pipeline::{self, EngineOutputs};
 use tartarust_daemon::services;
-use tartarust_daemon::state::Config;
 use tartarust_hid::fake::FakeKeypad;
 use tartarust_hid::{AnalogReader, Transport};
+use tartarust_ipc::config::Config;
 use tartarust_ipc::{DaemonStatus, Request, Response};
 use tartarust_protocol::device;
 

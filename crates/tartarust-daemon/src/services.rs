@@ -11,9 +11,10 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::oneshot;
 
 use tartarust_ipc::Response;
+use tartarust_ipc::config::Config;
 
 use crate::ipc_server::EngineMessage;
-use crate::state::Config;
+use crate::state;
 
 pub enum ServiceRequest {
     /// Answered through [`EngineMessage::SaveFinished`], so that the engine knows what is
@@ -40,8 +41,10 @@ pub async fn run(
                 reply_sender,
             } => {
                 let path = config_path.clone();
-                let written =
-                    tokio::task::spawn_blocking(move || config.save(&path).map(|()| config)).await;
+                let written = tokio::task::spawn_blocking(move || {
+                    state::save(&config, &path).map(|()| config)
+                })
+                .await;
                 let outcome = match written {
                     Ok(Ok(config)) => Ok(config),
                     Ok(Err(error)) => Err(error.to_string()),
