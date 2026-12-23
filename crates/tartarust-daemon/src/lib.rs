@@ -14,4 +14,5 @@ pub mod output;
 pub mod pipeline;
 pub mod services;
 pub mod state;
+pub mod thumb_pad;
 pub mod tray;

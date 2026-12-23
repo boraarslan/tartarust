@@ -87,8 +87,8 @@ impl KeyId {
     /// The key the stock device emits here. `None` for the wheel, which reports a
     /// relative axis and cannot be bound.
     ///
-    /// TODO: the four thumbpad diagonals are guesses. Confirm them with
-    /// `discover-keys`, together with `THUMB_DIAGONAL_CARDINALS` in `tartarust-ipc`.
+    /// The keypad has no switches for the diagonals. Their names only stand for two directions
+    /// pressed together, as in `DIAGONALS` of tartarust-daemon.
     pub fn evdev_name(self) -> Option<&'static str> {
         match self {
             KeyId::Grid(index) => Some(

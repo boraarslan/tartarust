@@ -218,6 +218,32 @@ fn thumb_button_is_remapped_in_four_way_mode() {
     }
 }
 
+#[test]
+fn eight_way_mode_tells_a_diagonal_from_a_single_direction() {
+    if !uinput_available() {
+        return;
+    }
+    let mut loopback = Loopback::start(config_with(|profile| {
+        profile.base.insert("KEY_PAGEUP".into(), key("KEY_ESC"));
+    }));
+    let mut keyboard = loopback.attach_keyboard();
+
+    press(&mut keyboard, KeyCode::KEY_UP);
+    press(&mut keyboard, KeyCode::KEY_RIGHT);
+    loopback.expect_keys(&[(KeyCode::KEY_ESC, 1)], "both together are the diagonal");
+    release(&mut keyboard, KeyCode::KEY_UP);
+    release(&mut keyboard, KeyCode::KEY_RIGHT);
+    loopback.expect_keys(&[(KeyCode::KEY_ESC, 0)], "both are up");
+
+    press(&mut keyboard, KeyCode::KEY_UP);
+    loopback.expect_keys(
+        &[(KeyCode::KEY_UP, 1)],
+        "a direction that stays alone acts without another event",
+    );
+    release(&mut keyboard, KeyCode::KEY_UP);
+    loopback.expect_keys(&[(KeyCode::KEY_UP, 0)], "the direction is up");
+}
+
 /// Firmware v1.02 sends the grid on the NKRO node and the thumb cluster on the boot node.
 #[test]
 fn two_nodes_feed_one_engine() {

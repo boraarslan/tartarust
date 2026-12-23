@@ -16,6 +16,7 @@ use crate::input_thread::ActuationSender;
 use crate::key_delay::KeyDelayHistogram;
 use crate::macros::{MacroEvent, Playback, Progress};
 use crate::state::{AnalogConfig, AnalogKey, Config, InputMode};
+use crate::thumb_pad::{self, DirectionChange, ThumbPad};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
@@ -64,6 +65,7 @@ pub struct Engine {
     /// An output held by several physical keys or macros is released only by the last one.
     output_refcount: HashMap<KeyCode, u32>,
     playbacks: Vec<Playback>,
+    thumb_pad: ThumbPad,
 
     device_info: DeviceInfo,
     pub key_delays: KeyDelayHistogram,
@@ -99,6 +101,7 @@ impl Engine {
             held: HashMap::new(),
             output_refcount: HashMap::new(),
             playbacks: Vec::new(),
+            thumb_pad: ThumbPad::default(),
             device_info: DeviceInfo {
                 firmware: None,
                 serial: None,
@@ -177,25 +180,76 @@ impl Engine {
 
     /// `now` is an argument so that tests can play macros without waiting.
     pub fn handle_key(&mut self, code: KeyCode, value: i32, now: Instant) -> Outcome {
-        match value {
-            1 => self.on_press(code, now),
-            0 => self.on_release(code),
+        let is_down = match value {
+            1 => true,
+            0 => false,
             // Autorepeat must not re-press a chord or re-fire a macro.
-            _ => Outcome::default(),
+            _ => return Outcome::default(),
+        };
+
+        let mut outcome = Outcome::default();
+        if thumb_pad::is_switch(code) {
+            let diagonals = self.bound_diagonals();
+            let changes = self.thumb_pad.on_switch(code, is_down, now, &diagonals);
+            self.follow_thumb_pad(changes, now, &mut outcome);
+        } else if is_down {
+            self.on_press(code, now, &mut outcome);
+        } else {
+            self.on_release(code, &mut outcome);
         }
+        outcome
     }
 
-    /// When the next macro step is due. [`Engine::run_due`] has to be called then.
+    /// When a macro step or a decision about the thumb pad is due. [`Engine::run_due`] has to be
+    /// called then.
     pub fn next_deadline(&self) -> Option<Instant> {
-        self.playbacks.iter().map(|playback| playback.due).min()
+        self.playbacks
+            .iter()
+            .map(|playback| playback.due)
+            .chain(self.thumb_pad.next_deadline())
+            .min()
     }
 
-    pub fn run_due(&mut self, now: Instant) -> Vec<Frame> {
-        let mut frames = Vec::new();
+    pub fn run_due(&mut self, now: Instant) -> Outcome {
+        let mut outcome = Outcome::default();
         for playback in std::mem::take(&mut self.playbacks) {
-            self.play(playback, now, &mut frames);
+            self.play(playback, now, &mut outcome.frames);
         }
-        frames
+
+        let diagonals = self.bound_diagonals();
+        let changes = self.thumb_pad.run_due(now, &diagonals);
+        self.follow_thumb_pad(changes, now, &mut outcome);
+        outcome
+    }
+
+    fn bound_diagonals(&self) -> Vec<KeyCode> {
+        if self.active_profile_thumb_axis_mode() == ThumbAxisMode::Four {
+            return Vec::new();
+        }
+        thumb_pad::DIAGONALS
+            .iter()
+            .map(|(diagonal, _)| *diagonal)
+            .filter(|diagonal| {
+                !matches!(
+                    self.resolve(*diagonal),
+                    None | Some(BindAction::Passthrough)
+                )
+            })
+            .collect()
+    }
+
+    fn follow_thumb_pad(
+        &mut self,
+        changes: Vec<DirectionChange>,
+        now: Instant,
+        outcome: &mut Outcome,
+    ) {
+        for change in changes {
+            match change {
+                DirectionChange::Press(direction) => self.on_press(direction, now, outcome),
+                DirectionChange::Release(direction) => self.on_release(direction, outcome),
+            }
+        }
     }
 
     /// Plays the due steps and keeps the macro if it is not over.
@@ -220,12 +274,10 @@ impl Engine {
         push_frame(frames, frame);
     }
 
-    fn on_press(&mut self, code: KeyCode, now: Instant) -> Outcome {
+    fn on_press(&mut self, code: KeyCode, now: Instant, outcome: &mut Outcome) {
         if self.held.contains_key(&code) {
-            return Outcome::default();
+            return;
         }
-
-        let mut outcome = Outcome::default();
 
         // Before any bind is looked up, so that it also works after a profile switch.
         let (stopped, playing): (Vec<_>, Vec<_>) = std::mem::take(&mut self.playbacks)
@@ -237,42 +289,14 @@ impl Engine {
                 self.end(playback, &mut outcome.frames);
             }
             self.held.insert(code, HeldOutput::new());
-            return outcome;
+            return;
         }
 
-        // In four-way mode a diagonal acts as its two adjacent cardinals.
-        if self.active_profile_thumb_axis_mode() == ThumbAxisMode::Four {
-            let name = key_name(code);
-            if let Some([first_cardinal, second_cardinal]) =
-                tartarust_ipc::model::thumb_diagonal_cardinals(&name)
-            {
-                for cardinal in [first_cardinal, second_cardinal] {
-                    if let Some(cardinal_code) = parse_key(cardinal) {
-                        self.act(cardinal_code, code, now, &mut outcome);
-                    }
-                }
-                return outcome;
-            }
-        }
-
-        self.act(code, code, now, &mut outcome);
-        outcome
-    }
-
-    /// Does what `bound_code` is bound to. `held_code` is the key under the finger, whose
-    /// release ends it.
-    fn act(
-        &mut self,
-        bound_code: KeyCode,
-        held_code: KeyCode,
-        now: Instant,
-        outcome: &mut Outcome,
-    ) {
         let mut frame = Frame::new();
         let mut pressed = HeldOutput::new();
-        match self.resolve(bound_code) {
+        match self.resolve(code) {
             Some(BindAction::Hypershift) => {
-                self.hypershift_held_by.insert(held_code);
+                self.hypershift_held_by.insert(code);
             }
             Some(BindAction::Key { keys }) => {
                 for name in &keys {
@@ -294,7 +318,7 @@ impl Engine {
             }
             Some(BindAction::Macro { name }) => match self.macros.get(&name) {
                 Some(definition) => {
-                    let playback = Playback::new(&definition.steps, held_code, now);
+                    let playback = Playback::new(&definition.steps, code, now);
                     self.play(playback, now, &mut outcome.frames);
                 }
                 None => tracing::warn!(%name, "bind references undefined macro"),
@@ -311,25 +335,23 @@ impl Engine {
             }
             Some(BindAction::Disable) => {}
             Some(BindAction::Passthrough) | None => {
-                self.press_output(bound_code, &mut frame);
-                pressed.push(bound_code);
+                self.press_output(code, &mut frame);
+                pressed.push(code);
             }
         }
 
         push_frame(&mut outcome.frames, frame);
-        self.held.entry(held_code).or_default().extend(pressed);
+        self.held.insert(code, pressed);
     }
 
-    fn on_release(&mut self, code: KeyCode) -> Outcome {
+    fn on_release(&mut self, code: KeyCode, outcome: &mut Outcome) {
         self.hypershift_held_by.remove(&code);
 
         let mut frame = Frame::new();
         for output_code in self.held.remove(&code).into_iter().flatten().rev() {
             self.release_output(output_code, &mut frame);
         }
-        let mut outcome = Outcome::default();
         push_frame(&mut outcome.frames, frame);
-        outcome
     }
 
     /// The keypad is gone or its nodes were revoked, so no key-up will arrive.
@@ -341,6 +363,7 @@ impl Engine {
     /// Also stops every macro.
     pub fn release_all(&mut self) -> Frame {
         self.playbacks.clear();
+        self.thumb_pad = ThumbPad::default();
         self.held.clear();
         self.hypershift_held_by.clear();
         self.output_refcount
@@ -1379,79 +1402,76 @@ mod tests {
         Engine::new(config_with("default", vec![profile]))
     }
 
+    fn press_up_and_left(engine: &mut Engine, start: Instant) -> Vec<(u16, i32)> {
+        let mut keys = emitted_keys(&engine.handle_key(KeyCode::KEY_UP, 1, start));
+        let second = start + milliseconds(12);
+        keys.extend(emitted_keys(&engine.handle_key(
+            KeyCode::KEY_LEFT,
+            1,
+            second,
+        )));
+        keys
+    }
+
     #[test]
-    fn four_mode_diagonal_press_emits_both_adjacent_cardinals() {
-        // KEY_HOME is the up-left diagonal.
-        let mut engine = thumb_engine(
-            ThumbAxisMode::Four,
-            vec![
-                ("KEY_UP", key_action(&["KEY_W"])),
-                ("KEY_LEFT", key_action(&["KEY_A"])),
-            ],
-        );
-        let down = engine.key(KeyCode::KEY_HOME, 1);
+    fn a_diagonal_has_a_bind_of_its_own_in_eight_way_mode_only() {
+        let binds = vec![
+            ("KEY_HOME", key_action(&["KEY_F5"])),
+            ("KEY_UP", key_action(&["KEY_W"])),
+            ("KEY_LEFT", key_action(&["KEY_A"])),
+        ];
+        let start = Instant::now();
+
+        let mut engine = thumb_engine(ThumbAxisMode::Eight, binds.clone());
         assert_eq!(
-            emitted_keys(&down),
+            press_up_and_left(&mut engine, start),
+            vec![(KeyCode::KEY_F5.0, 1)]
+        );
+        let released_at = start + milliseconds(200);
+        assert!(
+            engine
+                .handle_key(KeyCode::KEY_UP, 0, released_at)
+                .frames
+                .is_empty()
+        );
+        let release = engine.handle_key(KeyCode::KEY_LEFT, 0, released_at + milliseconds(5));
+        assert_eq!(emitted_keys(&release), vec![(KeyCode::KEY_F5.0, 0)]);
+
+        let mut engine = thumb_engine(ThumbAxisMode::Four, binds);
+        assert_eq!(
+            press_up_and_left(&mut engine, start),
             vec![(KeyCode::KEY_W.0, 1), (KeyCode::KEY_A.0, 1)]
         );
     }
 
     #[test]
-    fn four_mode_diagonal_release_releases_both_cardinals() {
-        let mut engine = thumb_engine(
-            ThumbAxisMode::Four,
-            vec![
-                ("KEY_UP", key_action(&["KEY_W"])),
-                ("KEY_LEFT", key_action(&["KEY_A"])),
-            ],
-        );
-        engine.key(KeyCode::KEY_HOME, 1);
-        let release = engine.key(KeyCode::KEY_HOME, 0);
-        assert_eq!(
-            emitted_keys(&release),
-            vec![(KeyCode::KEY_A.0, 0), (KeyCode::KEY_W.0, 0)]
-        );
-    }
-
-    #[test]
-    fn four_mode_diagonal_and_real_cardinal_refcount_shared_output() {
-        let mut engine = thumb_engine(ThumbAxisMode::Four, vec![]);
-        let diagonal_press = engine.key(KeyCode::KEY_HOME, 1);
-        assert_eq!(
-            emitted_keys(&diagonal_press),
-            vec![(KeyCode::KEY_UP.0, 1), (KeyCode::KEY_LEFT.0, 1)]
-        );
-        let cardinal_press = engine.key(KeyCode::KEY_UP, 1);
-        assert!(
-            emitted_keys(&cardinal_press).is_empty(),
-            "KEY_UP already held by diagonal"
-        );
-        let diagonal_release = engine.key(KeyCode::KEY_HOME, 0);
-        assert_eq!(
-            emitted_keys(&diagonal_release),
-            vec![(KeyCode::KEY_LEFT.0, 0)]
-        );
-        let cardinal_release = engine.key(KeyCode::KEY_UP, 0);
-        assert_eq!(
-            emitted_keys(&cardinal_release),
-            vec![(KeyCode::KEY_UP.0, 0)]
-        );
-    }
-
-    #[test]
-    fn eight_mode_diagonal_resolves_its_own_bind() {
+    fn a_direction_next_to_a_bound_diagonal_acts_when_it_stays_alone() {
         let mut engine = thumb_engine(
             ThumbAxisMode::Eight,
             vec![
                 ("KEY_HOME", key_action(&["KEY_F5"])),
-                ("KEY_UP", key_action(&["KEY_W"])),
-                ("KEY_LEFT", key_action(&["KEY_A"])),
+                (
+                    "KEY_UP",
+                    BindAction::SwitchProfile {
+                        name: "other".into(),
+                    },
+                ),
             ],
         );
-        let down = engine.key(KeyCode::KEY_HOME, 1);
-        assert_eq!(emitted_keys(&down), vec![(KeyCode::KEY_F5.0, 1)]);
-        let release = engine.key(KeyCode::KEY_HOME, 0);
-        assert_eq!(emitted_keys(&release), vec![(KeyCode::KEY_F5.0, 0)]);
+        engine.apply(
+            Request::CreateProfile {
+                name: "other".into(),
+            },
+            "t",
+        );
+        let start = Instant::now();
+        engine.handle_key(KeyCode::KEY_UP, 1, start);
+        assert_eq!(engine.active_profile(), "default");
+
+        let deadline = engine.next_deadline().unwrap();
+        assert_eq!(engine.run_due(deadline).commands.len(), 1);
+        assert_eq!(engine.active_profile(), "other");
+        assert_eq!(engine.next_deadline(), None);
     }
 
     #[test]
@@ -1461,13 +1481,6 @@ mod tests {
             engine.active_profile_thumb_axis_mode(),
             ThumbAxisMode::Eight
         );
-        let passthrough_press = engine.key(KeyCode::KEY_HOME, 1);
-        assert_eq!(
-            emitted_keys(&passthrough_press),
-            vec![(KeyCode::KEY_HOME.0, 1)]
-        );
-        engine.key(KeyCode::KEY_HOME, 0);
-
         let (response, _) = engine.apply(
             Request::SetThumbAxisMode {
                 profile: "default".into(),
@@ -1480,11 +1493,6 @@ mod tests {
         assert_eq!(
             engine.config_snapshot().profiles["default"].thumb_axis_mode,
             ThumbAxisMode::Four
-        );
-        let expanded_press = engine.key(KeyCode::KEY_HOME, 1);
-        assert_eq!(
-            emitted_keys(&expanded_press),
-            vec![(KeyCode::KEY_UP.0, 1), (KeyCode::KEY_LEFT.0, 1)]
         );
     }
 
@@ -2320,6 +2328,15 @@ mod tests {
     }
 
     #[test]
+    fn a_direction_held_when_the_keypad_was_lost_works_again() {
+        let mut engine = single_profile_engine();
+        engine.key(KeyCode::KEY_UP, 1);
+        engine.on_input_lost();
+        let press = engine.key(KeyCode::KEY_UP, 1);
+        assert_eq!(emitted_keys(&press), vec![(KeyCode::KEY_UP.0, 1)]);
+    }
+
+    #[test]
     fn unsaved_is_a_saved_config_diff_and_manual_revert_clears_it() {
         let mut engine = Engine::new(layered_config(vec![], vec![]));
         let bind = |action: Option<BindAction>| Request::SetBind {
@@ -3029,7 +3046,7 @@ mod tests {
     }
 
     fn due_keys(engine: &mut Engine, now: Instant) -> Vec<(u16, i32)> {
-        frame_keys(&engine.run_due(now).concat())
+        emitted_keys(&engine.run_due(now))
     }
 
     #[test]
@@ -3142,18 +3159,6 @@ mod tests {
         assert_eq!(engine.next_deadline(), None);
     }
 
-    #[test]
-    fn hypershift_reached_through_a_diagonal_ends_with_the_diagonal() {
-        let mut config = layered_config(vec![("KEY_UP", BindAction::Hypershift)], vec![]);
-        config.profiles.get_mut("default").unwrap().thumb_axis_mode = ThumbAxisMode::Four;
-        let mut engine = Engine::new(config);
-
-        engine.key(KeyCode::KEY_HOME, 1);
-        assert!(engine.hypershift_active());
-        engine.key(KeyCode::KEY_HOME, 0);
-        assert!(!engine.hypershift_active());
-    }
-
     /// Follows the virtual keyboard: a key may only go down when it is up and the reverse.
     #[derive(Default)]
     struct VirtualKeyboard {
@@ -3183,9 +3188,11 @@ mod tests {
             KeyCode::KEY_C,
             KeyCode::KEY_LEFTCTRL,
             KeyCode::KEY_LEFTALT,
-            KeyCode::KEY_HOME,
             KeyCode::KEY_UP,
+            KeyCode::KEY_LEFT,
+            KeyCode::KEY_RIGHT,
         ];
+        let diagonals = thumb_pad::DIAGONALS.map(|(diagonal, _)| diagonal);
         let binds = [
             None,
             Some(BindAction::Disable),
@@ -3215,7 +3222,7 @@ mod tests {
             for step in 0..120 {
                 let history = format!("seed {seed}, step {step}");
                 now += milliseconds(pick(60) as u64);
-                keyboard.write(&engine.run_due(now), &history);
+                keyboard.write(&engine.run_due(now).frames, &history);
                 let key = keys[pick(keys.len())];
                 let profile = ["default", "other"][pick(2)].to_string();
                 match pick(20) {
@@ -3226,7 +3233,7 @@ mod tests {
                         let bind = Request::SetBind {
                             profile,
                             layer: [Layer::Base, Layer::Hypershift][pick(2)],
-                            key_name: key_name(key),
+                            key_name: key_name([key, diagonals[pick(4)]][pick(2)]),
                             action: binds[pick(binds.len())].clone(),
                         };
                         engine.apply(bind, "t");
@@ -3250,7 +3257,7 @@ mod tests {
                 keyboard.write(&engine.handle_key(key, 0, now).frames, "the last releases");
             }
             keyboard.write(
-                &engine.run_due(now + milliseconds(10_000)),
+                &engine.run_due(now + milliseconds(10_000)).frames,
                 "the last macros",
             );
             assert!(keyboard.down.is_empty(), "seed {seed}: {:?}", keyboard.down);

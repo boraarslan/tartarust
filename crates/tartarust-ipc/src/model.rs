@@ -12,6 +12,7 @@ pub enum Layer {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ThumbAxisMode {
+    /// Two directions pressed together are a diagonal, if it has a bind.
     #[default]
     Eight,
     Four,
@@ -268,24 +269,6 @@ pub struct DeviceInfo {
     pub firmware: Option<String>,
     pub serial: Option<String>,
     pub connected: bool,
-}
-
-/// In eight-way mode a thumb-stick diagonal is emitted as a chord of its two cardinals.
-///
-/// The diagonal key names are unconfirmed placeholders pending a `discover-keys` pass on hardware.
-/// Keep them in step with `KeyId::evdev` in tartarust-ui.
-pub const THUMB_DIAGONAL_CARDINALS: [(&str, [&str; 2]); 4] = [
-    ("KEY_HOME", ["KEY_UP", "KEY_LEFT"]),
-    ("KEY_PAGEUP", ["KEY_UP", "KEY_RIGHT"]),
-    ("KEY_END", ["KEY_DOWN", "KEY_LEFT"]),
-    ("KEY_PAGEDOWN", ["KEY_DOWN", "KEY_RIGHT"]),
-];
-
-pub fn thumb_diagonal_cardinals(name: &str) -> Option<[&'static str; 2]> {
-    THUMB_DIAGONAL_CARDINALS
-        .iter()
-        .find(|(diagonal, _)| *diagonal == name)
-        .map(|(_, cardinals)| *cardinals)
 }
 
 #[cfg(test)]

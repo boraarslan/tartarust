@@ -47,7 +47,9 @@ where
                 };
                 let now = Instant::now();
                 // On every pass, so that a flood of messages cannot hold up a macro.
-                outputs.write_frames(engine.run_due(now));
+                let due = engine.run_due(now);
+                outputs.write_frames(due.frames);
+                outputs.run_commands(due.commands);
 
                 let message = match received {
                     Ok(message) => message,

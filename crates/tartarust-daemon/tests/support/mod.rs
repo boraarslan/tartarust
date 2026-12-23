@@ -47,7 +47,7 @@ pub fn uinput_available() -> bool {
 
 /// A keyboard whose USB id is 0000:0000.
 pub fn build_keyboard(name: &str) -> VirtualDevice {
-    let keys: AttributeSet<KeyCode> = (KeyCode::KEY_ESC.0..=KeyCode::KEY_F1.0)
+    let keys: AttributeSet<KeyCode> = (KeyCode::KEY_ESC.0..=KeyCode::KEY_DOWN.0)
         .map(KeyCode)
         .collect();
     VirtualDevice::builder()
