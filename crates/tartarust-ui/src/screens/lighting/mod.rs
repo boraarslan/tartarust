@@ -6,7 +6,7 @@ use std::rc::Rc;
 use gpui::prelude::*;
 use gpui::{App, Context, Div, Entity, FontWeight, Window, div};
 use gpui_component::slider::{SliderEvent, SliderState};
-use tartarust_ipc::Request;
+use tartarust_ipc::Edit;
 
 use self::color_picker::ColorPicker;
 use self::effect_kind::{CUSTOM_FRAME_LENGTH, EffectKind, FIRST_COLOR, MEDIUM_SPEED, SECOND_COLOR};
@@ -15,7 +15,7 @@ use crate::elements::{
     redraw_next_frame, screen_frame, titled_card,
 };
 use crate::keypad::{Keypad, KeypadMode};
-use crate::model::{AppState, Effect, KeyId, Layer, LightingState, Rgb, WaveDirection};
+use crate::model::{AppState, Effect, KeyId, Layer, Rgb, WaveDirection};
 use crate::store;
 use crate::theme::{palette, scaled};
 
@@ -31,7 +31,7 @@ pub struct Lighting {
 
 impl Lighting {
     pub fn new(store: Entity<AppState>, window: &mut Window, context: &mut Context<Self>) -> Self {
-        let level = store.read(context).profile.lighting.brightness;
+        let level = store.read(context).profile().lighting.brightness;
         let brightness = context.new(|_| {
             SliderState::new()
                 .min(0.)
@@ -59,15 +59,20 @@ impl Lighting {
     }
 
     fn set_brightness(&mut self, level: u8, context: &mut Context<Self>) {
-        if self.store.read(context).profile.lighting.brightness == level {
+        let state = self.store.read(context);
+        if state.profile().lighting.brightness == level {
             return;
         }
-        edit_lighting(&self.store, |lighting| lighting.brightness = level, context);
+        let edit = Edit::SetBrightness {
+            profile: state.opened_profile.clone(),
+            brightness: level,
+        };
+        store::edit(&self.store, edit, context);
     }
 
     /// Moves the slider when the brightness changed elsewhere, such as with the profile.
     fn follow_brightness(&mut self, window: &mut Window, context: &mut Context<Self>) {
-        let level = self.store.read(context).profile.lighting.brightness;
+        let level = self.store.read(context).profile().lighting.brightness;
         if self.brightness.read(context).value().start() as u8 != level {
             self.brightness.update(context, |slider, context| {
                 slider.set_value(f32::from(level), window, context);
@@ -247,10 +252,10 @@ impl Lighting {
         let state = self.store.read(app_context);
         let store = self.store.clone();
         Keypad::new(
-            KeypadMode::Lighting(state.profile.lighting.clone()),
+            KeypadMode::Lighting(state.profile().lighting.clone()),
             Layer::Base,
         )
-        .thumb_axis_mode(state.profile.thumb_axis_mode)
+        .thumb_axis_mode(state.profile().thumb_axis_mode)
         .selected(state.selected_key)
         .on_select(Rc::new(move |key_id, _, _, app_context| {
             store.update(app_context, |state, context| {
@@ -262,30 +267,14 @@ impl Lighting {
 }
 
 fn apply_effect(store: &Entity<AppState>, effect: Effect, app_context: &mut App) {
-    edit_lighting(store, |lighting| lighting.effect = effect, app_context);
-}
-
-/// Names the profile on screen, because the daemon may have switched to another one.
-fn edit_lighting(
-    store: &Entity<AppState>,
-    edit: impl FnOnce(&mut LightingState),
-    app_context: &mut App,
-) {
-    let request = store.update(app_context, |state, context| {
-        edit(&mut state.profile.lighting);
-        context.notify();
-        Request::SetLighting {
-            profile: Some(state.profile.name.clone()),
-            lighting: state.profile.lighting.clone(),
-        }
-    });
-    store::submit(store, request, app_context);
+    let profile = store.read(app_context).opened_profile.clone();
+    store::edit(store, Edit::SetEffect { profile, effect }, app_context);
 }
 
 impl Render for Lighting {
     fn render(&mut self, _window: &mut Window, context: &mut Context<Self>) -> impl IntoElement {
         let state = self.store.read(context);
-        let lighting = &state.profile.lighting;
+        let lighting = &state.profile().lighting;
         let inspector = column()
             .flex_none()
             .w(scaled(INSPECTOR_WIDTH))

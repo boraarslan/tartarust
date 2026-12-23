@@ -12,7 +12,7 @@ pub enum EditedField {
 
 pub struct InlineEdit {
     pub field: EditedField,
-    pub index: usize,
+    pub profile: String,
     pub original: Option<String>,
     pub input: Entity<InputState>,
     /// Ends with the edit, so a field that was already replaced cannot commit.
@@ -22,7 +22,7 @@ pub struct InlineEdit {
 impl InlineEdit {
     pub fn open(
         field: EditedField,
-        index: usize,
+        profile: String,
         original: Option<String>,
         window: &mut Window,
         context: &mut Context<Profiles>,
@@ -45,7 +45,7 @@ impl InlineEdit {
 
         Self {
             field,
-            index,
+            profile,
             original,
             input,
             _commit: commit,

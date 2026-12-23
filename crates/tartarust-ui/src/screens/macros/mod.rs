@@ -5,16 +5,14 @@ use gpui::{
     AnyElement, App, Context, Div, Entity, FontWeight, Stateful, Window, div, transparent_black,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
-use tartarust_ipc::Request;
+use tartarust_ipc::Edit;
 
 use crate::elements::{
     Button, InstrumentStyle, PopupLayer, ViewCallback, card, column, dismiss_layer, divider,
     floating, mono_note, remove_button, row, screen_frame, titled_card,
 };
 use crate::key_picker::{KeyPicker, KeyPickerEvent, anchored_key_picker, picker_trigger};
-use crate::model::{
-    AppState, MAX_MACRO_DELAY_MS, Macro, MacroStep, adjust_index_after_remove, unique_name,
-};
+use crate::model::{AppState, MAX_MACRO_DELAY_MS, Macro, MacroStep, unique_name};
 use crate::store;
 use crate::theme::{palette, sans_font, scaled};
 
@@ -44,8 +42,7 @@ pub struct Macros {
     /// A draft, because writing every keystroke to the store would rename the macro on
     /// the daemon letter by letter.
     name_input: Entity<InputState>,
-    /// The macro `name_input` was filled for. A name and not an index, because after a
-    /// deletion another macro takes over the index.
+    /// The macro `name_input` was filled for.
     draft_name: String,
 }
 
@@ -53,7 +50,6 @@ impl Macros {
     pub fn new(store: Entity<AppState>, window: &mut Window, context: &mut Context<Self>) -> Self {
         context
             .observe_in(&store, window, |macros, _, window, context| {
-                macros.fetch_open_macro(context);
                 macros.follow_open_macro(window, context);
                 context.notify();
             })
@@ -88,7 +84,7 @@ impl Macros {
             })
             .detach();
 
-        let macros = Self {
+        Self {
             store,
             picker,
             pick_target: None,
@@ -96,19 +92,6 @@ impl Macros {
             delay_input,
             name_input,
             draft_name,
-        };
-        macros.fetch_open_macro(context);
-        macros
-    }
-
-    fn fetch_open_macro(&self, app_context: &mut App) {
-        let state = self.store.read(app_context);
-        let missing = state
-            .open_macro()
-            .filter(|open| !state.is_macro_loaded(&open.name))
-            .map(|open| open.name.clone());
-        if let Some(name) = missing {
-            store::fetch_macro(&self.store, name, app_context);
         }
     }
 
@@ -137,38 +120,18 @@ impl Macros {
 
     fn commit_name(&mut self, window: &mut Window, context: &mut Context<Self>) {
         let new_name = self.name_input.read(context).value().trim().to_string();
-        let renamed = self.store.update(context, |state, context| {
-            // The daemon saves by name, so taking another macro's name would replace it.
-            if new_name.is_empty() || state.has_macro_named(&new_name) {
-                return None;
-            }
-
-            let open = state.macros.get_mut(state.selected_macro)?;
-            let old_name = std::mem::replace(&mut open.name, new_name.clone());
-            let renamed = open.clone();
-            state.macros_loaded.remove(&old_name);
-            state.macros_loaded.insert(new_name.clone());
-            context.notify();
-            Some((old_name, renamed))
-        });
-
-        let Some((old_name, renamed)) = renamed else {
-            let current_name = open_macro_name(&self.store, context);
-            self.reset_name_draft(current_name, window, context);
+        if new_name == self.draft_name {
             return;
+        }
+        let rename = Edit::RenameMacro {
+            name: self.draft_name.clone(),
+            new_name: new_name.clone(),
         };
-        self.draft_name = new_name;
-        // There is no rename request, so the old name has to be deleted.
-        store::submit(
-            &self.store,
-            Request::SaveMacro { r#macro: renamed },
-            context,
-        );
-        store::submit(
-            &self.store,
-            Request::DeleteMacro { name: old_name },
-            context,
-        );
+        if store::edit(&self.store, rename, context) {
+            self.draft_name = new_name;
+        } else {
+            self.reset_name_draft(self.draft_name.clone(), window, context);
+        }
     }
 
     fn commit_delay(&mut self, context: &mut Context<Self>) {
@@ -201,14 +164,11 @@ impl Macros {
         context: &mut Context<Self>,
         edit: impl FnOnce(&mut Vec<MacroStep>) -> bool,
     ) {
-        let edited = self.store.update(context, |state, context| {
-            let open = state.macros.get_mut(state.selected_macro)?;
-            let edited = edit(&mut open.steps).then(|| open.clone())?;
-            context.notify();
-            Some(edited)
-        });
-        if let Some(edited) = edited {
-            store::submit(&self.store, Request::SaveMacro { r#macro: edited }, context);
+        let Some(mut edited) = self.store.read(context).open_macro().cloned() else {
+            return;
+        };
+        if edit(&mut edited.steps) {
+            store::edit(&self.store, Edit::SetMacro { r#macro: edited }, context);
         }
         context.notify();
     }
@@ -294,52 +254,33 @@ impl Macros {
         }
     }
 
-    fn open_macro(&mut self, index: usize, window: &mut Window, context: &mut Context<Self>) {
+    fn open_macro(&mut self, name: String, window: &mut Window, context: &mut Context<Self>) {
         self.commit_drafts(window, context);
         self.store.update(context, |state, context| {
-            state.selected_macro = index;
+            state.selected_macro = Some(name);
             context.notify();
         });
     }
 
     /// The last macro stays, so the editor always has one to show.
-    fn delete_macro(&mut self, index: usize, window: &mut Window, context: &mut Context<Self>) {
+    fn delete_macro(&mut self, name: String, window: &mut Window, context: &mut Context<Self>) {
         self.commit_drafts(window, context);
-        let deleted_name = self.store.update(context, |state, context| {
-            if state.macros.len() <= 1 || index >= state.macros.len() {
-                return None;
-            }
-
-            let deleted = state.macros.remove(index);
-            state.macros_loaded.remove(&deleted.name);
-            let remaining = state.macros.len();
-            adjust_index_after_remove(&mut state.selected_macro, index, remaining);
-            context.notify();
-            Some(deleted.name)
-        });
-        if let Some(name) = deleted_name {
-            store::submit(&self.store, Request::DeleteMacro { name }, context);
+        if self.store.read(context).config.macros.len() > 1 {
+            store::edit(&self.store, Edit::DeleteMacro { name }, context);
         }
     }
 
     fn create_macro(&mut self, window: &mut Window, context: &mut Context<Self>) {
         self.commit_drafts(window, context);
-        let created = self.store.update(context, |state, context| {
-            let created = Macro {
-                name: unique_name("New Macro", |name| state.has_macro_named(name)),
-                steps: Vec::new(),
-            };
-            state.macros.push(created.clone());
-            state.macros_loaded.insert(created.name.clone());
-            state.selected_macro = state.macros.len() - 1;
-            context.notify();
-            created
-        });
-        store::submit(
-            &self.store,
-            Request::SaveMacro { r#macro: created },
-            context,
-        );
+        let existing = &self.store.read(context).config.macros;
+        let created = Macro {
+            name: unique_name("New Macro", |name| existing.contains_key(name)),
+            steps: Vec::new(),
+        };
+        let name = created.name.clone();
+        if store::edit(&self.store, Edit::SetMacro { r#macro: created }, context) {
+            self.open_macro(name, window, context);
+        }
     }
 
     fn add_delay(&mut self, window: &mut Window, context: &mut Context<Self>) {
@@ -372,14 +313,20 @@ impl Macros {
 
     fn macro_list(&self, context: &Context<Self>) -> Div {
         let state = self.store.read(context);
-        let rows = state.macros.iter().enumerate().map(|(index, listed)| {
-            self.macro_row(index, listed, index == state.selected_macro, context)
-        });
+        let open_name = state.open_macro().map(|open| &open.name);
+        let rows = state
+            .config
+            .macros
+            .values()
+            .enumerate()
+            .map(|(index, listed)| {
+                self.macro_row(index, listed, open_name == Some(&listed.name), context)
+            });
 
         titled_card("Macros")
             .flex_none()
             .w(scaled(230.))
-            .child(if state.macros.is_empty() {
+            .child(if state.config.macros.is_empty() {
                 placeholder("No macros yet.")
             } else {
                 column().gap(scaled(6.)).children(rows)
@@ -398,6 +345,7 @@ impl Macros {
         is_open: bool,
         context: &Context<Self>,
     ) -> Stateful<Div> {
+        let (opened_name, deleted_name) = (listed.name.clone(), listed.name.clone());
         let macro_row = row()
             .id(("macro-row", index))
             .gap(scaled(12.))
@@ -405,7 +353,7 @@ impl Macros {
             .control_corners()
             .cursor_pointer()
             .on_click(context.callback(move |macros: &mut Self, window, context| {
-                macros.open_macro(index, window, context);
+                macros.open_macro(opened_name.clone(), window, context);
             }))
             .child(
                 div()
@@ -424,7 +372,7 @@ impl Macros {
             .child(
                 remove_button(("macro-row-remove", index), "✕", 15.).on_click(context.callback(
                     move |macros: &mut Self, window, context| {
-                        macros.delete_macro(index, window, context);
+                        macros.delete_macro(deleted_name.clone(), window, context);
                     },
                 )),
             );
@@ -446,13 +394,6 @@ impl Macros {
                 "Select a macro from the list, or create a new one.",
             ));
         };
-        // Editing now would save an empty macro over the daemon's real one.
-        if !state.is_macro_loaded(&open.name) {
-            return card()
-                .child(mono_note(open.name.clone()).text_scaled(10.))
-                .child(placeholder("Loading macro steps from the daemon…"));
-        }
-
         let steps = if open.steps.is_empty() {
             placeholder(
                 "No steps yet — use + Tap, + Key down/up, or + Delay to build the sequence.",

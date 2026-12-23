@@ -9,6 +9,7 @@ description = "Razer Tartarus Pro (USB 1532:0244) wire protocol: 90-byte report 
 
 [dependencies]
 deku = "0.20.3"
+serde = { workspace = true }
 thiserror = { workspace = true }
 
 [lints]

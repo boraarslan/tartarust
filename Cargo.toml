@@ -22,7 +22,7 @@ default-members = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 authors = ["bora.rs <bora.rs@pm.me>"]
@@ -78,6 +78,9 @@ tartarust-daemon = { workspace = true }
 tartarust-cli = { workspace = true }
 tartarust-ui = { workspace = true }
 anyhow = { workspace = true }
+
+[dev-dependencies]
+tartarust-ipc = { workspace = true }
 
 [lints]
 workspace = true

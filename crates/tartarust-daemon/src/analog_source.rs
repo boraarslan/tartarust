@@ -1,8 +1,5 @@
 //! Turns the pressure of the grid keys into presses and releases.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-
 use evdev::KeyCode;
 use tartarust_ipc::config::{AnalogConfig, AnalogKey};
 use tartarust_protocol::{ANALOG_KEY_COUNT, AnalogFrame};
@@ -12,49 +9,6 @@ use crate::engine::parse_key;
 pub struct ActuationUpdate {
     pub index: usize,
     pub settings: AnalogKey,
-}
-
-/// `active` means the grid is read as pressure, not that a frame arrived
-/// recently: the device is silent while pressure is steady.
-#[derive(Debug, Default)]
-pub struct AnalogSnapshot {
-    pub(crate) active: AtomicBool,
-    pressures: Mutex<[u8; ANALOG_KEY_COUNT]>,
-}
-
-impl AnalogSnapshot {
-    pub fn new() -> Arc<Self> {
-        Arc::new(AnalogSnapshot::default())
-    }
-
-    pub fn is_active(&self) -> bool {
-        self.active.load(Ordering::SeqCst)
-    }
-
-    pub fn pressures(&self) -> Vec<u8> {
-        self.pressures
-            .lock()
-            .map(|pressures| pressures.to_vec())
-            .unwrap_or_default()
-    }
-
-    pub(crate) fn store_frame(&self, frame: &AnalogFrame) {
-        if let Ok(mut pressures) = self.pressures.lock() {
-            *pressures = frame.pressures;
-        }
-    }
-
-    #[cfg(test)]
-    pub fn mark_active_for_test(&self) {
-        self.active.store(true, Ordering::SeqCst);
-    }
-
-    #[cfg(test)]
-    pub fn store_frame_for_test(&self, index: usize, pressure: u8) {
-        if let Ok(mut pressures) = self.pressures.lock() {
-            pressures[index] = pressure;
-        }
-    }
 }
 
 const VALUE_DOWN: i32 = 1;
@@ -770,16 +724,5 @@ mod tests {
             ],
             "an inserted lower index must emit before existing higher indices"
         );
-    }
-
-    #[test]
-    fn snapshot_holds_last_frame_and_active_flag() {
-        let snapshot = AnalogSnapshot::new();
-        assert!(!snapshot.is_active());
-        assert_eq!(snapshot.pressures(), vec![0u8; ANALOG_KEY_COUNT]);
-        snapshot.store_frame(&frame_at(3, 0x7F));
-        let pressures = snapshot.pressures();
-        assert_eq!(pressures[3], 0x7F);
-        assert_eq!(pressures.len(), ANALOG_KEY_COUNT);
     }
 }

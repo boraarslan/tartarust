@@ -7,6 +7,7 @@ use crate::elements::{
     InstrumentStyle, MenuItem, PopupLayer, ViewCallback, divider, floating, glyph_button, note,
     popup_panel, remove_button, row,
 };
+use crate::model::Profile;
 use crate::theme::{palette, scaled};
 
 /// A profile that is both shows as active.
@@ -18,11 +19,15 @@ enum ProfileStatus {
 }
 
 impl Profiles {
-    pub(super) fn profile_row(&self, index: usize, context: &Context<Self>) -> Option<Div> {
+    pub(super) fn profile_row(
+        &self,
+        index: usize,
+        profile: &Profile,
+        context: &Context<Self>,
+    ) -> Div {
         let state = self.store.read(context);
-        let profile = state.profiles.get(index)?;
-        let is_default = state.default_profile_name() == Some(profile.name.as_str());
-        let status = if index == state.active_profile {
+        let is_default = state.config.default_profile == profile.name;
+        let status = if state.active_profile == profile.name {
             ProfileStatus::Active
         } else if is_default {
             ProfileStatus::Default
@@ -41,14 +46,15 @@ impl Profiles {
             .padded(13., 11.)
             .control_corners()
             .child(identity)
-            .child(div().flex_none().w(scaled(200.)).child(self.link_cell(
-                index,
-                profile.linked_app.as_deref(),
-                context,
-            )))
+            .child(
+                div()
+                    .flex_none()
+                    .w(scaled(200.))
+                    .child(self.link_cell(index, profile, context)),
+            )
             .child(self.menu_cell(index, &profile.name, status, is_default, context));
 
-        Some(match status {
+        match status {
             ProfileStatus::Active => profile_row
                 .outlined(palette::rust())
                 .bg(palette::rust_wash()),
@@ -57,21 +63,22 @@ impl Profiles {
                 .outlined(palette::line_soft())
                 .bg(palette::panel_0())
                 .hover(|style| style.bg(palette::panel_1()).border_color(palette::line())),
-        })
+        }
     }
 
-    fn inline_input(&self, field: EditedField, index: usize) -> Option<Input> {
+    fn inline_input(&self, field: EditedField, profile_name: &str) -> Option<Input> {
         self.inline_edit
             .as_ref()
-            .filter(|edit| edit.field == field && edit.index == index)
+            .filter(|edit| edit.field == field && edit.profile == profile_name)
             .map(|edit| Input::new(&edit.input))
     }
 
     fn name_cell(&self, index: usize, name: &str, context: &Context<Self>) -> AnyElement {
-        if let Some(input) = self.inline_input(EditedField::Name, index) {
+        if let Some(input) = self.inline_input(EditedField::Name, name) {
             return div().w(scaled(260.)).child(input).into_any_element();
         }
 
+        let edited_name = name.to_string();
         div()
             .id(("profile-name", index))
             .max_w(scaled(340.))
@@ -87,7 +94,8 @@ impl Profiles {
             .cursor_pointer()
             .on_click(
                 context.callback(move |profiles: &mut Self, window, context| {
-                    profiles.open_inline_edit(EditedField::Name, index, window, context);
+                    let name = edited_name.clone();
+                    profiles.open_inline_edit(EditedField::Name, name, window, context);
                 }),
             )
             .child(name.to_string())
@@ -96,17 +104,14 @@ impl Profiles {
 
     /// While auto-switching is off a link does nothing, so the cell is dimmed and a click
     /// turns auto-switching on.
-    fn link_cell(
-        &self,
-        index: usize,
-        linked_app: Option<&str>,
-        context: &Context<Self>,
-    ) -> AnyElement {
-        if let Some(input) = self.inline_input(EditedField::LinkedApp, index) {
+    fn link_cell(&self, index: usize, profile: &Profile, context: &Context<Self>) -> AnyElement {
+        if let Some(input) = self.inline_input(EditedField::LinkedApp, &profile.name) {
             return div().child(input).into_any_element();
         }
 
-        let auto_switch = self.store.read(context).auto_switch();
+        let profile_name = profile.name.clone();
+        let linked_app = profile.linked_app.as_deref();
+        let auto_switch = self.store.read(context).config.auto_switch;
         let enable_auto_switch = context.callback(|profiles: &mut Self, _, context| {
             profiles.set_auto_switch(true, context);
         });
@@ -122,7 +127,7 @@ impl Profiles {
             (true, Some(_)) => cell.child(
                 remove_button(("profile-link-remove", index), "×", 14.).on_click(context.callback(
                     move |profiles: &mut Self, _, context| {
-                        profiles.link_app(index, None, context);
+                        profiles.link_app(profile_name.clone(), None, context);
                     },
                 )),
             ),
@@ -135,7 +140,8 @@ impl Profiles {
                 })
                 .on_click(
                     context.callback(move |profiles: &mut Self, window, context| {
-                        profiles.open_inline_edit(EditedField::LinkedApp, index, window, context);
+                        let name = profile_name.clone();
+                        profiles.open_inline_edit(EditedField::LinkedApp, name, window, context);
                     }),
                 ),
         };
@@ -150,6 +156,7 @@ impl Profiles {
         is_default: bool,
         context: &Context<Self>,
     ) -> Div {
+        let profile_name = name.to_string();
         div()
             .relative()
             .flex_none()
@@ -159,33 +166,29 @@ impl Profiles {
                     .centered()
                     .text_scaled(16.)
                     .on_click(context.callback(move |profiles: &mut Self, _, context| {
-                        profiles.toggle_menu(index, context);
+                        profiles.toggle_menu(profile_name.clone(), context);
                     })),
             )
-            .when(self.open_menu_index == Some(index), |cell| {
+            .when(self.open_menu.as_deref() == Some(name), |cell| {
                 cell.child(floating(
                     PopupLayer::Menu,
-                    self.menu(index, name, status, is_default, context),
+                    self.menu(name, status, is_default, context),
                 ))
             })
     }
 
     fn menu(
         &self,
-        index: usize,
         name: &str,
         status: ProfileStatus,
         is_default: bool,
         context: &Context<Self>,
     ) -> Div {
-        let state = self.store.read(context);
         // The daemon refuses these too.
         let delete_refusal = if status == ProfileStatus::Active {
             Some("Can't delete the active profile — switch to another first")
         } else if is_default {
             Some("Can't delete the default profile — pick another default first")
-        } else if state.profiles.len() <= 1 {
-            Some("Can't delete the last profile")
         } else {
             None
         };
@@ -195,7 +198,7 @@ impl Profiles {
                 action(profiles, name.clone(), context);
             })
         };
-        let export_name = name.to_string();
+        let (export_name, rename_name) = (name.to_string(), name.to_string());
 
         popup_panel()
             .top(scaled(36.))
@@ -227,33 +230,26 @@ impl Profiles {
                 "Duplicate",
                 with_name(Self::duplicate_profile),
             ))
-            .when(!state.offline, |menu| {
-                menu.child(MenuItem::new(
-                    "profile-export",
-                    "Export…",
-                    context.callback(move |profiles: &mut Self, window, context| {
-                        profiles.open_export(export_name.clone(), window, context);
-                    }),
-                ))
-            })
+            .child(MenuItem::new(
+                "profile-export",
+                "Export…",
+                context.callback(move |profiles: &mut Self, window, context| {
+                    profiles.open_export(export_name.clone(), window, context);
+                }),
+            ))
             .child(MenuItem::new(
                 "profile-rename",
                 "Rename",
                 context.callback(move |profiles: &mut Self, window, context| {
-                    profiles.open_inline_edit(EditedField::Name, index, window, context);
+                    let name = rename_name.clone();
+                    profiles.open_inline_edit(EditedField::Name, name, window, context);
                 }),
             ))
             .child(divider().mx(scaled(6.)).my(scaled(4.)))
             .child(
-                MenuItem::new(
-                    "profile-delete",
-                    "Delete",
-                    context.callback(move |profiles: &mut Self, _, context| {
-                        profiles.delete_profile(index, context);
-                    }),
-                )
-                .destructive()
-                .enabled(delete_refusal.is_none()),
+                MenuItem::new("profile-delete", "Delete", with_name(Self::delete_profile))
+                    .destructive()
+                    .enabled(delete_refusal.is_none()),
             )
             .children(
                 delete_refusal

@@ -3,18 +3,20 @@
 mod support;
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use evdev::KeyCode;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 
 use tartarust_daemon::input::{self, DeviceNode};
+use tartarust_daemon::ipc_server::EngineMessage;
 use tartarust_daemon::link::LinkParts;
 use tartarust_daemon::supervisor::{Supervisor, create_virtual_keyboard};
 use tartarust_hid::fake::{FakeKeypad, FakePressure};
 use tartarust_hid::{AnalogReader, ControlNode, HidError, Transport};
+use tartarust_ipc::Problem;
 use tartarust_ipc::config::{Config, InputMode};
 use tartarust_protocol::RazerReport;
 use tartarust_protocol::device::DeviceMode;
@@ -95,6 +97,7 @@ impl Plug {
             }),
             nodes,
             reader,
+            pressures: watch::channel([0; _]).0,
             grab,
         });
         self.hotplug.notify_one();
@@ -251,8 +254,12 @@ async fn the_virtual_keyboard_is_created_when_access_appears() {
             _ => Err(std::io::ErrorKind::PermissionDenied.into()),
         }
     };
-    assert_eq!(
-        create_virtual_keyboard(create, async || {}).await,
-        "keyboard"
-    );
+    let (engine_sender, engine_receiver) = mpsc::channel();
+    let keyboard = create_virtual_keyboard(create, async || {}, &engine_sender).await;
+    assert_eq!(keyboard, "keyboard");
+    assert!(matches!(
+        engine_receiver.try_recv(),
+        Ok(EngineMessage::Problem(Problem::NoVirtualKeyboard { .. }))
+    ));
+    assert!(engine_receiver.try_recv().is_err(), "reported once");
 }

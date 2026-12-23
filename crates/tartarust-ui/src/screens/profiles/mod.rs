@@ -4,8 +4,8 @@ mod profile_row;
 mod transfer;
 
 use gpui::prelude::*;
-use gpui::{Context, Div, Entity, Window, div};
-use tartarust_ipc::Request;
+use gpui::{App, Context, Div, Entity, Window, div};
+use tartarust_ipc::Edit;
 
 use self::dialog::TransferDialog;
 use self::inline_edit::{EditedField, InlineEdit};
@@ -13,13 +13,14 @@ use crate::elements::{
     Button, PopupLayer, ViewCallback, column, dismiss_layer, floating, mono_note, row,
     screen_frame, spacer, switch_row,
 };
-use crate::model::{AppState, ProfileSummary, adjust_index_after_remove, unique_name};
+use crate::model::{AppState, unique_name};
 use crate::store;
 use crate::theme::scaled;
 
 pub struct Profiles {
     store: Entity<AppState>,
-    open_menu_index: Option<usize>,
+    /// The profile whose menu is open.
+    open_menu: Option<String>,
     inline_edit: Option<InlineEdit>,
     dialog: Option<Entity<TransferDialog>>,
     transfer_note: Option<String>,
@@ -32,7 +33,7 @@ impl Profiles {
             .detach();
         Self {
             store,
-            open_menu_index: None,
+            open_menu: None,
             inline_edit: None,
             dialog: None,
             transfer_note: None,
@@ -40,72 +41,47 @@ impl Profiles {
     }
 
     fn close_menu(&mut self, context: &mut Context<Self>) {
-        self.open_menu_index = None;
+        self.open_menu = None;
         context.notify();
     }
 
-    fn toggle_menu(&mut self, index: usize, context: &mut Context<Self>) {
+    fn toggle_menu(&mut self, profile: String, context: &mut Context<Self>) {
         self.commit_inline_edit(context);
-        self.open_menu_index = (self.open_menu_index != Some(index)).then_some(index);
+        let is_open = self.open_menu.as_ref() == Some(&profile);
+        self.open_menu = (!is_open).then_some(profile);
         context.notify();
     }
 
     fn set_auto_switch(&mut self, enabled: bool, context: &mut Context<Self>) {
-        self.store.update(context, |state, context| {
-            if let Some(status) = state.status.as_mut() {
-                status.auto_switch = enabled;
-            }
-            context.notify();
-        });
-        store::submit(&self.store, Request::SetAutoSwitch { enabled }, context);
+        store::edit(&self.store, Edit::SetAutoSwitch { enabled }, context);
     }
 
-    fn add_profile(&mut self, base_name: &str, context: &mut Context<Self>) -> String {
-        self.commit_inline_edit(context);
-        self.close_menu(context);
-        self.store.update(context, |state, context| {
-            let name = unique_name(base_name, |name| state.has_profile_named(name));
-            state.profiles.push(ProfileSummary {
-                name: name.clone(),
-                linked_app: None,
-            });
-            context.notify();
-            name
-        })
+    fn free_name(&self, base_name: &str, app_context: &App) -> String {
+        let existing = &self.store.read(app_context).config.profiles;
+        unique_name(base_name, |name| existing.contains_key(name))
     }
 
     fn create_profile(&mut self, _window: &mut Window, context: &mut Context<Self>) {
-        let name = self.add_profile("New Profile", context);
-        store::submit(&self.store, Request::CreateProfile { name }, context);
-    }
-
-    /// The app link stays with the original, because two profiles for one app would make
-    /// auto-switching ambiguous.
-    fn duplicate_profile(&mut self, source_name: String, context: &mut Context<Self>) {
-        let new_name = self.add_profile(&format!("{source_name} (copy)"), context);
-        let request = Request::DuplicateProfile {
-            source_name,
-            new_name,
-        };
-        store::submit(&self.store, request, context);
-    }
-
-    fn delete_profile(&mut self, index: usize, context: &mut Context<Self>) {
+        self.commit_inline_edit(context);
         self.close_menu(context);
-        let deleted_name = self.store.update(context, |state, context| {
-            if state.profiles.len() <= 1 || index >= state.profiles.len() {
-                return None;
-            }
+        let name = self.free_name("New Profile", context);
+        store::edit(&self.store, Edit::CreateProfile { name }, context);
+    }
 
-            let deleted = state.profiles.remove(index);
-            let remaining = state.profiles.len();
-            adjust_index_after_remove(&mut state.active_profile, index, remaining);
-            context.notify();
-            Some(deleted.name)
-        });
-        if let Some(name) = deleted_name {
-            store::submit(&self.store, Request::DeleteProfile { name }, context);
-        }
+    fn duplicate_profile(&mut self, source: String, context: &mut Context<Self>) {
+        self.commit_inline_edit(context);
+        self.close_menu(context);
+        let new_name = self.free_name(&format!("{source} (copy)"), context);
+        store::edit(
+            &self.store,
+            Edit::DuplicateProfile { source, new_name },
+            context,
+        );
+    }
+
+    fn delete_profile(&mut self, name: String, context: &mut Context<Self>) {
+        self.close_menu(context);
+        store::edit(&self.store, Edit::DeleteProfile { name }, context);
     }
 
     fn activate_profile(&mut self, name: String, context: &mut Context<Self>) {
@@ -114,51 +90,22 @@ impl Profiles {
         store::switch_profile(&self.store, name, context);
     }
 
-    fn set_default_profile(&mut self, name: String, context: &mut Context<Self>) {
+    fn set_default_profile(&mut self, profile: String, context: &mut Context<Self>) {
         self.close_menu(context);
-        store::submit(&self.store, Request::SetDefaultProfile { name }, context);
+        store::edit(&self.store, Edit::SetStartProfile { profile }, context);
     }
 
-    fn rename_profile(&mut self, index: usize, new_name: String, context: &mut Context<Self>) {
-        let current_name = self.store.update(context, |state, context| {
-            let is_active = index == state.active_profile;
-            let profile = state.profiles.get_mut(index)?;
-            let current_name = std::mem::replace(&mut profile.name, new_name.clone());
-            if is_active {
-                state.profile.name = new_name.clone();
-            }
-
-            // The daemon renames these along with the profile.
-            if let Some(status) = state.status.as_mut() {
-                for name in [&mut status.default_profile, &mut status.active_profile] {
-                    if *name == current_name {
-                        *name = new_name.clone();
-                    }
-                }
-            }
-            context.notify();
-            Some(current_name)
-        });
-        if let Some(current_name) = current_name {
-            let request = Request::RenameProfile {
-                current_name,
-                new_name,
-            };
-            store::submit(&self.store, request, context);
-        }
-    }
-
-    fn link_app(&mut self, index: usize, linked_app: Option<String>, context: &mut Context<Self>) {
-        let name = self.store.update(context, |state, context| {
-            let profile = state.profiles.get_mut(index)?;
-            profile.linked_app = linked_app.clone();
-            context.notify();
-            Some(profile.name.clone())
-        });
-        if let Some(name) = name {
-            let request = Request::SetProfileLinkedApp { name, linked_app };
-            store::submit(&self.store, request, context);
-        }
+    fn link_app(
+        &mut self,
+        profile: String,
+        linked_app: Option<String>,
+        context: &mut Context<Self>,
+    ) {
+        let edit = Edit::SetLinkedApp {
+            profile,
+            linked_app,
+        };
+        store::edit(&self.store, edit, context);
     }
 
     /// Call before opening another editor, a menu or a dialog: the blur of the old field
@@ -176,11 +123,15 @@ impl Profiles {
         }
         match (edit.field, entered) {
             (EditedField::Name, Some(new_name)) => {
-                self.rename_profile(edit.index, new_name, context);
+                let rename = Edit::RenameProfile {
+                    name: edit.profile,
+                    new_name,
+                };
+                store::edit(&self.store, rename, context);
             }
             (EditedField::Name, None) => {}
             (EditedField::LinkedApp, linked_app) => {
-                self.link_app(edit.index, linked_app, context);
+                self.link_app(edit.profile, linked_app, context);
             }
         }
     }
@@ -188,20 +139,27 @@ impl Profiles {
     fn open_inline_edit(
         &mut self,
         field: EditedField,
-        index: usize,
+        profile_name: String,
         window: &mut Window,
         context: &mut Context<Self>,
     ) {
         self.commit_inline_edit(context);
         self.close_menu(context);
-        let Some(profile) = self.store.read(context).profiles.get(index) else {
+        let profiles = &self.store.read(context).config.profiles;
+        let Some(profile) = profiles.get(&profile_name) else {
             return;
         };
         let original = match field {
             EditedField::Name => Some(profile.name.clone()),
             EditedField::LinkedApp => profile.linked_app.clone(),
         };
-        self.inline_edit = Some(InlineEdit::open(field, index, original, window, context));
+        self.inline_edit = Some(InlineEdit::open(
+            field,
+            profile_name,
+            original,
+            window,
+            context,
+        ));
     }
 
     fn open_dialog(&mut self, dialog: Entity<TransferDialog>, context: &mut Context<Self>) {
@@ -244,24 +202,19 @@ impl Profiles {
                 switch_row(
                     "profiles-auto-switch",
                     "Auto-switch by focused app",
-                    state.auto_switch(),
+                    state.config.auto_switch,
                     context.listener(|profiles, enabled: &bool, _, context| {
                         profiles.set_auto_switch(*enabled, context);
                     }),
                 )
                 .flex_none(),
             )
-            .when(state.offline, |toolbar| {
-                toolbar.child(mono_note("Daemon offline — last-known state shown."))
-            })
             .children(self.transfer_note.clone().map(mono_note))
             .child(spacer())
-            .when(!state.offline, |toolbar| {
-                toolbar.child(
-                    Button::ghost("profiles-import", "Import…")
-                        .on_click(context.callback(Self::open_import)),
-                )
-            })
+            .child(
+                Button::ghost("profiles-import", "Import…")
+                    .on_click(context.callback(Self::open_import)),
+            )
             .child(
                 Button::primary("profiles-new", "New profile")
                     .on_click(context.callback(Self::create_profile)),
@@ -271,14 +224,20 @@ impl Profiles {
 
 impl Render for Profiles {
     fn render(&mut self, _window: &mut Window, context: &mut Context<Self>) -> impl IntoElement {
-        let profile_count = self.store.read(context).profiles.len();
+        let state = self.store.read(context);
+        let rows = state
+            .config
+            .profiles
+            .values()
+            .enumerate()
+            .map(|(index, profile)| self.profile_row(index, profile, context));
         let list = column()
             .id("profile-list")
             .gap(scaled(8.))
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .children((0..profile_count).filter_map(|index| self.profile_row(index, context)));
+            .children(rows);
 
         screen_frame(
             "Per-profile key bindings, calibration, and lighting. A profile activates \
@@ -287,7 +246,7 @@ impl Render for Profiles {
         .child(self.toolbar(context))
         .child(div().h(scaled(14.)).flex_none())
         .child(list)
-        .when(self.open_menu_index.is_some(), |screen| {
+        .when(self.open_menu.is_some(), |screen| {
             screen.child(floating(
                 PopupLayer::Dismiss,
                 dismiss_layer(

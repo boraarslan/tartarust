@@ -1,7 +1,11 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use ksni::{Tray, TrayMethods};
 use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::watch;
+
+use tartarust_ipc::{DaemonState, KeypadPresence, Settings};
 
 use crate::services::ServiceRequest;
 
@@ -10,6 +14,7 @@ const UI_BINARY_NAME: &str = "tartarust-ui";
 pub struct TartarusTray {
     quit_sender: UnboundedSender<()>,
     service_sender: UnboundedSender<ServiceRequest>,
+    summary: String,
 }
 
 impl TartarusTray {
@@ -39,7 +44,7 @@ impl Tray for TartarusTray {
     fn tool_tip(&self) -> ksni::ToolTip {
         ksni::ToolTip {
             title: "tartarust".into(),
-            description: "Razer Tartarus Pro daemon".into(),
+            description: self.summary.clone(),
             icon_name: "input-gaming".into(),
             ..Default::default()
         }
@@ -75,29 +80,47 @@ impl Tray for TartarusTray {
     }
 }
 
-/// The tray is optional: `None` means the daemon runs without it.
-pub async fn spawn(
+/// The first problem, or else what the keys do now.
+fn summary(state: &DaemonState) -> String {
+    match (&state.settings, state.problems.first()) {
+        (Settings::Invalid { reason, .. }, _) => format!("The config file is broken: {reason}"),
+        (_, Some(problem)) => problem.to_string(),
+        (_, None) if state.keypad.presence == KeypadPresence::Attached => {
+            format!("Profile {}", state.active_profile)
+        }
+        (_, None) => "No keypad".into(),
+    }
+}
+
+/// Runs as long as the daemon. The daemon also works without a tray.
+pub async fn run(
     quit_sender: UnboundedSender<()>,
     service_sender: UnboundedSender<ServiceRequest>,
-) -> Option<ksni::Handle<TartarusTray>> {
+    mut state: watch::Receiver<Arc<DaemonState>>,
+) {
     let tray = TartarusTray {
         quit_sender,
         service_sender,
+        summary: summary(&state.borrow_and_update()),
     };
     // Without `assume_sni_available`, starting before the desktop's tray host
     // would fail the spawn instead of showing the icon once the host appears.
-    match tray.assume_sni_available(true).spawn().await {
-        Ok(handle) => {
-            tracing::info!("system tray registered (StatusNotifierItem)");
-            Some(handle)
-        }
+    let handle = match tray.assume_sni_available(true).spawn().await {
+        Ok(handle) => handle,
         Err(error) => {
             tracing::warn!(
                 ?error,
                 "could not start the system tray (no D-Bus session bus?); continuing headless"
             );
-            None
+            return;
         }
+    };
+    tracing::info!("system tray registered (StatusNotifierItem)");
+
+    // Dropping the handle would take the icon away.
+    while state.changed().await.is_ok() {
+        let summary = summary(&state.borrow_and_update());
+        handle.update(|tray| tray.summary = summary).await;
     }
 }
 

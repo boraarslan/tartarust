@@ -1,0 +1,512 @@
+//! What the daemon last said and what it has not answered yet. Knows nothing of sockets, so the
+//! rules can be tested without one.
+
+use std::collections::VecDeque;
+
+use async_channel::Sender;
+use tartarust_ipc::{DaemonState, Edit, Refusal, Request, ServerMessage, Settings};
+
+use super::AppState;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Link {
+    Connecting,
+    Live,
+    /// The daemon runs, but it cannot read its config file.
+    BrokenConfig {
+        line: Option<usize>,
+        reason: String,
+    },
+    Offline,
+    OutdatedDaemon,
+    OutdatedClient,
+    /// For the screenshot harness. There is no daemon, and edits only change the sample.
+    Sample,
+}
+
+/// Dropped without an answer when the connection ends.
+pub type Reply = Sender<Result<(), Refusal>>;
+
+struct Waiting {
+    request: Request,
+    reply: Option<Reply>,
+}
+
+#[derive(Default)]
+pub struct Session {
+    pub(super) daemon: Option<DaemonState>,
+    /// The daemon answers one before it gets the next, so the first can be on its way already.
+    waiting: VecDeque<Waiting>,
+    sent_request: Option<u64>,
+    request_count: u64,
+    is_connected: bool,
+    pressure_watcher: Option<Sender<Vec<u8>>>,
+}
+
+impl AppState {
+    pub fn is_editable(&self) -> bool {
+        matches!(self.link, Link::Live | Link::Sample)
+    }
+
+    /// Whether there is something to show. Until then `config` is a stand-in.
+    pub fn has_settings(&self) -> bool {
+        self.session
+            .daemon
+            .as_ref()
+            .is_some_and(|daemon| matches!(daemon.settings, Settings::Loaded(_)))
+    }
+
+    pub fn on_connected(&mut self, daemon_build: String) {
+        self.daemon_build = Some(daemon_build);
+        self.session.is_connected = true;
+        self.enqueue(Request::Subscribe, None);
+        if self.session.pressure_watcher.is_some() {
+            self.enqueue(Request::WatchPressure { enabled: true }, None);
+        }
+    }
+
+    /// Shows the last known state. Edits that were not answered are dropped, because nobody can
+    /// tell whether they still fit what the daemon comes back with.
+    pub fn on_disconnected(&mut self, link: Link) {
+        self.link = link;
+        self.refusal = None;
+        self.session.is_connected = false;
+        self.session.waiting.clear();
+        self.session.sent_request = None;
+        self.refresh();
+    }
+
+    /// Returns whether the request will be sent. An edit shows at once.
+    pub fn submit(&mut self, request: Request, reply: Option<Reply>) -> bool {
+        if !self.is_editable() {
+            return false;
+        }
+        if let Request::Edit(edit) = &request {
+            if let Err(refusal) = self.config.clone().apply(edit.clone()) {
+                self.report(Err(refusal), reply);
+                return false;
+            }
+            match edit {
+                Edit::RenameProfile { name, new_name } if *name == self.opened_profile => {
+                    self.opened_profile = new_name.clone();
+                }
+                Edit::RenameMacro { name, new_name }
+                    if self.selected_macro.as_ref() == Some(name) =>
+                {
+                    self.selected_macro = Some(new_name.clone());
+                }
+                _ => {}
+            }
+        }
+
+        match self.link {
+            Link::Sample => self.change_sample(request),
+            _ => self.enqueue(request, reply),
+        }
+        self.refresh();
+        true
+    }
+
+    /// Sends the pressures to `watcher` until its other end is dropped.
+    pub fn watch_pressure(&mut self, watcher: Sender<Vec<u8>>) {
+        self.session.pressure_watcher = Some(watcher);
+        if self.session.is_connected {
+            self.enqueue(Request::WatchPressure { enabled: true }, None);
+        }
+    }
+
+    /// The request to send now, with a number for [`Self::is_unanswered`].
+    pub fn next_request(&mut self) -> Option<(u64, Request)> {
+        if self.session.sent_request.is_some() {
+            return None;
+        }
+        let request = self.session.waiting.front()?.request.clone();
+        self.session.request_count += 1;
+        self.session.sent_request = Some(self.session.request_count);
+        Some((self.session.request_count, request))
+    }
+
+    pub fn is_unanswered(&self, request_number: u64) -> bool {
+        self.session.sent_request == Some(request_number)
+    }
+
+    pub fn receive(&mut self, message: ServerMessage) {
+        match message {
+            ServerMessage::State(state) => {
+                self.link = match &state.settings {
+                    Settings::Loaded(_) => Link::Live,
+                    Settings::Invalid { line, reason } => Link::BrokenConfig {
+                        line: *line,
+                        reason: reason.clone(),
+                    },
+                };
+                if !self.has_settings() {
+                    self.opened_profile = state.active_profile.clone();
+                }
+                self.session.daemon = Some(*state);
+            }
+            ServerMessage::Done => self.finish_request(Ok(())),
+            ServerMessage::Refused { refusal } => self.finish_request(Err(refusal)),
+            ServerMessage::Pressure { pressures } => return self.forward_pressures(pressures),
+            ServerMessage::KeyDelays(_) => {}
+        }
+        self.refresh();
+    }
+
+    fn finish_request(&mut self, outcome: Result<(), Refusal>) {
+        self.session.sent_request = None;
+        if let Some(answered) = self.session.waiting.pop_front() {
+            self.report(outcome, answered.reply);
+        }
+    }
+
+    /// Whoever waits for the outcome also shows it.
+    fn report(&mut self, outcome: Result<(), Refusal>, reply: Option<Reply>) {
+        match reply {
+            Some(reply) => {
+                let _ = reply.try_send(outcome);
+            }
+            None => self.refusal = outcome.err(),
+        }
+    }
+
+    fn forward_pressures(&mut self, pressures: Vec<u8>) {
+        let watcher = self.session.pressure_watcher.as_ref();
+        if watcher.is_some_and(|watcher| watcher.try_send(pressures).is_err()) {
+            self.session.pressure_watcher = None;
+            self.enqueue(Request::WatchPressure { enabled: false }, None);
+        }
+    }
+
+    /// A slider sends more steps than the daemon has to see, so a step replaces the one before if
+    /// that still waits. Only the last one, or an edit could overtake a save.
+    fn enqueue(&mut self, request: Request, reply: Option<Reply>) {
+        let unsent_from = usize::from(self.session.sent_request.is_some());
+        let has_unsent = self.session.waiting.len() > unsent_from;
+        match self.session.waiting.back_mut() {
+            Some(last)
+                if has_unsent
+                    && reply.is_none()
+                    && last.reply.is_none()
+                    && replaces(&request, &last.request) =>
+            {
+                last.request = request;
+            }
+            _ => self.session.waiting.push_back(Waiting { request, reply }),
+        }
+    }
+
+    /// Shows the daemon's state together with the requests that it has not answered.
+    fn refresh(&mut self) {
+        let Some(daemon) = &self.session.daemon else {
+            return;
+        };
+        self.keypad = daemon.keypad.clone();
+        self.problems = daemon.problems.clone();
+        let Settings::Loaded(config) = &daemon.settings else {
+            return;
+        };
+
+        self.config = config.as_ref().clone();
+        self.active_profile = daemon.active_profile.clone();
+        self.unsaved = daemon.unsaved;
+        for waiting in &self.session.waiting {
+            match &waiting.request {
+                Request::Edit(edit) => {
+                    self.unsaved = true;
+                    // Refused if the daemon's state already contains it, which is fine.
+                    let is_new = self.config.apply(edit.clone()).is_ok();
+                    if let Edit::RenameProfile { name, new_name } = edit
+                        && is_new
+                        && *name == self.active_profile
+                    {
+                        self.active_profile = new_name.clone();
+                    }
+                }
+                Request::SelectProfile { profile } => self.active_profile = profile.clone(),
+                _ => {}
+            }
+        }
+
+        if !self.config.profiles.contains_key(&self.opened_profile) {
+            self.opened_profile = self.active_profile.clone();
+        }
+    }
+
+    fn change_sample(&mut self, request: Request) {
+        let Some(sample) = &mut self.session.daemon else {
+            return;
+        };
+        match (request, &mut sample.settings) {
+            (Request::Edit(edit), Settings::Loaded(config)) => {
+                let _ = config.apply(edit);
+                sample.unsaved = true;
+            }
+            (Request::SelectProfile { profile }, _) => sample.active_profile = profile,
+            (Request::Save | Request::Discard, _) => sample.unsaved = false,
+            _ => {}
+        }
+    }
+}
+
+/// Whether `request` sets everything that `earlier` sets.
+fn replaces(request: &Request, earlier: &Request) -> bool {
+    let (Request::Edit(edit), Request::Edit(earlier)) = (request, earlier) else {
+        return false;
+    };
+    match (edit, earlier) {
+        (
+            Edit::SetEffect { profile, .. },
+            Edit::SetEffect {
+                profile: earlier, ..
+            },
+        )
+        | (
+            Edit::SetBrightness { profile, .. },
+            Edit::SetBrightness {
+                profile: earlier, ..
+            },
+        ) => profile == earlier,
+        (Edit::SetActuation { keys }, Edit::SetActuation { keys: earlier }) => earlier
+            .iter()
+            .all(|earlier| keys.iter().any(|key| key.index == earlier.index)),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tartarust_ipc::{Actuation, Config, KeypadState};
+
+    fn daemon_state(profile_names: &[&str], active_profile: &str) -> DaemonState {
+        let mut config = Config::default_single();
+        for name in profile_names {
+            let edit = Edit::CreateProfile {
+                name: (*name).into(),
+            };
+            config.apply(edit).unwrap();
+        }
+        DaemonState {
+            settings: Settings::Loaded(Box::new(config)),
+            unsaved: false,
+            active_profile: active_profile.into(),
+            keypad: KeypadState::default(),
+            problems: Vec::new(),
+        }
+    }
+
+    /// Connected to a daemon with the profiles “default” and “game”.
+    fn connected(active_profile: &str) -> AppState {
+        let mut state = AppState::new();
+        state.on_connected("0.3.0".into());
+        assert_eq!(sent(&mut state), Some(Request::Subscribe));
+        receive_state(&mut state, daemon_state(&["game"], active_profile));
+        state.receive(ServerMessage::Done);
+        state
+    }
+
+    fn receive_state(state: &mut AppState, daemon: DaemonState) {
+        state.receive(ServerMessage::State(Box::new(daemon)));
+    }
+
+    fn sent(state: &mut AppState) -> Option<Request> {
+        state.next_request().map(|(_, request)| request)
+    }
+
+    fn brightness(profile: &str, brightness: u8) -> Request {
+        Request::Edit(Edit::SetBrightness {
+            profile: profile.into(),
+            brightness,
+        })
+    }
+
+    fn shown_brightness(state: &AppState) -> u8 {
+        state.profile().lighting.brightness
+    }
+
+    #[test]
+    fn it_opens_the_active_profile_and_shows_nothing_before() {
+        let mut state = AppState::new();
+        assert!(!state.has_settings());
+        assert!(!state.submit(brightness("default", 1), None));
+        assert_eq!(sent(&mut state), None);
+
+        let state = connected("game");
+        assert_eq!(state.link, Link::Live);
+        assert_eq!(state.opened_profile, "game");
+    }
+
+    #[test]
+    fn an_edit_shows_at_once_and_stays_until_the_daemon_has_it() {
+        let mut state = connected("default");
+        assert!(state.submit(brightness("default", 7), None));
+        assert_eq!(shown_brightness(&state), 7);
+        assert!(state.unsaved);
+
+        // Someone else's change arrives before the answer.
+        receive_state(&mut state, daemon_state(&["game", "other"], "default"));
+        assert_eq!(shown_brightness(&state), 7);
+        assert!(state.config.profiles.contains_key("other"));
+    }
+
+    #[test]
+    fn a_refused_edit_disappears_and_says_why() {
+        let mut state = connected("default");
+        state.submit(brightness("default", 7), None);
+        sent(&mut state);
+        let refusal = Refusal::DaemonFailed;
+        state.receive(ServerMessage::Refused {
+            refusal: refusal.clone(),
+        });
+        assert_eq!(shown_brightness(&state), 255);
+        assert_eq!(state.refusal, Some(refusal));
+
+        // The next one that works takes the message away.
+        state.submit(brightness("default", 8), None);
+        sent(&mut state);
+        state.receive(ServerMessage::Done);
+        assert_eq!(state.refusal, None);
+
+        let taken = Request::Edit(Edit::CreateProfile {
+            name: "game".into(),
+        });
+        assert!(!state.submit(taken, None), "refused without the daemon");
+        assert_eq!(sent(&mut state), None);
+        assert!(matches!(state.refusal, Some(Refusal::ProfileExists { .. })));
+    }
+
+    #[test]
+    fn a_disconnect_drops_the_waiting_edits_and_blocks_new_ones() {
+        let mut state = connected("default");
+        let (reply_sender, reply) = async_channel::bounded(1);
+        state.submit(brightness("default", 7), None);
+        state.submit(Request::Save, Some(reply_sender));
+        let (request_number, _) = state.next_request().unwrap();
+
+        state.on_disconnected(Link::Offline);
+        assert!(!state.is_unanswered(request_number));
+        assert!(reply.try_recv().is_err_and(|error| error.is_closed()));
+        assert_eq!(shown_brightness(&state), 255, "the last known state");
+        assert!(state.has_settings());
+        assert!(!state.submit(brightness("default", 8), None));
+
+        state.on_connected("0.3.0".into());
+        assert_eq!(sent(&mut state), Some(Request::Subscribe));
+        state.receive(ServerMessage::Done);
+        assert_eq!(sent(&mut state), None);
+    }
+
+    #[test]
+    fn a_switch_on_the_keypad_does_not_change_the_opened_profile() {
+        let mut state = connected("default");
+        receive_state(&mut state, daemon_state(&["game"], "game"));
+        assert_eq!(state.active_profile, "game");
+        assert_eq!(state.opened_profile, "default");
+
+        // Unless it is gone.
+        let mut without_default = daemon_state(&["game"], "game");
+        let Settings::Loaded(config) = &mut without_default.settings else {
+            unreachable!()
+        };
+        config.profiles.remove("default");
+        receive_state(&mut state, without_default);
+        assert_eq!(state.opened_profile, "game");
+    }
+
+    #[test]
+    fn only_steps_of_one_setting_that_still_wait_are_merged() {
+        let mut state = connected("default");
+        for level in 1..=5 {
+            state.submit(brightness("default", level), None);
+            if level == 1 {
+                assert_eq!(sent(&mut state), Some(brightness("default", 1)));
+            }
+        }
+        state.submit(Request::Save, None);
+        state.submit(brightness("default", 6), None);
+        state.submit(brightness("game", 7), None);
+
+        let expected = [
+            brightness("default", 5),
+            Request::Save,
+            brightness("default", 6),
+            brightness("game", 7),
+        ];
+        for request in expected {
+            assert_eq!(sent(&mut state), None, "one after the other");
+            state.receive(ServerMessage::Done);
+            assert_eq!(sent(&mut state), Some(request));
+        }
+    }
+
+    #[test]
+    fn a_calibration_step_replaces_only_one_with_the_same_keys() {
+        let step = |indices: &[u8], actuation_point| {
+            let key = |&index: &u8| Actuation {
+                index,
+                actuation_point,
+                release_point: 1,
+                second_step: None,
+            };
+            let keys = indices.iter().map(key).collect();
+            Request::Edit(Edit::SetActuation { keys })
+        };
+        assert!(replaces(&step(&[1, 2], 9), &step(&[1, 2], 8)));
+        assert!(!replaces(&step(&[1], 9), &step(&[1, 2], 8)));
+    }
+
+    #[test]
+    fn renamed_things_stay_open() {
+        let mut state = connected("default");
+        let rename = Request::Edit(Edit::RenameProfile {
+            name: "default".into(),
+            new_name: "desk".into(),
+        });
+        state.submit(rename, None);
+        assert_eq!(state.opened_profile, "desk");
+        assert_eq!(state.active_profile, "desk");
+        assert_eq!(state.profile().name, "desk");
+    }
+
+    #[test]
+    fn a_broken_config_shows_where_and_blocks_edits() {
+        let mut state = AppState::new();
+        state.on_connected("0.3.0".into());
+        let mut daemon = daemon_state(&[], "default");
+        daemon.settings = Settings::Invalid {
+            line: Some(3),
+            reason: "expected `=`".into(),
+        };
+        receive_state(&mut state, daemon);
+        assert!(matches!(
+            state.link,
+            Link::BrokenConfig { line: Some(3), .. }
+        ));
+        assert!(!state.has_settings());
+        assert!(!state.is_editable());
+    }
+
+    #[test]
+    fn pressures_are_watched_again_after_a_reconnect_until_nobody_listens() {
+        let mut state = connected("default");
+        let (watcher, pressures) = async_channel::unbounded();
+        state.watch_pressure(watcher);
+        let watch = |enabled| Some(Request::WatchPressure { enabled });
+        assert_eq!(sent(&mut state), watch(true));
+
+        state.on_disconnected(Link::Offline);
+        state.on_connected("0.3.0".into());
+        sent(&mut state);
+        state.receive(ServerMessage::Done);
+        assert_eq!(sent(&mut state), watch(true));
+        state.receive(ServerMessage::Done);
+        let message = ServerMessage::Pressure { pressures: vec![9] };
+        state.receive(message.clone());
+        assert_eq!(pressures.try_recv(), Ok(vec![9]));
+
+        drop(pressures);
+        state.receive(message);
+        assert_eq!(sent(&mut state), watch(false));
+    }
+}

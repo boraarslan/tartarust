@@ -2,7 +2,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use super::{PRODUCT_NAME, WM_CLASS, exec_line, is_switched_off, xdg_directory};
+use super::{PRODUCT_NAME, WM_CLASS, exec_line, is_set, xdg_directory};
 
 const NO_INSTALL_VARIABLE: &str = "TARTARUST_UI_NO_DESKTOP_INSTALL";
 
@@ -16,7 +16,7 @@ enum WriteOutcome {
 }
 
 pub fn ensure_desktop_integration() {
-    if is_switched_off(NO_INSTALL_VARIABLE) {
+    if is_set(NO_INSTALL_VARIABLE) {
         return;
     }
     match install_target() {

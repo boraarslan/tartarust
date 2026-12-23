@@ -1,5 +1,5 @@
 use gpui::prelude::*;
-use gpui::{Div, FontWeight, Rgba, Window, div};
+use gpui::{Div, FontWeight, Rgba, SharedString, Window, div};
 
 use super::{InstrumentStyle, caption, column, row};
 use crate::theme::{palette, scaled};
@@ -80,7 +80,7 @@ pub fn bench_stage() -> Div {
 pub struct Notice {
     pub glyph: &'static str,
     pub headline: &'static str,
-    pub detail: &'static str,
+    pub detail: SharedString,
 }
 
 impl RenderOnce for Notice {

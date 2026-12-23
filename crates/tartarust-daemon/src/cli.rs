@@ -1,6 +1,6 @@
 use std::io::IsTerminal;
 use std::path::PathBuf;
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -9,15 +9,16 @@ use clap::{Parser, Subcommand};
 use evdev::raw_stream::RawDevice;
 use evdev::{EventSummary, InputEvent};
 use tokio::signal::unix::{Signal, SignalKind, signal};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 
 use tartarust_hid::Transport;
+use tartarust_ipc::config::Config;
 use tartarust_protocol::device::DeviceMode;
 
 use crate::appfocus;
 use crate::engine::Engine;
 use crate::input::{self, DeviceNode};
-use crate::ipc_server::{self, EngineMessage};
+use crate::ipc_server::{self, EngineMessage, Sources};
 use crate::output;
 use crate::pipeline::{self, EngineOutputs};
 use crate::services::{self, ServiceRequest};
@@ -91,8 +92,18 @@ fn run(config_path: Option<PathBuf>) -> Result<()> {
         Some(explicit_path) => explicit_path,
         None => default_config_path()?,
     };
-    let config = state::load(&config_path).context("loading config")?;
-    tracing::info!(path = %config_path.display(), profile = %config.default_profile, "config loaded");
+    let (config, invalid_settings) = match state::load(&config_path) {
+        Ok(config) => {
+            tracing::info!(path = %config_path.display(), profile = %config.default_profile, "config loaded");
+            (config, None)
+        }
+        Err(error) => {
+            let path = config_path.display();
+            tracing::error!(%path, %error, "the config is broken; the keypad is left alone until it is repaired and the daemon restarted");
+            (Config::default_single(), Some(error.into()))
+        }
+    };
+    let has_settings = invalid_settings.is_none();
 
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -111,7 +122,7 @@ fn run(config_path: Option<PathBuf>) -> Result<()> {
         )
     };
 
-    let socket = tartarust_ipc::socket_path();
+    let socket = tartarust_ipc::socket_path().context("finding the directory for the socket")?;
     let (listener, _socket_lock) = runtime
         .block_on(ipc_server::bind(&socket))
         .context("binding IPC socket")?;
@@ -120,20 +131,21 @@ fn run(config_path: Option<PathBuf>) -> Result<()> {
     let (service_sender, service_receiver) = tokio::sync::mpsc::unbounded_channel();
     let input_mode = config.input_mode;
     let tray_enabled = config.tray;
+    let mut engine = Engine::new(config);
+    engine.invalid_settings = invalid_settings;
+    let (state_sender, state) = watch::channel(Arc::new(engine.state()));
     let outputs = EngineOutputs {
         write_frame: None,
         device: None,
         services: service_sender.clone(),
+        state: state_sender,
     };
-    let engine_ended = pipeline::spawn_engine(
-        Engine::new(config),
-        engine_receiver,
-        outputs,
-        tartarust_ipc::BUILD_VERSION,
-    );
+    let engine_ended = pipeline::spawn_engine(engine, engine_receiver, outputs);
 
     // Outside of the runtime, so that a panic in this thread drops it, which restores NORMAL mode.
-    let mut supervisor = Supervisor::new(find_keypad, input_mode, engine_sender.clone());
+    let (pressure_sender, pressures) = watch::channel([0; _]);
+    let find = |mode| find_keypad(mode, &pressure_sender);
+    let mut supervisor = Supervisor::new(find, input_mode, engine_sender.clone());
 
     let (quit_sender, mut quit_receiver) = tokio::sync::mpsc::unbounded_channel::<()>();
     let is_engine_alive = runtime.block_on(async {
@@ -142,30 +154,36 @@ fn run(config_path: Option<PathBuf>) -> Result<()> {
             config_path,
             engine_sender.clone(),
         ));
-        tokio::spawn(ipc_server::serve(
-            listener,
-            engine_sender.clone(),
-            quit_sender.clone(),
-        ));
+        let sources = Sources {
+            engine_sender: engine_sender.clone(),
+            state: state.clone(),
+            pressures,
+        };
+        tokio::spawn(ipc_server::serve(listener, sources));
         appfocus::spawn(engine_sender.clone());
         if tray_enabled {
-            let service_sender = service_sender.clone();
-            tokio::spawn(async {
-                // Dropping the handle tears the tray down.
-                let _handle = tray::spawn(quit_sender, service_sender).await;
-                std::future::pending::<()>().await
-            });
+            tokio::spawn(tray::run(
+                quit_sender.clone(),
+                service_sender.clone(),
+                state,
+            ));
         } else {
             tracing::info!("system tray disabled by config (tray = false)");
         }
 
         let mut hotplug = Hotplug::listen();
         let keypad_work = async {
-            let mut virtual_keyboard =
-                create_virtual_keyboard(output::build_virtual_device, async || {
-                    hotplug.wait().await
-                })
-                .await;
+            if !has_settings {
+                // Without settings nobody knows what the keys should do.
+                return std::future::pending().await;
+            }
+            let wait_for_device = async || hotplug.wait().await;
+            let mut virtual_keyboard = create_virtual_keyboard(
+                output::build_virtual_device,
+                wait_for_device,
+                &engine_sender,
+            )
+            .await;
             let write_frame = move |frame: &[InputEvent]| virtual_keyboard.emit(frame);
             let _ = engine_sender.send(EngineMessage::Output(Box::new(write_frame)));
             supervisor.run(async || hotplug.wait().await).await

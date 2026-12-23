@@ -62,7 +62,7 @@ pub fn default_analog_keys() -> BTreeMap<String, AnalogKey> {
             let entry = AnalogKey {
                 key_name: (*key_name).to_string(),
                 actuation_point: DEFAULT_ACTUATION_POINT,
-                release_point: DEFAULT_ACTUATION_POINT - DEFAULT_HYSTERESIS,
+                release_point: DEFAULT_RELEASE_POINT,
                 second_actuation_point: None,
                 second_action: None,
             };
@@ -109,6 +109,15 @@ pub struct AnalogKey {
     pub second_actuation_point: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub second_action: Option<String>,
+}
+
+impl AnalogKey {
+    pub fn is_custom(&self) -> bool {
+        self.actuation_point != DEFAULT_ACTUATION_POINT
+            || self.release_point != DEFAULT_RELEASE_POINT
+            || self.second_actuation_point.is_some()
+            || self.second_action.is_some()
+    }
 }
 
 fn default_actuation_point() -> u8 {

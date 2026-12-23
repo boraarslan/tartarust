@@ -3,16 +3,17 @@ mod service;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
-use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
+use serde::Serialize;
+use serde_json::json;
 
-use tartarust_ipc::bundle::ImportSource;
-use tartarust_ipc::model::{Effect, LightingState, Rgb};
-use tartarust_ipc::{Request, Response};
+use tartarust_ipc::bundle::{self, ImportSource};
+use tartarust_ipc::client::Client;
+use tartarust_ipc::{
+    Config, DaemonState, Edit, Effect, Problem, Refusal, Request, Rgb, ServerMessage, Settings,
+};
 
 use crate::service::ServiceCommand;
 
@@ -44,9 +45,9 @@ enum CliCommand {
         config: Option<PathBuf>,
     },
 
-    /// Liveness check.
+    /// Print the version of the running daemon.
     Ping,
-    /// Show daemon + device info (firmware, serial, connection, key delays).
+    /// Show the state of the daemon and the keypad, problems and key delays.
     Info,
     /// Profile operations.
     Profile {
@@ -139,8 +140,7 @@ enum LightingOperation {
 }
 
 pub fn main() -> Result<()> {
-    let command_line = CommandLine::parse();
-    match command_line.command {
+    match CommandLine::parse().command {
         CliCommand::Discover => run_daemon(&["discover".into()]),
         CliCommand::DiscoverKeys => run_daemon(&["discover-keys".into()]),
         CliCommand::RestoreNormal => run_daemon(&["restore-normal".into()]),
@@ -153,134 +153,182 @@ pub fn main() -> Result<()> {
             }
             run_daemon(&arguments)
         }
-        other => tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .context("building runtime")?
-            .block_on(socket_command(other)),
-    }
-}
-
-async fn socket_command(command: CliCommand) -> Result<()> {
-    let socket = tartarust_ipc::socket_path();
-    match command {
+        CliCommand::Service { command } => service::run(command),
         CliCommand::Ping => {
-            print_response(send(&socket, &Request::Ping).await?);
+            println!("{}", Daemon::connect()?.0.daemon_build);
+            Ok(())
         }
-        CliCommand::Service { command } => service::run(command, &socket).await?,
-        CliCommand::Info => {
-            print_response(send(&socket, &Request::GetDeviceInfo).await?);
-            print_response(send(&socket, &Request::GetKeyDelays).await?);
-        }
-        CliCommand::Profile { operation } => match operation {
-            ProfileOperation::List => print_response(send(&socket, &Request::ListProfiles).await?),
-            ProfileOperation::Switch { name } => {
-                print_response(send(&socket, &Request::SwitchProfile { name }).await?)
-            }
-            ProfileOperation::Export { name, output } => {
-                export_profile(&socket, name, output).await?
-            }
-            ProfileOperation::Save => {
-                print_response(send(&socket, &Request::SaveProfile { name: None }).await?)
-            }
-            ProfileOperation::Import {
-                file,
-                rename,
-                force,
-                no_save,
-            } => import_profiles(&socket, &file, rename, force, no_save).await?,
-        },
+        CliCommand::Info => print_info(),
+        CliCommand::Profile { operation } => profile_command(operation),
         CliCommand::Lighting { operation } => match operation {
             LightingOperation::Get => {
-                print_response(send(&socket, &Request::GetLighting { profile: None }).await?)
+                let mut daemon = Daemon::connect()?;
+                let (config, state) = daemon.settings()?;
+                print_json(&config.profiles[&state.active_profile].lighting)
             }
             LightingOperation::Set { effect, color } => {
-                // Before any round-trip, so a bad --color errors even with no daemon running.
                 let effect = build_effect(&effect, color.as_deref())?;
-                let brightness = match send(&socket, &Request::GetLighting { profile: None })
-                    .await?
-                {
-                    Response::Lighting(state) => state.brightness,
-                    Response::Error { message } => bail!("querying current lighting: {message}"),
-                    other => {
-                        bail!("unexpected daemon reply: {other:?} — daemon/CLI version mismatch?")
-                    }
-                };
-                print_response(
-                    send(
-                        &socket,
-                        &Request::SetLighting {
-                            profile: None,
-                            lighting: LightingState { effect, brightness },
-                        },
-                    )
-                    .await?,
-                );
+                let mut daemon = Daemon::connect()?;
+                let profile = daemon.state()?.active_profile;
+                daemon.edit(Edit::SetEffect { profile, effect })
             }
         },
-        CliCommand::Brightness { level } => {
-            print_response(send(&socket, &Request::SetBrightness { level }).await?);
+        CliCommand::Brightness { level: brightness } => {
+            let mut daemon = Daemon::connect()?;
+            let profile = daemon.state()?.active_profile;
+            daemon.edit(Edit::SetBrightness {
+                profile,
+                brightness,
+            })
         }
         CliCommand::AutoSwitch { state } => {
             let enabled = state == "on";
-            print_response(send(&socket, &Request::SetAutoSwitch { enabled }).await?);
+            Daemon::connect()?.edit(Edit::SetAutoSwitch { enabled })
         }
-        CliCommand::Macro { operation } => match operation {
-            MacroOperation::List => print_response(send(&socket, &Request::ListMacros).await?),
-            MacroOperation::Get { name } => {
-                print_response(send(&socket, &Request::GetMacro { name }).await?)
+        CliCommand::Macro { operation } => {
+            let (config, _) = Daemon::connect()?.settings()?;
+            match operation {
+                MacroOperation::List => print_json(&config.macros.keys().collect::<Vec<_>>()),
+                MacroOperation::Get { name } => match config.macros.get(&name) {
+                    Some(found) => print_json(found),
+                    None => bail!(Refusal::NoSuchMacro { name }),
+                },
             }
-        },
-        CliCommand::Discover
-        | CliCommand::DiscoverKeys
-        | CliCommand::RestoreNormal
-        | CliCommand::Run { .. } => unreachable!(),
+        }
+    }
+}
+
+struct Daemon(Client);
+
+impl Daemon {
+    fn connect() -> Result<Self> {
+        let socket = tartarust_ipc::socket_path().context("finding the daemon's socket")?;
+        Ok(Self(Client::connect(&socket)?))
+    }
+
+    fn request(&mut self, request: &Request) -> Result<Vec<ServerMessage>> {
+        let outcome = self.0.request(request);
+        Ok(outcome.context("the daemon did not answer")??)
+    }
+
+    fn edit(&mut self, edit: Edit) -> Result<()> {
+        self.request(&Request::Edit(edit)).map(drop)
+    }
+
+    fn state(&mut self) -> Result<DaemonState> {
+        let messages = self.request(&Request::GetState)?;
+        messages
+            .into_iter()
+            .find_map(|message| match message {
+                ServerMessage::State(state) => Some(*state),
+                _ => None,
+            })
+            .context("the daemon did not send its state")
+    }
+
+    fn settings(&mut self) -> Result<(Config, DaemonState)> {
+        let state = self.state()?;
+        match &state.settings {
+            Settings::Loaded(config) => Ok((config.as_ref().clone(), state)),
+            Settings::Invalid { line, reason } => {
+                let place = line.map_or(String::new(), |line| format!(" in line {line}"));
+                bail!("the config file is broken{place}: {reason}")
+            }
+        }
+    }
+}
+
+fn print_json(value: &impl Serialize) -> Result<()> {
+    println!("{}", serde_json::to_string_pretty(value)?);
+    Ok(())
+}
+
+fn print_info() -> Result<()> {
+    let mut daemon = Daemon::connect()?;
+    let state = daemon.state()?;
+    let messages = daemon.request(&Request::GetKeyDelays)?;
+    let key_delays = messages.into_iter().find_map(|message| match message {
+        ServerMessage::KeyDelays(delays) => Some(delays),
+        _ => None,
+    });
+    let config_error = match &state.settings {
+        Settings::Loaded(_) => None,
+        Settings::Invalid { line, reason } => Some(json!({ "line": line, "reason": reason })),
+    };
+    let problems: Vec<String> = state.problems.iter().map(Problem::to_string).collect();
+    print_json(&json!({
+        "daemon": daemon.0.daemon_build,
+        "keypad": state.keypad,
+        "active_profile": state.active_profile,
+        "unsaved": state.unsaved,
+        "config_error": config_error,
+        "problems": problems,
+        "key_delays": key_delays,
+    }))
+}
+
+fn profile_command(operation: ProfileOperation) -> Result<()> {
+    match operation {
+        ProfileOperation::List => {
+            let (config, state) = Daemon::connect()?.settings()?;
+            let profiles: Vec<_> = config
+                .profiles
+                .values()
+                .map(|profile| json!({ "name": profile.name, "linked_app": profile.linked_app }))
+                .collect();
+            print_json(&json!({
+                "active": state.active_profile,
+                "default": config.default_profile,
+                "profiles": profiles,
+            }))
+        }
+        ProfileOperation::Switch { name: profile } => Daemon::connect()?
+            .request(&Request::SelectProfile { profile })
+            .map(drop),
+        ProfileOperation::Export { name, output } => export_profile(&name, output),
+        ProfileOperation::Save => Daemon::connect()?.request(&Request::Save).map(drop),
+        ProfileOperation::Import {
+            file,
+            rename,
+            force,
+            no_save,
+        } => import_profiles(&file, rename, force, no_save),
+    }
+}
+
+/// Without `--output`, stdout carries only the TOML so it can be piped.
+fn export_profile(name: &str, output: Option<PathBuf>) -> Result<()> {
+    let (config, _) = Daemon::connect()?.settings()?;
+    let exported = bundle::export(&config, name)?;
+    let toml = bundle::to_toml(&exported).map_err(anyhow::Error::msg)?;
+    match output {
+        Some(path) if path != Path::new("-") => {
+            std::fs::write(&path, &toml).with_context(|| format!("writing {}", path.display()))?;
+            println!(
+                "exported profile `{name}` ({} macro(s)) to {}",
+                exported.macros.len(),
+                path.display()
+            );
+        }
+        _ => print!("{toml}"),
     }
     Ok(())
 }
 
-/// Without `--output`, stdout carries only the TOML so it can be piped.
-async fn export_profile(socket: &Path, name: String, output: Option<PathBuf>) -> Result<()> {
-    match send(socket, &Request::ExportProfile { name: name.clone() }).await? {
-        Response::ProfileExport(bundle) => {
-            let toml = tartarust_ipc::bundle::to_toml(&bundle).map_err(anyhow::Error::msg)?;
-            match output {
-                Some(path) if path != Path::new("-") => {
-                    std::fs::write(&path, &toml)
-                        .with_context(|| format!("writing {}", path.display()))?;
-                    println!(
-                        "exported profile `{name}` ({} macro(s)) to {}",
-                        bundle.macros.len(),
-                        path.display()
-                    );
-                }
-                _ => print!("{toml}"),
-            }
-            Ok(())
-        }
-        Response::Error { message } => {
-            eprintln!("error: {message}");
-            std::process::exit(1);
-        }
-        other => bail!("unexpected daemon reply: {other:?} — daemon/CLI version mismatch?"),
-    }
-}
-
-async fn import_profiles(
-    socket: &Path,
-    file: &Path,
-    rename: Option<String>,
-    force: bool,
-    no_save: bool,
-) -> Result<()> {
+fn import_profiles(file: &Path, rename: Option<String>, force: bool, no_save: bool) -> Result<()> {
     let text = if file == Path::new("-") {
         std::io::read_to_string(std::io::stdin()).context("reading stdin")?
     } else {
         std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?
     };
 
-    let entries = match tartarust_ipc::bundle::parse(&text).map_err(anyhow::Error::msg)? {
-        ImportSource::Bundle(bundle) => vec![(bundle.profile, bundle.macros)],
+    let entries = match bundle::parse(&text).map_err(anyhow::Error::msg)? {
+        ImportSource::Bundle(mut bundle) => {
+            if let Some(new_name) = rename {
+                bundle.profile.name = new_name;
+            }
+            vec![(bundle.profile, bundle.macros)]
+        }
         ImportSource::Config(entries) => {
             if rename.is_some() {
                 bail!("--rename only applies to single-profile export files");
@@ -289,59 +337,35 @@ async fn import_profiles(
         }
     };
 
-    // SaveProfile persists the whole live config, including session edits the user has not saved, so
-    // record whether there were any before importing.
-    let had_unsaved = match send(socket, &Request::GetStatus).await? {
-        Response::Status(status) => status.unsaved_changes,
-        Response::Error { message } => bail!("querying daemon status: {message}"),
-        other => bail!("unexpected daemon reply: {other:?} — daemon/CLI version mismatch?"),
-    };
+    // A save writes the whole live config, including edits that the user has not saved.
+    let mut daemon = Daemon::connect()?;
+    let had_unsaved = daemon.state()?.unsaved;
 
-    // A failure must not skip the save below: the profiles that did import are live but unsaved. So a
-    // transport error breaks out of the loop instead of returning with `?`.
+    // One refused profile does not keep the others out.
     let total = entries.len();
-    let mut imported = 0usize;
     let mut failures = Vec::new();
-    let mut remaining = entries.into_iter();
-    for (profile, macros) in remaining.by_ref() {
-        let shown = rename.clone().unwrap_or_else(|| profile.name.clone());
+    for (profile, macros) in entries {
+        let name = profile.name.clone();
         let macro_count = macros.len();
-        match send(
-            socket,
-            &Request::ImportProfile {
-                profile,
-                macros,
-                rename: rename.clone(),
-                overwrite: force,
-            },
-        )
-        .await
+        let import = Request::Edit(Edit::ImportProfile {
+            profile,
+            macros,
+            overwrite: force,
+        });
+        match daemon
+            .0
+            .request(&import)
+            .context("the daemon did not answer, so the imported profiles are not saved")?
         {
-            Ok(Response::Ack) => {
-                println!("imported profile `{shown}` ({macro_count} macro(s))");
-                imported += 1;
-            }
-            Ok(Response::Error { message }) => {
-                eprintln!("error: importing `{shown}`: {message}");
-                failures.push(shown);
-            }
-            Ok(other) => {
-                eprintln!(
-                    "error: importing `{shown}`: unexpected daemon reply: {other:?} — \
-                     daemon/CLI version mismatch?"
-                );
-                failures.push(shown);
-                break;
-            }
-            Err(error) => {
-                eprintln!("error: importing `{shown}`: {error:#}");
-                failures.push(shown);
-                break;
+            Ok(_) => println!("imported profile `{name}` ({macro_count} macro(s))"),
+            Err(refusal) => {
+                eprintln!("error: importing `{name}`: {refusal}");
+                failures.push(name);
             }
         }
     }
 
-    if imported > 0 {
+    if failures.len() < total {
         if no_save {
             println!(
                 "session-only (--no-save): `tartarust profile save` or the UI's Save keeps it"
@@ -353,34 +377,19 @@ async fn import_profiles(
                  or press Save in the UI."
             );
         } else {
-            match send(socket, &Request::SaveProfile { name: None }).await {
-                Ok(Response::Error { message }) => {
-                    bail!("import applied but saving the config failed: {message}")
-                }
-                Ok(_) => println!("saved to the daemon's config"),
-                Err(error) => bail!(
-                    "import applied but saving failed: {error:#} — the imported profile(s) are \
-                     live but unsaved"
-                ),
-            }
+            daemon
+                .request(&Request::Save)
+                .context("the imported profiles are live but not saved")?;
+            println!("saved to the daemon's config");
         }
     }
 
-    let unattempted: Vec<String> = remaining.map(|(profile, _)| profile.name).collect();
-    if !failures.is_empty() || !unattempted.is_empty() {
-        let mut message = format!(
+    if !failures.is_empty() {
+        bail!(
             "{} of {total} profile(s) failed to import: {}",
             failures.len(),
             failures.join(", ")
         );
-        if !unattempted.is_empty() {
-            message.push_str(&format!(
-                "; {} profile(s) not attempted after the error: {}",
-                unattempted.len(),
-                unattempted.join(", ")
-            ));
-        }
-        bail!(message);
     }
     Ok(())
 }
@@ -431,55 +440,6 @@ fn parse_color(text: &str) -> Result<Rgb> {
         channel_at(2).context("bad green")?,
         channel_at(4).context("bad blue")?,
     ))
-}
-
-fn print_response(response: Response) {
-    match response {
-        Response::Error { message } => {
-            eprintln!("error: {message}");
-            std::process::exit(1);
-        }
-        other => {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&other).unwrap_or_else(|_| format!("{other:?}"))
-            );
-        }
-    }
-}
-
-/// Generous because a degraded device can hold a reply for several seconds while the daemon retries
-/// hidraw ioctls.
-const SEND_TIMEOUT: Duration = Duration::from_secs(30);
-
-async fn send(socket: &Path, request: &Request) -> Result<Response> {
-    tokio::time::timeout(SEND_TIMEOUT, async {
-        let stream = UnixStream::connect(socket).await.with_context(|| {
-            format!(
-                "connecting to daemon at {} — is it running? (`tartarust run`)",
-                socket.display()
-            )
-        })?;
-
-        let (read_half, mut write_half) = stream.into_split();
-        let mut line = serde_json::to_string(request)?;
-        line.push('\n');
-        write_half.write_all(line.as_bytes()).await?;
-        write_half.flush().await?;
-
-        let mut reader = BufReader::new(read_half).lines();
-        match reader.next_line().await? {
-            Some(reply) => Ok(serde_json::from_str(&reply)?),
-            None => bail!("daemon closed the connection without replying"),
-        }
-    })
-    .await
-    .map_err(|_| {
-        anyhow!(
-            "daemon did not reply within {}s — is it wedged?",
-            SEND_TIMEOUT.as_secs()
-        )
-    })?
 }
 
 fn run_daemon(arguments: &[OsString]) -> Result<()> {

@@ -9,8 +9,8 @@ use std::io;
 use std::ops::ControlFlow;
 use std::os::fd::{AsFd, BorrowedFd};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, atomic::Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -21,14 +21,15 @@ use nix::poll::{PollFd, PollFlags, PollTimeout};
 use nix::sys::eventfd::{EfdFlags, EventFd};
 use nix::sys::time::TimeSpec;
 use nix::sys::timerfd::{ClockId, Expiration, TimerFd, TimerFlags, TimerSetTimeFlags};
+use tokio::sync::watch;
 
 use tartarust_hid::{AnalogReader, InputReport};
 use tartarust_protocol::device::DeviceMode;
 
-use crate::analog_source::{ActuationUpdate, Actuator, AnalogSnapshot};
+use crate::analog_source::{ActuationUpdate, Actuator};
 use crate::device::DeviceCommand;
 use crate::input::{DeviceNode, NKRO_INTERFACE};
-use crate::ipc_server::EngineMessage;
+use crate::ipc_server::{EngineMessage, Pressures};
 
 /// The kernel keeps this many unread pressure reports and drops the newer ones.
 const FULL_REPORT_QUEUE: usize = 63;
@@ -82,7 +83,8 @@ impl InputSender {
 pub struct PressureInput {
     pub reader: AnalogReader,
     pub actuator: Actuator,
-    pub snapshot: Arc<AnalogSnapshot>,
+    /// For clients that show it.
+    pub pressures: watch::Sender<Pressures>,
 }
 
 pub struct KeypadInput {
@@ -203,6 +205,7 @@ impl InputLoop {
         let sources = [&nodes[..], &[Source::Messages]].concat();
         while !self.try_grab()? {
             tracing::info!("a key is held; the keypad is taken over once it is released");
+            let _ = self.engine_sender.send(EngineMessage::KeyHeld);
             self.wait(&sources, PollTimeout::NONE)?;
             if self.read_messages(Instant::now()).is_break() {
                 return Ok(ControlFlow::Break(()));
@@ -212,9 +215,6 @@ impl InputLoop {
         // The desktop has already got these.
         self.discard_events(&nodes)?;
 
-        if let Some(pressure) = &self.pressure {
-            pressure.snapshot.active.store(true, Ordering::SeqCst);
-        }
         let _ = self.device_sender.send(DeviceCommand::Grabbed);
         Ok(ControlFlow::Continue(()))
     }
@@ -391,9 +391,8 @@ impl InputLoop {
                     "the keypad keeps leaving DRIVER mode; its grid now works without pressure"
                 );
                 self.release_pressure_keys(now);
-                if let Some(pressure) = self.pressure.take() {
-                    pressure.snapshot.active.store(false, Ordering::SeqCst);
-                }
+                self.pressure = None;
+                let _ = self.engine_sender.send(EngineMessage::PressureLost);
                 DeviceMode::Normal
             }
         };
@@ -410,7 +409,7 @@ impl InputLoop {
         while let Some(report) = pressure.reader.next_report()? {
             report_count += 1;
             if let InputReport::Pressure(frame) = report {
-                pressure.snapshot.store_frame(&frame);
+                pressure.pressures.send_replace(frame.pressures);
                 send_keys(
                     &self.engine_sender,
                     pressure.actuator.on_frame(&frame),
@@ -556,7 +555,7 @@ mod tests {
                 pressure: reader.map(|reader| PressureInput {
                     reader,
                     actuator: Actuator::from_config(&AnalogConfig::default()),
-                    snapshot: AnalogSnapshot::new(),
+                    pressures: watch::channel([0; _]).0,
                 }),
                 grab: |_| Ok(()),
             };
@@ -662,14 +661,6 @@ mod tests {
     fn giving_up_ends_analog_mode() {
         let (mut pressure, reader) = FakePressure::pair();
         let mut harness = Harness::new(Vec::new(), Some(reader));
-        let snapshot = harness
-            .input_loop
-            .pressure
-            .as_ref()
-            .unwrap()
-            .snapshot
-            .clone();
-        snapshot.active.store(true, Ordering::SeqCst);
         pressure.send(0, 0xFF);
         harness.input_loop.read_pressure(Instant::now()).unwrap();
 
@@ -689,11 +680,15 @@ mod tests {
             ]
             .map(DeviceCommand::SetMode)
         );
-        assert_eq!(
-            harness.sent_keys(),
-            [(KeyCode::KEY_1, 1), (KeyCode::KEY_1, 0)]
-        );
-        assert!(!snapshot.is_active());
+        let messages: Vec<EngineMessage> = harness.engine_receiver.try_iter().collect();
+        assert!(matches!(
+            messages[..],
+            [
+                EngineMessage::Input { value: 1, .. },
+                EngineMessage::Input { value: 0, .. },
+                EngineMessage::PressureLost
+            ]
+        ));
         assert!(harness.input_loop.pressure.is_none());
     }
 

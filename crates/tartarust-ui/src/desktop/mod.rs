@@ -16,10 +16,15 @@ const PRODUCT_NAME: &str = "tartarust";
 
 /// The headless harness sets this: a daemon started there would grab the real keypad.
 pub fn may_start_daemon() -> bool {
-    !is_switched_off("TARTARUST_UI_NO_AUTOSTART")
+    !is_set("TARTARUST_UI_NO_AUTOSTART")
 }
 
-fn is_switched_off(variable: &str) -> bool {
+/// The headless harness sets this to show every screen without a daemon.
+pub fn uses_sample_data() -> bool {
+    is_set("TARTARUST_UI_SAMPLE_DATA")
+}
+
+fn is_set(variable: &str) -> bool {
     std::env::var_os(variable).is_some_and(|value| value == "1")
 }
 

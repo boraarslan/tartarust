@@ -1,8 +1,6 @@
-use std::collections::HashMap;
-
 use gpui::prelude::*;
 use gpui::{App, Div, Rgba, Window, div, linear_color_stop, linear_gradient, relative};
-use tartarust_ipc::AnalogState;
+use tartarust_ipc::config::AnalogKey;
 
 use crate::elements::{InstrumentStyle, column, field_label, mono_note};
 use crate::keypad::Pressures;
@@ -12,30 +10,26 @@ use crate::theme::{palette, scaled};
 /// How much of the remaining distance a fill covers per frame.
 const GLIDE_FRACTION: f32 = 0.35;
 
-/// The pressures on screen, which glide towards the polled ones. The poll is much slower
-/// than the display, so showing its values directly would stutter.
+/// The pressures on screen, which glide towards the real ones. These arrive at another pace than
+/// the display draws, so showing them directly would stutter.
 #[derive(Default)]
 pub struct PressureAnimation {
-    /// By analog byte index.
-    levels: HashMap<u8, f32>,
+    /// Like in the pressure report. Empty while there is none.
+    levels: Vec<f32>,
 }
 
 impl PressureAnimation {
     /// Returns whether anything is still moving.
-    pub fn advance(&mut self, analog: Option<&AnalogState>) -> bool {
-        let Some(analog) = analog else {
-            self.levels.clear();
-            return false;
-        };
-        self.levels
-            .retain(|index, _| analog.keys.iter().any(|config| config.index == *index));
-
+    pub fn advance(&mut self, pressures: &[u8]) -> bool {
+        self.levels.truncate(pressures.len());
         let mut moving = false;
-        for config in &analog.keys {
-            let index = usize::from(config.index);
-            let polled = analog.pressures.get(index).copied().unwrap_or(0);
-            let target = f32::from(polled);
-            let level = self.levels.entry(config.index).or_insert(target);
+        for (index, &pressure) in pressures.iter().enumerate() {
+            let target = f32::from(pressure);
+            let Some(level) = self.levels.get_mut(index) else {
+                self.levels.push(target);
+                continue;
+            };
+
             let distance = target - *level;
             if distance.abs() < 1.0 {
                 *level = target;
@@ -48,16 +42,21 @@ impl PressureAnimation {
     }
 
     pub fn level(&self, index: u8) -> u8 {
-        self.levels
-            .get(&index)
-            .map_or(0, |level| level.round() as u8)
+        let level = self.levels.get(usize::from(index));
+        level.map_or(0, |level| level.round() as u8)
     }
 
-    pub fn for_keypad(&self, analog: Option<&AnalogState>) -> Pressures {
+    pub fn for_keypad<'app>(
+        &self,
+        analog_keys: impl Iterator<Item = (u8, &'app AnalogKey)>,
+    ) -> Pressures {
         let mut pressures = Pressures::default();
-        for config in analog.iter().flat_map(|analog| &analog.keys) {
-            if let Some(key_id) = KeyId::from_analog_name(&config.key_name) {
-                pressures.set(key_id, self.level(config.index));
+        if self.levels.is_empty() {
+            return pressures;
+        }
+        for (index, settings) in analog_keys {
+            if let Some(key_id) = KeyId::from_analog_name(&settings.key_name) {
+                pressures.set(key_id, self.level(index));
             }
         }
         pressures
@@ -108,35 +107,16 @@ impl RenderOnce for PressureMeter {
 
 #[cfg(test)]
 mod tests {
-    use tartarust_ipc::{AnalogKeyConfig, DEFAULT_ACTUATION_POINT, DEFAULT_RELEASE_POINT};
-
     use super::*;
-
-    fn analog_state(pressure: u8) -> AnalogState {
-        AnalogState {
-            analog_active: true,
-            pressures: vec![pressure],
-            keys: vec![AnalogKeyConfig {
-                index: 0,
-                key_name: "KEY_1".into(),
-                actuation_point: DEFAULT_ACTUATION_POINT,
-                release_point: DEFAULT_RELEASE_POINT,
-                second_actuation_point: None,
-                second_action: None,
-            }],
-        }
-    }
 
     #[test]
     fn a_level_glides_to_its_target_and_stops() {
         let mut animation = PressureAnimation::default();
-        assert!(!animation.advance(Some(&analog_state(0))));
-        assert!(animation.advance(Some(&analog_state(200))));
+        assert!(!animation.advance(&[0]));
+        assert!(animation.advance(&[200]));
         assert_eq!(animation.level(0), 70);
 
-        let frames = (0..100)
-            .take_while(|_| animation.advance(Some(&analog_state(200))))
-            .count();
+        let frames = (0..100).take_while(|_| animation.advance(&[200])).count();
         assert!(frames < 20, "still moving after {frames} frames");
         assert_eq!(animation.level(0), 200);
     }
@@ -144,8 +124,8 @@ mod tests {
     #[test]
     fn losing_the_daemon_clears_every_level() {
         let mut animation = PressureAnimation::default();
-        animation.advance(Some(&analog_state(200)));
-        animation.advance(None);
+        animation.advance(&[200]);
+        animation.advance(&[]);
         assert_eq!(animation.level(0), 0);
     }
 }

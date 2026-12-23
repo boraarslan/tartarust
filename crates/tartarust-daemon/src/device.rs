@@ -2,8 +2,7 @@ use std::ops::ControlFlow;
 use std::sync::mpsc::{Receiver, Sender};
 
 use tartarust_hid::{ControlNode, KeypadControl, Transport};
-use tartarust_ipc::DeviceInfo;
-use tartarust_ipc::model::{Effect, LightingState, Rgb, WaveDirection};
+use tartarust_ipc::model::{Effect, LightingState, Rgb};
 use tartarust_protocol::device::{self, DeviceMode};
 use tartarust_protocol::{RazerReport, lighting};
 
@@ -130,56 +129,41 @@ impl<Node: ControlNode> Owner<Node> {
     }
 }
 
-pub fn read_info<Node: ControlNode>(transport: &Transport<Node>) -> DeviceInfo {
-    // An unplugged device keeps its fd open, so `connected` has to come from a
-    // command that succeeds now.
+/// The firmware version and the serial number, as far as the keypad tells them.
+pub fn read_identity<Node: ControlNode>(
+    transport: &Transport<Node>,
+) -> (Option<String>, Option<String>) {
     let firmware = transport
         .command(&device::get_firmware_version())
-        .ok()
         .map(|response| device::parse_firmware_version(&response).to_string());
-    let connected = firmware.is_some();
     let serial = transport
         .command(&device::get_serial())
         .ok()
         .and_then(|response| device::parse_serial(&response).ok());
-
-    DeviceInfo {
-        firmware,
-        serial,
-        connected,
-    }
+    (firmware.ok(), serial)
 }
 
 fn effect_reports(effect: &Effect) -> Vec<RazerReport> {
     let report = match effect {
         Effect::None => lighting::effect_none(),
         Effect::Spectrum => lighting::effect_spectrum(),
-        Effect::Static { color } => lighting::effect_static(to_protocol_color(*color)),
-        Effect::Wave { direction } => lighting::effect_wave(to_protocol_direction(*direction)),
-        Effect::Reactive { speed, color } => {
-            lighting::effect_reactive(*speed, to_protocol_color(*color))
-        }
+        Effect::Static { color } => lighting::effect_static(*color),
+        Effect::Wave { direction } => lighting::effect_wave(*direction),
+        Effect::Reactive { speed, color } => lighting::effect_reactive(*speed, *color),
         Effect::Breathing { colors } => match colors.as_slice() {
             [] => lighting::effect_breathing_random(),
-            [color] => lighting::effect_breathing_single(to_protocol_color(*color)),
-            [first, second, ..] => lighting::effect_breathing_dual(
-                to_protocol_color(*first),
-                to_protocol_color(*second),
-            ),
+            [color] => lighting::effect_breathing_single(*color),
+            [first, second, ..] => lighting::effect_breathing_dual(*first, *second),
         },
         Effect::Starlight { speed, colors } => match colors.as_slice() {
             [] => lighting::effect_starlight_random(*speed),
-            [color] => lighting::effect_starlight_single(*speed, to_protocol_color(*color)),
-            [first, second, ..] => lighting::effect_starlight_dual(
-                *speed,
-                to_protocol_color(*first),
-                to_protocol_color(*second),
-            ),
+            [color] => lighting::effect_starlight_single(*speed, *color),
+            [first, second, ..] => lighting::effect_starlight_dual(*speed, *first, *second),
         },
         Effect::Custom { frame } => {
-            let mut colors = [lighting::Rgb::new(0, 0, 0); lighting::MATRIX_COLUMNS];
+            let mut colors = [Rgb::new(0, 0, 0); lighting::MATRIX_COLUMNS];
             for (column, color) in colors.iter_mut().zip(frame) {
-                *column = to_protocol_color(*color);
+                *column = *color;
             }
             let last_column = lighting::MATRIX_COLUMNS as u8 - 1;
             let upload = lighting::set_custom_frame(0, 0, last_column, &colors)
@@ -190,23 +174,13 @@ fn effect_reports(effect: &Effect) -> Vec<RazerReport> {
     vec![report]
 }
 
-fn to_protocol_color(color: Rgb) -> lighting::Rgb {
-    lighting::Rgb::new(color.red, color.green, color.blue)
-}
-
-fn to_protocol_direction(direction: WaveDirection) -> lighting::WaveDirection {
-    match direction {
-        WaveDirection::Left => lighting::WaveDirection::Left,
-        WaveDirection::Right => lighting::WaveDirection::Right,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::mpsc;
     use std::time::Duration;
     use tartarust_hid::fake::{Condition, FakeKeypad, Fault, SERIAL};
+    use tartarust_ipc::WaveDirection;
 
     #[test]
     fn every_effect_maps_to_a_report() {
@@ -318,7 +292,7 @@ mod tests {
     #[test]
     fn painted_colors_are_uploaded_and_then_shown() {
         let frame = vec![Rgb::new(1, 2, 3), Rgb::new(4, 5, 6)];
-        let mut colors = [lighting::Rgb::new(0, 0, 0); lighting::MATRIX_COLUMNS];
+        let mut colors = [Rgb::new(0, 0, 0); lighting::MATRIX_COLUMNS];
         colors[0] = lighting::Rgb::new(1, 2, 3);
         colors[1] = lighting::Rgb::new(4, 5, 6);
         assert_eq!(
@@ -352,8 +326,10 @@ mod tests {
             let keypad = FakeKeypad::new(Duration::ZERO);
             let transport = Transport::over(keypad.clone());
             let control = KeypadControl::open(transport, DeviceMode::Normal).unwrap();
+            let (firmware, serial) = read_identity(&control.transport);
             let attachment = Attachment {
-                device_info: read_info(&control.transport),
+                firmware,
+                serial,
                 commands: mpsc::channel().0,
                 analog: None,
             };
@@ -429,7 +405,8 @@ mod tests {
         let Ok(EngineMessage::Attached(attachment)) = harness.engine_receiver.try_recv() else {
             panic!("expected the keypad");
         };
-        assert_eq!(attachment.device_info.serial.as_deref(), Some(SERIAL));
+        assert_eq!(attachment.firmware.as_deref(), Some("v1.02"));
+        assert_eq!(attachment.serial.as_deref(), Some(SERIAL));
 
         drop(harness.owner);
         assert_eq!(harness.keypad.mode(), DeviceMode::Normal);

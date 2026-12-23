@@ -10,10 +10,10 @@ use tokio::process::Command;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::oneshot;
 
-use tartarust_ipc::Response;
+use tartarust_ipc::Problem;
 use tartarust_ipc::config::Config;
 
-use crate::ipc_server::EngineMessage;
+use crate::ipc_server::{EngineMessage, Reply};
 use crate::state;
 
 pub enum ServiceRequest {
@@ -21,7 +21,7 @@ pub enum ServiceRequest {
     /// on disk before the client does.
     Save {
         config: Box<Config>,
-        reply_sender: oneshot::Sender<Response>,
+        reply_sender: Reply,
     },
     LaunchProgram(Vec<String>),
     /// Answered when everything requested before it is done.
@@ -58,7 +58,12 @@ pub async fn run(
                     reply_sender,
                 });
             }
-            ServiceRequest::LaunchProgram(command_line) => launch_program(&command_line),
+            ServiceRequest::LaunchProgram(command_line) => {
+                let _ = engine_sender.send(match launch_program(&command_line) {
+                    Ok(()) => EngineMessage::ProgramStarted,
+                    Err(problem) => EngineMessage::Problem(problem),
+                });
+            }
             ServiceRequest::Finish(done_sender) => {
                 let _ = done_sender.send(());
             }
@@ -68,15 +73,15 @@ pub async fn run(
 
 /// Looked up here and not by `systemd-run`, whose exit code does not tell a missing program from one
 /// that failed.
-fn launch_program(command_line: &[String]) {
-    let Some((name, arguments)) = command_line.split_first() else {
-        tracing::warn!("launch_program with empty command");
-        return;
+fn launch_program(command_line: &[String]) -> Result<(), Problem> {
+    let (name, arguments) = match command_line.split_first() {
+        Some((name, arguments)) => (name.as_str(), arguments),
+        None => ("", &[][..]),
     };
     let search_path = std::env::var_os("PATH").unwrap_or_default();
     let Some(program) = find_program(name, &search_path) else {
         tracing::error!(%name, "cannot launch this program: it was not found");
-        return;
+        return Err(Problem::ProgramNotFound { name: name.into() });
     };
 
     tracing::info!(?command_line, "launching program");
@@ -91,8 +96,14 @@ fn launch_program(command_line: &[String]) {
             // An exited child stays a zombie until it is waited for.
             tokio::spawn(async move { child.wait().await });
         }
-        Err(error) => tracing::error!(%error, ?command_line, "failed to run systemd-run"),
+        Err(error) => {
+            tracing::error!(%error, ?command_line, "failed to run systemd-run");
+            return Err(Problem::ProgramNotFound {
+                name: "systemd-run".into(),
+            });
+        }
     }
+    Ok(())
 }
 
 /// In a scope of its own the program does not end with the daemon's service.

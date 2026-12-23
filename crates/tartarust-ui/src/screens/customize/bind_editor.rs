@@ -2,25 +2,25 @@ use gpui::prelude::*;
 use gpui::{AnyElement, Context, Div, FontWeight, SharedString, Stateful, div};
 use gpui_component::input::Input;
 
-use super::{BindKind, Customize, EditTarget, OpenPopup};
+use super::{BindKind, Customize, EditTarget, OpenPopup, launch_command};
 use crate::elements::{
     Button, ChoiceGrid, InstrumentStyle, PopupLayer, ViewCallback, caption, card, column, divider,
     empty_panel, field_value, floating, labeled_field, option_list, option_row, remove_button, row,
 };
 use crate::key_picker::{anchored_key_picker, key_trigger, picker_trigger};
-use crate::model::{BindAction, Layer, bind_label, key_label};
+use crate::model::{BindAction, KeyId, Layer, bind_label, key_label};
 use crate::theme::{palette, scaled};
 
 impl Customize {
     pub(super) fn inspector(&self, context: &Context<Self>) -> Div {
         match self.selected_target(context) {
             None => empty_panel("⌖").child("Select a key to edit its binding"),
-            Some(target) if !target.key_id.is_bindable() => wheel_notice(target),
-            Some(target) => self.bind_editor(target, context),
+            Some(target) if !target.key_id.is_bindable() => wheel_notice(target.key_id),
+            Some(target) => self.bind_editor(&target, context),
         }
     }
 
-    fn bind_editor(&self, target: EditTarget, context: &Context<Self>) -> Div {
+    fn bind_editor(&self, target: &EditTarget, context: &Context<Self>) -> Div {
         let state = self.store.read(context);
         let bind = state.bind_for(target.key_id, target.layer);
         let (other_layer, other_layer_label) = match target.layer {
@@ -41,7 +41,7 @@ impl Customize {
         );
 
         card()
-            .child(bind_summary(target, bind.as_ref()))
+            .child(bind_summary(target.key_id, bind.as_ref()))
             .child(labeled_field("Bind type", kinds))
             .child(labeled_field(
                 kind.value_label(),
@@ -89,9 +89,10 @@ impl Customize {
                 let names = self
                     .store
                     .read(context)
+                    .config
                     .macros
-                    .iter()
-                    .map(|listed| listed.name.clone())
+                    .keys()
+                    .cloned()
                     .collect();
                 NameChoice {
                     names,
@@ -111,9 +112,10 @@ impl Customize {
                 let names = self
                     .store
                     .read(context)
+                    .config
                     .profiles
-                    .iter()
-                    .map(|profile| profile.name.clone())
+                    .keys()
+                    .cloned()
                     .collect();
                 NameChoice {
                     names,
@@ -129,7 +131,12 @@ impl Customize {
                 .child(div().w_full().child(Input::new(&self.launch_input)))
                 .child(
                     explanation(
-                        "Space-separated: first token is the program, the rest are arguments.",
+                        match launch_command::parse(&self.launch_input.read(context).value()) {
+                            Some(_) => {
+                                "The program and its arguments. Quote an argument that contains spaces."
+                            }
+                            None => "A quote is not closed, so the command is not saved.",
+                        },
                     )
                     .mt(scaled(7.)),
                 )
@@ -252,13 +259,13 @@ impl NameChoice<'_> {
     }
 }
 
-fn wheel_notice(target: EditTarget) -> Div {
+fn wheel_notice(key_id: KeyId) -> Div {
     card()
         .child(
             row()
                 .justify_between()
                 .child(caption("Binding"))
-                .child(caption(target.key_id.legend()).text_color(palette::rust())),
+                .child(caption(key_id.legend()).text_color(palette::rust())),
         )
         .child(
             empty_panel("⟳")
@@ -271,7 +278,7 @@ fn explanation(text: &'static str) -> Div {
     field_value(text, palette::mute())
 }
 
-fn bind_summary(target: EditTarget, bind: Option<&BindAction>) -> Div {
+fn bind_summary(key_id: KeyId, bind: Option<&BindAction>) -> Div {
     row()
         .flex_wrap()
         .gap(scaled(10.))
@@ -280,7 +287,7 @@ fn bind_summary(target: EditTarget, bind: Option<&BindAction>) -> Div {
                 .padded(12., 4.)
                 .text_scaled(15.)
                 .font_weight(FontWeight::BOLD)
-                .child(target.key_id.legend()),
+                .child(key_id.legend()),
         )
         .child(
             div()

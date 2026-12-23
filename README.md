@@ -38,14 +38,19 @@ A Cargo workspace; core is cleanly split from UI.
 |---|---|
 | `tartarust-protocol` | The 90-byte Razer HID report (`deku`) + typed command set (device info, lighting). No I/O. `#![forbid(unsafe_code)]`. |
 | `tartarust-hid` | `hidraw` transport — `SET`/`GET` feature reports with the busy/EPIPE retry handshake. |
-| `tartarust-ipc` | The frozen daemon↔client wire schema (serde / newline-delimited JSON) + shared domain types. |
+| `tartarust-ipc` | The daemon↔client messages (newline-delimited JSON), the config types, and the client that the CLI and the UI share. |
 | `tartarust-daemon` | The background service: **sole device owner**. Runs the `evdev`→`uinput` remap engine and serves the IPC socket. |
 | `tartarust-cli` | `tartarust` — scriptable client + diagnostics. |
 | `tartarust-ui` | The GPUI desktop app — a thin IPC client. |
 
 Exactly one process (the daemon) holds the device; the UI and CLI never touch it
 directly. The daemon exposes its state over a Unix socket at
-`$XDG_RUNTIME_DIR/tartarust.sock`.
+`$XDG_RUNTIME_DIR/tartarust.sock`. A client says which version of the protocol it
+speaks, subscribes, and then gets the whole state after every change.
+
+If the config file is broken, the daemon still runs, but it leaves the keypad and the
+file alone. The UI and `tartarust info` show the line. Repair the file and run
+`tartarust service restart`.
 
 ## Build
 
@@ -88,8 +93,7 @@ The installed `tartarust-ui` integrates itself with the desktop on launch:
   (refreshed automatically if the binary moves). To (re)install explicitly
   without opening a window: `tartarust-ui install-desktop`.
 - **Daemon start** — if no daemon answers on the control socket, the UI asks
-  systemd to start the service. If that fails, the UI stays in its offline mode
-  and the menu at the bottom left says why.
+  systemd to start the service. If that fails, the menu at the bottom left says why.
 
 Opt-outs (set to `1`): `TARTARUST_UI_NO_DESKTOP_INSTALL` skips the entry/icon
 install, `TARTARUST_UI_NO_AUTOSTART` skips the daemon start (the headless screenshot
@@ -113,7 +117,7 @@ nodes, in which case the daemon runs without the rule.
 ```sh
 # Inspect (safe — does not grab the device)
 tartarust discover            # list the Tartarus input nodes
-tartarust info                # firmware, serial, connection, key delays
+tartarust info                # daemon version, keypad, problems, key delays (JSON)
 
 # Map your physical keys -> evdev names (for building binds)
 tartarust discover-keys       # grabs the keypad; prints KEY_* per press; Ctrl-C

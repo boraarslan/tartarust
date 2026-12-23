@@ -7,21 +7,26 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use tokio::io::unix::AsyncFd;
+use tokio::sync::watch;
 use tokio::time::Instant;
 use udev::{EventType, MonitorBuilder, MonitorSocket};
 
 use tartarust_hid::{AnalogReader, ControlNode, HidError, HidrawNode, Transport};
+use tartarust_ipc::Problem;
 use tartarust_ipc::config::InputMode;
 
 use crate::input::{self, BOOT_INTERFACE, NKRO_INTERFACE};
-use crate::ipc_server::EngineMessage;
+use crate::ipc_server::{EngineMessage, Pressures};
 use crate::link::{Link, LinkEnd, LinkParts};
 
 /// How long the end of the daemon waits for the keypad.
 const STOP_DEADLINE: Duration = Duration::from_secs(2);
 
 /// Returns `None` as long as not every node of the keypad is there.
-pub fn find_keypad(mode: InputMode) -> Result<Option<LinkParts<HidrawNode>>> {
+pub fn find_keypad(
+    mode: InputMode,
+    pressures: &watch::Sender<Pressures>,
+) -> Result<Option<LinkParts<HidrawNode>>> {
     let nodes = input::find_keyboards()?;
     let is_complete = [BOOT_INTERFACE, NKRO_INTERFACE]
         .iter()
@@ -48,6 +53,7 @@ pub fn find_keypad(mode: InputMode) -> Result<Option<LinkParts<HidrawNode>>> {
         transport,
         nodes,
         reader,
+        pressures: pressures.clone(),
         grab: input::grab,
     }))
 }
@@ -113,6 +119,7 @@ where
     link: Option<(Link, Instant)>,
     retry_at: Option<Instant>,
     history: LinkHistory,
+    last_failure: Option<String>,
 }
 
 impl<Node, Find> Supervisor<Node, Find>
@@ -128,14 +135,13 @@ where
             link: None,
             retry_at: None,
             history: LinkHistory::default(),
+            last_failure: None,
         }
     }
 
     /// Start it only when the virtual keyboard exists, or keys are lost.
     pub async fn run(&mut self, mut hotplug: impl AsyncFnMut()) -> Infallible {
-        if let Err(error) = self.try_start() {
-            tracing::warn!("cannot use the keypad yet: {error:#}");
-        }
+        self.try_start_and_report();
         loop {
             let link_ended = async {
                 match &mut self.link {
@@ -152,11 +158,7 @@ where
 
             tokio::select! {
                 end = link_ended => self.on_link_end(end),
-                () = retry_is_due => {
-                    if let Err(error) = self.try_start() {
-                        tracing::warn!("cannot use the keypad yet: {error:#}");
-                    }
-                }
+                () = retry_is_due => self.try_start_and_report(),
                 () = hotplug() => {
                     if self.link.is_none() && let Err(error) = self.try_start() {
                         // Normal while the other nodes of the keypad are still being set up.
@@ -180,6 +182,25 @@ where
         }
     }
 
+    fn try_start_and_report(&mut self) {
+        let Err(error) = self.try_start() else {
+            self.last_failure = None;
+            return;
+        };
+        let reason = format!("{error:#}");
+        // It tries again every second, for hours if another program has the keypad.
+        if self.last_failure.as_ref() != Some(&reason) {
+            tracing::warn!("cannot use the keypad yet: {reason}");
+            self.report(reason.clone());
+        }
+        self.last_failure = Some(reason);
+    }
+
+    fn report(&self, reason: String) {
+        let problem = Problem::KeypadUnusable { reason };
+        let _ = self.engine_sender.send(EngineMessage::Problem(problem));
+    }
+
     fn try_start(&mut self) -> Result<()> {
         self.retry_at = None;
         let mode = match self.history.keeps_driver_mode() {
@@ -192,7 +213,10 @@ where
                 self.link = Some((link, Instant::now()));
                 Ok(())
             }
-            Ok(None) => Ok(()),
+            Ok(None) => {
+                let _ = self.engine_sender.send(EngineMessage::KeypadAbsent);
+                Ok(())
+            }
             Err(error) => {
                 self.retry_at = Some(Instant::now() + self.history.pause());
                 Err(error)
@@ -209,6 +233,10 @@ where
             .on_link_end(started_at.elapsed(), end.was_in_driver_mode);
         if let Err(error) = end.outcome {
             tracing::warn!("the keypad's link ended: {error:#}");
+            // The first time it is most likely an unplug.
+            if self.history.short_links > 1 {
+                self.report(format!("{error:#}"));
+            }
         }
         if kept_driver_mode && !self.history.keeps_driver_mode() {
             tracing::error!(
@@ -260,6 +288,7 @@ impl LinkHistory {
 pub async fn create_virtual_keyboard<Keyboard>(
     mut create: impl FnMut() -> io::Result<Keyboard>,
     mut hotplug: impl AsyncFnMut(),
+    engine_sender: &Sender<EngineMessage>,
 ) -> Keyboard {
     const RETRY_PAUSE: Duration = Duration::from_secs(10);
     let mut is_first_failure = true;
@@ -269,6 +298,9 @@ pub async fn create_virtual_keyboard<Keyboard>(
             Err(error) if is_first_failure => {
                 tracing::error!(%error, "cannot create the virtual keyboard; is the udev rule installed?");
                 is_first_failure = false;
+                let reason = error.to_string();
+                let problem = Problem::NoVirtualKeyboard { reason };
+                let _ = engine_sender.send(EngineMessage::Problem(problem));
             }
             Err(_) => {}
         }

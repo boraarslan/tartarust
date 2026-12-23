@@ -2,41 +2,41 @@
 //! ends, also by a panic, both end, and the supervisor may start a new link.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 
 use anyhow::{Context, Result, anyhow};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 
 use tartarust_hid::{AnalogReader, ControlNode, KeypadControl, Transport};
-use tartarust_ipc::DeviceInfo;
 use tartarust_protocol::device::DeviceMode;
 
-use crate::analog_source::{Actuator, AnalogSnapshot};
+use crate::analog_source::Actuator;
 use crate::device::{self, DeviceCommand, Owner};
 use crate::input::DeviceNode;
 use crate::input_thread::{InputSender, InputThread, KeypadInput, PressureInput, input_channel};
-use crate::ipc_server::EngineMessage;
+use crate::ipc_server::{EngineMessage, Pressures};
 
 pub struct LinkParts<Node: ControlNode> {
     pub transport: Transport<Node>,
     pub nodes: Vec<DeviceNode>,
     /// Given in analog mode.
     pub reader: Option<AnalogReader>,
+    pub pressures: watch::Sender<Pressures>,
     /// [`crate::input::grab`] outside of tests.
     pub grab: fn(&mut DeviceNode) -> Result<()>,
 }
 
 /// What the engine needs to work with a keypad that was taken over.
 pub struct Attachment {
-    pub device_info: DeviceInfo,
+    pub firmware: Option<String>,
+    pub serial: Option<String>,
     pub commands: Sender<DeviceCommand>,
     pub analog: Option<AnalogLink>,
 }
 
+/// The grid sends pressure.
 pub struct AnalogLink {
-    pub snapshot: Arc<AnalogSnapshot>,
     /// The input thread knows no actuation points until the engine sends them.
     pub input: InputSender,
 }
@@ -113,13 +113,11 @@ fn run<Node: ControlNode>(
         // The keypad may still be in DRIVER mode after a crash.
         let control = KeypadControl::open(parts.transport, DeviceMode::Normal)
             .context("taking control of the keypad")?;
-        let device_info = device::read_info(&control.transport);
+        let (firmware, serial) = device::read_identity(&control.transport);
 
         let (input_sender, messages) =
             input_channel().context("creating a wake-up descriptor for the input thread")?;
-        let snapshot = AnalogSnapshot::new();
         let analog = parts.reader.is_some().then(|| AnalogLink {
-            snapshot: snapshot.clone(),
             input: input_sender.clone(),
         });
         let mode = match analog {
@@ -131,7 +129,7 @@ fn run<Node: ControlNode>(
             pressure: parts.reader.map(|reader| PressureInput {
                 reader,
                 actuator: Actuator::default(),
-                snapshot,
+                pressures: parts.pressures,
             }),
             grab: parts.grab,
         };
@@ -143,7 +141,8 @@ fn run<Node: ControlNode>(
         );
 
         let attachment = Attachment {
-            device_info,
+            firmware,
+            serial,
             commands,
             analog,
         };

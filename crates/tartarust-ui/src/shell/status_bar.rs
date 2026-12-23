@@ -5,6 +5,7 @@ use super::{ChromeState, Shell, ShellMenu};
 use crate::elements::{
     Button, InstrumentStyle, ViewCallback, glyph_button, popup_panel, row, spacer, status_led,
 };
+use crate::model::Link;
 use crate::store;
 use crate::theme::{self, palette, scaled};
 
@@ -21,10 +22,13 @@ impl Shell {
                 shell.toggle_menu(ShellMenu::Daemon, context);
             }))
             .child(chrome.link_led())
-            .child(if chrome.offline {
-                "OFFLINE — MOCK DATA"
-            } else {
-                "DAEMON LIVE"
+            .child(match chrome.link {
+                Link::Connecting => "CONNECTING",
+                Link::Live => "DAEMON LIVE",
+                Link::BrokenConfig { .. } => "CONFIG BROKEN",
+                Link::Offline => "OFFLINE",
+                Link::OutdatedDaemon | Link::OutdatedClient => "VERSION MISMATCH",
+                Link::Sample => "SAMPLE DATA",
             });
 
         row()
@@ -38,8 +42,17 @@ impl Shell {
             .text_scaled(10.)
             .text_color(palette::dim())
             .child(daemon_status)
-            .when_some(chrome.active_profile_name(), |status_bar, name| {
+            .when_some(chrome.active_profile.as_ref(), |status_bar, name| {
                 status_bar.child(format!("PROFILE · {name}"))
+            })
+            .when_some(chrome.messages.first(), |status_bar, message| {
+                status_bar.child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(palette::amber())
+                        .child(message.clone()),
+                )
             })
             .child(spacer())
             .when(chrome.unsaved, |status_bar| {
@@ -56,12 +69,17 @@ impl Shell {
     }
 
     pub(super) fn daemon_menu(&self, chrome: &ChromeState, context: &Context<Self>) -> Div {
-        let version = match (&chrome.daemon_version, chrome.offline) {
-            (_, true) => "daemon not running".to_string(),
-            (Some(version), false) => format!("tartarust-daemon v{version}"),
-            (None, false) => "tartarust-daemon (version unknown)".to_string(),
+        let is_offline = chrome.link == Link::Offline;
+        let version = match (&chrome.link, &chrome.daemon_build) {
+            (Link::Live | Link::BrokenConfig { .. }, Some(build)) => {
+                format!("tartarust-daemon v{build}")
+            }
+            (Link::OutdatedDaemon | Link::OutdatedClient, _) => {
+                "tartarust-daemon (another version)".to_string()
+            }
+            _ => "daemon not running".to_string(),
         };
-        let restart_label = match (chrome.offline, chrome.unsaved) {
+        let restart_label = match (is_offline, chrome.unsaved) {
             (true, _) => "Start daemon",
             (false, true) => "Discard edits and restart",
             (false, false) => "Restart daemon",
@@ -77,21 +95,25 @@ impl Shell {
                 div()
                     .monospace()
                     .text_scaled(11.)
-                    .text_color(if chrome.offline {
+                    .text_color(if is_offline {
                         palette::dim()
                     } else {
                         palette::ink()
                     })
                     .child(version),
             )
-            .when_some(chrome.start_failure.clone(), |menu, failure| {
-                menu.child(
-                    div()
-                        .text_scaled(11.)
-                        .text_color(palette::amber())
-                        .child(failure),
-                )
-            })
+            .children(
+                chrome
+                    .start_failure
+                    .iter()
+                    .chain(&chrome.messages)
+                    .map(|message| {
+                        div()
+                            .text_scaled(11.)
+                            .text_color(palette::amber())
+                            .child(message.clone())
+                    }),
+            )
             .child(
                 Button::quiet("daemon-restart", restart_label)
                     .flex()

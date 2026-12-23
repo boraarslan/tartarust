@@ -1,20 +1,25 @@
 mod key_catalog;
 mod keys;
-mod mock;
 mod naming;
+mod sample;
+mod session;
 
-use std::collections::BTreeSet;
+use std::sync::Arc;
 
+use tartarust_ipc::client::RequestWriter;
+use tartarust_ipc::config::AnalogKey;
 pub use tartarust_ipc::model::{
-    BindAction, DeviceInfo, Effect, Layer, LightingState, MAX_MACRO_DELAY_MS, Macro, MacroStep,
-    Profile, Rgb, ThumbAxisMode, WaveDirection,
+    BindAction, Effect, Layer, LightingState, MAX_MACRO_DELAY_MS, Macro, MacroStep, Profile, Rgb,
+    ThumbAxisMode, WaveDirection,
 };
-pub use tartarust_ipc::{DaemonStatus, ProfileSummary};
+use tartarust_ipc::{Config, KeypadState, Problem, Refusal, ServerMessage};
 
 pub use key_catalog::{SearchEntry, key_label, search_index, title_case_key};
 pub use keys::{GRID_KEY_COUNT, GRID_ROWS, KeyId, ThumbDirection, WheelDirection};
-pub use mock::mock_state;
-pub use naming::{adjust_index_after_remove, unique_name};
+pub use naming::unique_name;
+use sample::sample_state;
+use session::Session;
+pub use session::{Link, Reply};
 
 pub fn bind_label(action: Option<&BindAction>) -> String {
     match action {
@@ -44,79 +49,83 @@ pub fn cap_function(key_id: KeyId, action: Option<&BindAction>) -> String {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
 pub struct AppState {
-    pub offline: bool,
+    pub link: Link,
+    pub connection: Option<Arc<RequestWriter>>,
     /// Why the daemon could not be started.
     pub start_failure: Option<String>,
-    pub status: Option<DaemonStatus>,
-    /// As old as the last full load, so `connected` does not follow a replug.
-    pub device: DeviceInfo,
+    /// Why the daemon did not do what it was asked for last.
+    pub refusal: Option<Refusal>,
+    session: Session,
 
-    pub profiles: Vec<ProfileSummary>,
-    pub active_profile: usize,
-    pub profile: Profile,
-    /// Macros listed by the daemon have no steps until their body is fetched.
-    pub macros: Vec<Macro>,
-    /// Names of the macros whose body is known, which tells a macro that is still
-    /// loading from an empty one.
-    pub macros_loaded: BTreeSet<String>,
+    // The daemon's state. The settings already contain the edits that it has not answered yet.
+    pub daemon_build: Option<String>,
+    pub keypad: KeypadState,
+    pub problems: Vec<Problem>,
+    pub active_profile: String,
+    pub config: Config,
+    pub unsaved: bool,
 
+    /// The profile on the screens. The keypad can use another one.
+    pub opened_profile: String,
     pub edit_layer: Layer,
     pub selected_key: Option<KeyId>,
-    pub selected_macro: usize,
-
-    /// Set while a profile switch is in flight. Binds must not be written then, since
-    /// they would go to the profile that is being left.
-    pub switching: bool,
-    /// Counts profile switches, so that one overtaken by a newer switch can tell.
-    pub switch_generation: u64,
-    pub unsaved: bool,
+    pub selected_macro: Option<String>,
 }
 
 impl AppState {
+    pub fn new() -> Self {
+        let config = Config::default_single();
+        Self {
+            link: Link::Connecting,
+            connection: None,
+            start_failure: None,
+            refusal: None,
+            session: Session::default(),
+            daemon_build: None,
+            keypad: KeypadState::default(),
+            problems: Vec::new(),
+            active_profile: config.default_profile.clone(),
+            opened_profile: config.default_profile.clone(),
+            config,
+            unsaved: false,
+            edit_layer: Layer::Base,
+            selected_key: None,
+            selected_macro: None,
+        }
+    }
+
+    pub fn sample() -> Self {
+        let mut state = Self::new();
+        state.receive(ServerMessage::State(Box::new(sample_state())));
+        state.link = Link::Sample;
+        state
+    }
+
+    pub fn profile(&self) -> &Profile {
+        &self.config.profiles[&self.opened_profile]
+    }
+
     pub fn bind_for(&self, key_id: KeyId, layer: Layer) -> Option<BindAction> {
-        self.profile.layer(layer).get(key_id.evdev_name()?).cloned()
-    }
-
-    /// Edits the current layer. Inputs without a key name are ignored.
-    pub fn set_bind(&mut self, key_id: KeyId, action: Option<BindAction>) {
-        let Some(key_name) = key_id.evdev_name() else {
-            return;
-        };
-        let binds = self.profile.layer_mut(self.edit_layer);
-        match action {
-            Some(action) => binds.insert(key_name.to_string(), action),
-            None => binds.remove(key_name),
-        };
-    }
-
-    pub fn has_profile_named(&self, name: &str) -> bool {
-        self.profiles.iter().any(|profile| profile.name == name)
-    }
-
-    pub fn default_profile_name(&self) -> Option<&str> {
-        self.status
-            .as_ref()
-            .map(|status| status.default_profile.as_str())
-    }
-
-    pub fn auto_switch(&self) -> bool {
-        self.status
-            .as_ref()
-            .is_some_and(|status| status.auto_switch)
+        self.profile()
+            .layer(layer)
+            .get(key_id.evdev_name()?)
+            .cloned()
     }
 
     pub fn open_macro(&self) -> Option<&Macro> {
-        self.macros.get(self.selected_macro)
+        let selected = self.selected_macro.as_ref();
+        selected
+            .and_then(|name| self.config.macros.get(name))
+            .or_else(|| self.config.macros.values().next())
     }
 
-    pub fn has_macro_named(&self, name: &str) -> bool {
-        self.macros.iter().any(|listed| listed.name == name)
-    }
-
-    /// Offline, every macro is local and therefore complete.
-    pub fn is_macro_loaded(&self, name: &str) -> bool {
-        self.offline || self.macros_loaded.contains(name)
+    /// Each with its position in the pressure report.
+    pub fn analog_keys(&self) -> impl Iterator<Item = (u8, &AnalogKey)> {
+        self.config
+            .analog
+            .keys
+            .iter()
+            .filter_map(|(index, key)| Some((index.parse().ok()?, key)))
     }
 }

@@ -3,7 +3,6 @@
 
 mod desktop;
 mod elements;
-mod ipc;
 mod key_picker;
 mod keypad;
 mod model;
@@ -18,6 +17,7 @@ use gpui::{
 use gpui_component::Root;
 use tracing_subscriber::EnvFilter;
 
+use crate::model::AppState;
 use crate::shell::Shell;
 use crate::theme::scaled;
 
@@ -41,8 +41,14 @@ pub fn run_app() {
         gpui_component::init(app_context);
         theme::init(app_context);
 
-        let store = app_context.new(|_| model::mock_state());
-        store::reload(store.clone(), app_context);
+        let uses_sample = desktop::uses_sample_data();
+        let store = app_context.new(|_| match uses_sample {
+            true => AppState::sample(),
+            false => AppState::new(),
+        });
+        if !uses_sample {
+            store::connect(&store, app_context);
+        }
 
         let bounds = Bounds::centered(None, size(scaled(1280.), scaled(800.)), app_context);
         app_context

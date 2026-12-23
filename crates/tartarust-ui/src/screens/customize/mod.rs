@@ -1,12 +1,13 @@
 mod bind_editor;
 mod bind_kind;
+mod launch_command;
 
 use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{App, Context, Div, Entity, FontWeight, Window, div};
 use gpui_component::input::{InputEvent, InputState};
-use tartarust_ipc::Request;
+use tartarust_ipc::Edit;
 
 use self::bind_kind::BindKind;
 use crate::elements::{
@@ -21,10 +22,18 @@ use crate::theme::{palette, scaled};
 
 const INSPECTOR_WIDTH: f32 = 345.0;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct EditTarget {
+    profile: String,
     key_id: KeyId,
     layer: Layer,
+}
+
+/// What `launch_input` was filled for.
+#[derive(PartialEq, Eq)]
+struct LaunchDraft {
+    target: EditTarget,
+    stored: Vec<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -39,8 +48,7 @@ pub struct Customize {
     picker: Entity<KeyPicker>,
     open_popup: Option<OpenPopup>,
     launch_input: Entity<InputState>,
-    /// The key whose command `launch_input` holds.
-    launch_target: Option<EditTarget>,
+    launch_draft: Option<LaunchDraft>,
     /// A kind that was chosen but has no value yet. `None` follows the stored bind.
     pending_kind: Option<BindKind>,
     target: Option<EditTarget>,
@@ -79,7 +87,7 @@ impl Customize {
             picker,
             open_popup: None,
             launch_input,
-            launch_target: None,
+            launch_draft: None,
             pending_kind: None,
             target: None,
         }
@@ -88,6 +96,7 @@ impl Customize {
     fn selected_target(&self, app_context: &App) -> Option<EditTarget> {
         let state = self.store.read(app_context);
         state.selected_key.map(|key_id| EditTarget {
+            profile: state.opened_profile.clone(),
             key_id,
             layer: state.edit_layer,
         })
@@ -114,29 +123,22 @@ impl Customize {
     fn commit_bind(&mut self, action: Option<BindAction>, context: &mut Context<Self>) {
         self.pending_kind = None;
         context.notify();
+        if let Some(target) = self.selected_target(context) {
+            self.set_bind(target, action, context);
+        }
+    }
 
-        let Some(target) = self.selected_target(context) else {
-            return;
-        };
+    fn set_bind(&self, target: EditTarget, action: Option<BindAction>, app_context: &mut App) {
         let Some(key_name) = target.key_id.evdev_name() else {
             return;
         };
-        if self.store.read(context).switching {
-            return;
-        }
-
-        let profile = self.store.update(context, |state, context| {
-            state.set_bind(target.key_id, action.clone());
-            context.notify();
-            state.profile.name.clone()
-        });
-        let request = Request::SetBind {
-            profile,
+        let edit = Edit::SetBind {
+            profile: target.profile,
             layer: target.layer,
             key_name: key_name.to_string(),
             action,
         };
-        store::submit(&self.store, request, context);
+        store::edit(&self.store, edit, app_context);
     }
 
     fn commit_chord(&mut self, keys: Vec<String>, context: &mut Context<Self>) {
@@ -144,21 +146,24 @@ impl Customize {
         self.commit_bind(action, context);
     }
 
-    /// The field's blur can arrive after another key was selected. The text then belongs
-    /// to the previous key and must not be written to the new one.
+    /// Writes to the key that the text was typed for, even if another one is selected by now.
     fn commit_launch_command(&mut self, context: &mut Context<Self>) {
-        if self.launch_target.is_none() || self.launch_target != self.selected_target(context) {
+        let Some(draft) = &self.launch_draft else {
+            return;
+        };
+        let text = self.launch_input.read(context).value();
+        let Some(command) = launch_command::parse(&text) else {
+            return;
+        };
+        if command == draft.stored {
             return;
         }
-        let command: Vec<String> = self
-            .launch_input
-            .read(context)
-            .value()
-            .split_whitespace()
-            .map(str::to_string)
-            .collect();
+
+        let target = draft.target.clone();
         let action = (!command.is_empty()).then_some(BindAction::LaunchProgram { command });
-        self.commit_bind(action, context);
+        self.set_bind(target, action, context);
+        self.pending_kind = None;
+        context.notify();
     }
 
     fn choose_kind(&mut self, kind: BindKind, current: BindKind, context: &mut Context<Self>) {
@@ -211,13 +216,13 @@ impl Customize {
     fn follow_selection(&mut self, window: &mut Window, context: &mut Context<Self>) {
         let selected = self.selected_target(context);
         if selected.is_some() && selected != self.target {
-            self.target = selected;
+            self.commit_launch_command(context);
+            self.target = selected.clone();
             self.pending_kind = None;
             self.open_popup = None;
-            self.launch_target = None;
         }
 
-        let bind = selected.and_then(|target| {
+        let bind = selected.as_ref().and_then(|target| {
             self.store
                 .read(context)
                 .bind_for(target.key_id, target.layer)
@@ -225,22 +230,24 @@ impl Customize {
         let kind = self
             .pending_kind
             .unwrap_or_else(|| BindKind::from_bind(bind.as_ref()));
-        let launch_target =
-            selected.filter(|target| kind == BindKind::Launch && target.key_id.is_bindable());
-        if launch_target != self.launch_target
-            && let Some(target) = launch_target
-        {
-            let text = match &bind {
-                Some(BindAction::LaunchProgram { command }) => command.join(" "),
-                _ => String::new(),
-            };
+        let stored = match bind {
+            Some(BindAction::LaunchProgram { command }) => command,
+            _ => Vec::new(),
+        };
+        let draft = selected
+            .filter(|target| kind == BindKind::Launch && target.key_id.is_bindable())
+            .map(|target| LaunchDraft { target, stored });
+        if draft == self.launch_draft {
+            return;
+        }
+
+        if let Some(draft) = &draft {
+            let text = launch_command::render(&draft.stored);
             self.launch_input.update(context, |input, context| {
                 input.set_value(text, window, context)
             });
-            self.launch_target = Some(target);
-        } else {
-            self.launch_target = launch_target;
         }
+        self.launch_draft = draft;
     }
 
     fn select_handler(&self) -> SelectHandler {
@@ -264,7 +271,6 @@ impl Customize {
         let store = self.store.clone();
         Rc::new(move |mode, _, app_context| {
             let profile = store.update(app_context, |state, context| {
-                state.profile.thumb_axis_mode = mode;
                 // Four-way mode hides the diagonal caps, a selected one included.
                 if mode == ThumbAxisMode::Four
                     && matches!(state.selected_key, Some(KeyId::Thumb(direction)) if direction.is_diagonal())
@@ -272,11 +278,11 @@ impl Customize {
                     state.selected_key = None;
                 }
                 context.notify();
-                state.profile.name.clone()
+                state.opened_profile.clone()
             });
-            store::submit(
+            store::edit(
                 &store,
-                Request::SetThumbAxisMode { profile, mode },
+                Edit::SetThumbAxisMode { profile, mode },
                 app_context,
             );
         })
@@ -298,9 +304,9 @@ impl Customize {
             .child(div().size(scaled(7.)).rounded_full().bg(lamp_color))
             .child(label);
 
-        let binds = state.profile.layer(layer).clone();
+        let binds = state.profile().layer(layer).clone();
         let keypad = Keypad::new(KeypadMode::Binds(binds), layer)
-            .thumb_axis_mode(state.profile.thumb_axis_mode)
+            .thumb_axis_mode(state.profile().thumb_axis_mode)
             .selected(state.selected_key.filter(|_| state.edit_layer == layer))
             .on_select(self.select_handler())
             .on_axis_mode(self.axis_mode_handler());

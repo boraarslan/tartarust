@@ -3,13 +3,9 @@ use std::time::Instant;
 
 use evdev::{InputEvent, KeyCode, KeyEvent};
 
-use tartarust_ipc::config::{AnalogKey, Config};
-use tartarust_ipc::model::{
-    BindAction, Layer, LightingState, Macro, MacroStep, Profile, ThumbAxisMode,
-};
-use tartarust_ipc::{
-    DaemonStatus, DeviceInfo, PROTOCOL_VERSION, ProfileList, ProfileSummary, Request, Response,
-};
+use tartarust_ipc::config::{AnalogConfig, Config, InputMode};
+use tartarust_ipc::model::{BindAction, Layer, LightingState, Macro, MacroStep, ThumbAxisMode};
+use tartarust_ipc::{DaemonState, Edit, KeypadPresence, KeypadState, Problem, Refusal, Settings};
 
 use crate::analog_source::ActuationUpdate;
 use crate::device::DeviceCommand;
@@ -42,6 +38,12 @@ fn key_event(code: KeyCode, down: bool) -> InputEvent {
 
 type HeldOutput = Vec<KeyCode>;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvalidSettings {
+    pub line: Option<usize>,
+    pub reason: String,
+}
+
 pub struct Engine {
     config: Config,
     /// Not `default_profile`, which is the profile at the start and is saved.
@@ -61,7 +63,10 @@ pub struct Engine {
     playbacks: Vec<Playback>,
     thumb_pad: ThumbPad,
 
-    device_info: DeviceInfo,
+    keypad: KeypadState,
+    problems: Vec<Problem>,
+    /// The config file is broken, and `config` is a stand-in.
+    pub invalid_settings: Option<InvalidSettings>,
     pub key_delays: KeyDelayHistogram,
 
     analog_link: Option<AnalogLink>,
@@ -89,34 +94,56 @@ impl Engine {
             output_refcount: HashMap::new(),
             playbacks: Vec::new(),
             thumb_pad: ThumbPad::default(),
-            device_info: DeviceInfo {
-                firmware: None,
-                serial: None,
-                connected: false,
-            },
+            keypad: KeypadState::default(),
+            problems: Vec::new(),
+            invalid_settings: None,
             key_delays: KeyDelayHistogram::default(),
             analog_link: None,
         }
     }
 
-    pub fn attach(&mut self, device_info: DeviceInfo, analog: Option<AnalogLink>) {
-        self.device_info = device_info;
+    pub fn attach(
+        &mut self,
+        firmware: Option<String>,
+        serial: Option<String>,
+        analog: Option<AnalogLink>,
+    ) {
+        self.keypad = KeypadState {
+            presence: KeypadPresence::Attached,
+            firmware,
+            serial,
+            has_pressure: false,
+        };
+        self.solve(|problem| matches!(problem, Problem::KeypadUnusable { .. }));
         self.analog_link = analog;
-        self.send_actuation_points();
+        self.send_actuation_points(None);
+    }
+
+    pub fn on_key_held(&mut self) {
+        self.keypad.presence = KeypadPresence::KeyHeld;
+    }
+
+    /// The grid sends normal keys from now on.
+    pub fn on_pressure_lost(&mut self) {
+        self.analog_link = None;
     }
 
     /// No key-up will arrive any more, so all keys go up.
     pub fn detach(&mut self) -> Frame {
-        self.device_info.connected = false;
+        self.keypad = KeypadState::default();
         self.analog_link = None;
         self.release_all()
     }
 
-    fn send_actuation_points(&self) {
+    /// Sends those that differ from `previous`.
+    fn send_actuation_points(&self, previous: Option<&AnalogConfig>) {
         let Some(link) = &self.analog_link else {
             return;
         };
         for (index_text, analog_key) in &self.config.analog.keys {
+            if previous.is_some_and(|previous| previous.keys.get(index_text) == Some(analog_key)) {
+                continue;
+            }
             if let Ok(index) = index_text.parse::<usize>() {
                 link.input.send(InputMessage::Actuation(ActuationUpdate {
                     index,
@@ -151,18 +178,16 @@ impl Engine {
         self.saved = written;
     }
 
-    pub fn is_dirty(&self) -> bool {
-        self.config != self.saved
-    }
-
-    pub fn active_lighting_command(&self) -> DeviceCommand {
-        let lighting = self
-            .config
+    fn active_lighting(&self) -> LightingState {
+        self.config
             .profiles
             .get(&self.active_profile)
             .map(|profile| profile.lighting.clone())
-            .unwrap_or_default();
-        DeviceCommand::ApplyLighting(lighting)
+            .unwrap_or_default()
+    }
+
+    pub fn active_lighting_command(&self) -> DeviceCommand {
+        DeviceCommand::ApplyLighting(self.active_lighting())
     }
 
     /// `now` is an argument so that tests can play macros without waiting.
@@ -424,618 +449,106 @@ impl Engine {
         }
     }
 
-    pub fn apply(
-        &mut self,
-        request: Request,
-        daemon_version: &str,
-    ) -> (Response, Vec<DeviceCommand>) {
-        match request {
-            Request::Ping => (Response::Pong, vec![]),
-            Request::GetStatus => (
-                Response::Status(DaemonStatus {
-                    protocol_version: PROTOCOL_VERSION,
-                    daemon_version: daemon_version.to_string(),
-                    device_connected: self.device_info.connected,
-                    active_profile: self.active_profile.clone(),
-                    default_profile: self.config.default_profile.clone(),
-                    auto_switch: self.config.auto_switch,
-                    unsaved_changes: self.is_dirty(),
-                }),
-                vec![],
-            ),
-            Request::GetDeviceInfo => (Response::DeviceInfo(self.device_info.clone()), vec![]),
-            Request::GetKeyDelays => (Response::KeyDelays(self.key_delays.summary()), vec![]),
-            Request::ListProfiles => {
-                let profiles = self
-                    .config
-                    .profiles
-                    .values()
-                    .map(|profile| ProfileSummary {
-                        name: profile.name.clone(),
-                        linked_app: profile.linked_app.clone(),
-                    })
-                    .collect();
-                (
-                    Response::Profiles(ProfileList {
-                        profiles,
-                        active: self.active_profile.clone(),
-                    }),
-                    vec![],
-                )
-            }
-            Request::GetProfile { name } => match self.config.profiles.get(&name) {
-                Some(profile) => (Response::Profile(profile.clone()), vec![]),
-                None => (error_response(format!("no such profile: {name}")), vec![]),
-            },
-            Request::CreateProfile { name } => self.create_profile(name),
-            Request::DuplicateProfile {
-                source_name,
-                new_name,
-            } => self.duplicate_profile(source_name, new_name),
-            Request::RenameProfile {
-                current_name,
-                new_name,
-            } => self.rename_profile(current_name, new_name),
-            Request::DeleteProfile { name } => self.delete_profile(name),
-            Request::SwitchProfile { name } => self.switch_profile(name),
-            Request::SetProfileLinkedApp { name, linked_app } => {
-                self.set_profile_linked_app(name, linked_app)
-            }
-            Request::SetDefaultProfile { name } => self.set_default_profile(name),
-            // The engine thread passes a save on before it gets here, and the IPC server
-            // ends the daemon once the client has its answer.
-            Request::SaveProfile { .. } | Request::Shutdown => (Response::Ack, vec![]),
-            Request::DiscardChanges => self.discard_changes(),
-            Request::SetThumbAxisMode { profile, mode } => self.set_thumb_axis_mode(profile, mode),
-            Request::ExportProfile { name } => self.export_profile(name),
-            Request::ImportProfile {
-                profile,
-                macros,
-                rename,
-                overwrite,
-            } => self.import_profile(profile, macros, rename, overwrite),
-            Request::SetBind {
-                profile,
-                layer,
-                key_name: bound_key_name,
-                action,
-            } => self.set_bind(profile, layer, bound_key_name, action),
-            Request::GetLighting { profile } => self.get_lighting(profile),
-            Request::SetLighting { profile, lighting } => self.set_lighting(profile, lighting),
-            Request::SetBrightness { level } => self.set_brightness(level),
-            Request::ListMacros => (
-                Response::Macros {
-                    names: self.config.macros.keys().cloned().collect(),
-                },
-                vec![],
-            ),
-            Request::GetMacro { name } => match self.config.macros.get(&name) {
-                Some(definition) => (Response::Macro(definition.clone()), vec![]),
-                None => (error_response(format!("no such macro: {name}")), vec![]),
-            },
-            Request::SaveMacro { r#macro } => match validate_macro(&r#macro) {
-                Err(message) => (error_response(message), vec![]),
-                Ok(()) => {
-                    self.config.macros.insert(r#macro.name.clone(), r#macro);
-                    (Response::Ack, vec![])
-                }
-            },
-            Request::DeleteMacro { name } => {
-                if self.config.macros.remove(&name).is_some() {
-                    (Response::Ack, vec![])
-                } else {
-                    (error_response(format!("no such macro: {name}")), vec![])
-                }
-            }
-            Request::SetAutoSwitch { enabled } => {
-                self.config.auto_switch = enabled;
-                (Response::Ack, vec![])
-            }
-            Request::GetAnalogState => (self.analog_state(), vec![]),
-            Request::SetActuation {
-                index,
-                actuation_point,
-                release_point,
-                second_actuation_point,
-                second_action,
-            } => self.set_actuation(
-                index,
-                actuation_point,
-                release_point,
-                second_actuation_point,
-                second_action,
-            ),
+    /// A refused edit changes nothing.
+    pub fn edit(&mut self, edit: Edit) -> Result<Vec<DeviceCommand>, Refusal> {
+        if self.invalid_settings.is_some() {
+            return Err(Refusal::SettingsInvalid);
         }
-    }
-
-    fn analog_state(&self) -> Response {
-        let (analog_active, pressures) = match self.analog_link.as_ref().map(|link| &link.snapshot)
-        {
-            Some(snapshot) if snapshot.is_active() => (true, snapshot.pressures()),
-            _ => (false, Vec::new()),
+        let edit = check_key_names(edit)?;
+        let active = self.active_profile.as_str();
+        let mut new_active_name = None;
+        let sets_light = match &edit {
+            Edit::DeleteProfile { name } if name == active => {
+                return Err(Refusal::ActiveProfile { name: name.clone() });
+            }
+            Edit::RenameProfile { name, new_name } if name == active => {
+                new_active_name = Some(new_name.clone());
+                false
+            }
+            Edit::SetEffect { profile, .. } | Edit::SetBrightness { profile, .. } => {
+                profile == active
+            }
+            Edit::ImportProfile { profile, .. } => profile.name == active,
+            _ => false,
         };
 
-        let keys = self
-            .config
-            .analog
-            .keys
-            .iter()
-            .filter_map(|(index_text, analog_key)| {
-                // Entries the actuator cannot fire are not reported, and clients
-                // may index `pressures` by the reported index.
-                let index = index_text.parse::<u8>().ok()?;
-                if (index as usize) >= tartarust_protocol::ANALOG_KEY_COUNT {
-                    return None;
-                }
-                Some(tartarust_ipc::AnalogKeyConfig {
-                    index,
-                    key_name: analog_key.key_name.clone(),
-                    actuation_point: analog_key.actuation_point,
-                    release_point: analog_key.release_point,
-                    second_actuation_point: analog_key.second_actuation_point,
-                    second_action: analog_key.second_action.clone(),
-                })
-            })
-            .collect();
+        let previous = self.config.clone();
+        self.config.apply(edit)?;
+        if let Some(name) = new_active_name {
+            self.active_profile = name;
+        }
+        self.send_actuation_points(Some(&previous.analog));
+        if !sets_light {
+            return Ok(Vec::new());
+        }
 
-        Response::AnalogState(tartarust_ipc::AnalogState {
-            analog_active,
-            pressures,
-            keys,
-        })
+        let lighting = self.active_lighting();
+        let command = match previous.profiles[&self.active_profile].lighting == lighting {
+            // Choosing the same light again is how a user repairs a keypad that shows another.
+            true => DeviceCommand::ApplyLighting(lighting),
+            false => DeviceCommand::UpdateLighting(lighting),
+        };
+        Ok(vec![command])
     }
 
-    fn set_actuation(
-        &mut self,
-        index: u8,
-        actuation_point: u8,
-        release_point: u8,
-        second_actuation_point: Option<u8>,
-        second_action: Option<String>,
-    ) -> (Response, Vec<DeviceCommand>) {
-        if (index as usize) >= tartarust_protocol::ANALOG_KEY_COUNT {
-            return (
-                error_response(format!(
-                    "analog index {index} out of range (0..{})",
-                    tartarust_protocol::ANALOG_KEY_COUNT
-                )),
-                vec![],
-            );
+    pub fn select_profile(&mut self, name: &str) -> Result<Vec<DeviceCommand>, Refusal> {
+        if self.invalid_settings.is_some() {
+            return Err(Refusal::SettingsInvalid);
         }
-
-        let primary_key_name = match self.config.analog.keys.get(&index.to_string()) {
-            Some(existing) => existing.key_name.clone(),
-            None => {
-                return (
-                    error_response(format!(
-                        "analog index {index} is not configured; map it in the config first"
-                    )),
-                    vec![],
-                );
-            }
-        };
-        if second_actuation_point.is_some() != second_action.is_some() {
-            return (
-                error_response(
-                    "second_actuation_point and second_action must be set together".into(),
-                ),
-                vec![],
-            );
+        if !self.config.profiles.contains_key(name) {
+            return Err(Refusal::NoSuchProfile { name: name.into() });
         }
-        if let Some(name) = &second_action
-            && parse_key(name).is_none()
-        {
-            return (
-                error_response(format!("unknown second_action key: {name}")),
-                vec![],
-            );
-        }
-
-        let new_key = AnalogKey {
-            key_name: primary_key_name,
-            actuation_point,
-            release_point,
-            second_actuation_point,
-            second_action,
-        };
-        self.config
-            .analog
-            .keys
-            .insert(index.to_string(), new_key.clone());
-        // The analog source releases any key this edit orphans, so the engine
-        // emits nothing.
-        if let Some(link) = &self.analog_link {
-            link.input.send(InputMessage::Actuation(ActuationUpdate {
-                index: index as usize,
-                settings: new_key,
-            }));
-        }
-        (Response::Ack, vec![])
+        Ok(self.activate_profile(name))
     }
 
-    fn discard_changes(&mut self) -> (Response, Vec<DeviceCommand>) {
-        self.config = self.saved.clone();
-        self.send_actuation_points();
-
+    /// Back to the last saved config.
+    pub fn discard(&mut self) -> Result<Vec<DeviceCommand>, Refusal> {
+        if self.invalid_settings.is_some() {
+            return Err(Refusal::SettingsInvalid);
+        }
+        let previous = std::mem::replace(&mut self.config, self.saved.clone());
+        self.send_actuation_points(Some(&previous.analog));
         if !self.config.profiles.contains_key(&self.active_profile) {
             self.active_profile = self.config.default_profile.clone();
         }
         // The keypad may still show a discarded colour.
-        (Response::Ack, vec![self.active_lighting_command()])
+        Ok(vec![self.active_lighting_command()])
     }
 
-    fn create_profile(&mut self, name: String) -> (Response, Vec<DeviceCommand>) {
-        if name.is_empty() {
-            return (
-                error_response("profile name must not be empty".into()),
-                vec![],
-            );
-        }
-        if self.config.profiles.contains_key(&name) {
-            return (
-                error_response(format!("profile already exists: {name}")),
-                vec![],
-            );
-        }
-        self.config
-            .profiles
-            .insert(name.clone(), Profile::new(name));
-        (Response::Ack, vec![])
-    }
-
-    fn duplicate_profile(
-        &mut self,
-        source_name: String,
-        new_name: String,
-    ) -> (Response, Vec<DeviceCommand>) {
-        if new_name.is_empty() {
-            return (
-                error_response("profile name must not be empty".into()),
-                vec![],
-            );
-        }
-        let Some(source_profile) = self.config.profiles.get(&source_name) else {
-            return (
-                error_response(format!("no such profile: {source_name}")),
-                vec![],
-            );
-        };
-        if self.config.profiles.contains_key(&new_name) {
-            return (
-                error_response(format!("profile already exists: {new_name}")),
-                vec![],
-            );
+    pub fn state(&self) -> DaemonState {
+        let has_pressure = self.analog_link.is_some();
+        let is_attached = self.keypad.presence == KeypadPresence::Attached;
+        let mut problems = self.problems.clone();
+        if self.config.input_mode == InputMode::Analog && is_attached && !has_pressure {
+            problems.push(Problem::NoPressure);
         }
 
-        let mut copy = source_profile.clone();
-        copy.name = new_name.clone();
-        // Two profiles linked to one app would make auto-switch ambiguous.
-        copy.linked_app = None;
-        self.config.profiles.insert(new_name, copy);
-        (Response::Ack, vec![])
-    }
-
-    fn export_profile(&self, name: String) -> (Response, Vec<DeviceCommand>) {
-        let Some(profile) = self.config.profiles.get(&name) else {
-            return (error_response(format!("no such profile: {name}")), vec![]);
-        };
-        let macros = tartarust_ipc::referenced_macro_names(profile)
-            .iter()
-            .filter_map(|macro_name| {
-                self.config
-                    .macros
-                    .get(macro_name)
-                    .cloned()
-                    .map(|mut bundled_macro| {
-                        bundled_macro.name = macro_name.clone();
-                        bundled_macro
-                    })
-            })
-            .collect();
-
-        let mut profile = profile.clone();
-        profile.name = name;
-        (
-            Response::ProfileExport(tartarust_ipc::ProfileExport::new(profile, macros)),
-            vec![],
-        )
-    }
-
-    /// Every rejection happens before any state changes.
-    fn import_profile(
-        &mut self,
-        mut profile: Profile,
-        macros: Vec<Macro>,
-        rename: Option<String>,
-        overwrite: bool,
-    ) -> (Response, Vec<DeviceCommand>) {
-        let target = rename.unwrap_or_else(|| profile.name.clone());
-        if target.is_empty() {
-            return (
-                error_response("imported profile has an empty name".into()),
-                vec![],
-            );
-        }
-
-        // Rejected even with `overwrite`, which would silently keep only the last one.
-        {
-            let mut seen: BTreeMap<&str, &Macro> = BTreeMap::new();
-            for bundled_macro in &macros {
-                if let Some(previous) = seen.insert(bundled_macro.name.as_str(), bundled_macro)
-                    && *previous != *bundled_macro
-                {
-                    return (
-                        error_response(format!(
-                            "bundle contains two macros named {} with different steps",
-                            bundled_macro.name
-                        )),
-                        vec![],
-                    );
-                }
-            }
-        }
-        for bundled_macro in &macros {
-            if let Err(message) = validate_macro(bundled_macro) {
-                return (error_response(message), vec![]);
-            }
-        }
-
-        if !overwrite {
-            if self.config.profiles.contains_key(&target) {
-                return (
-                    error_response(format!(
-                        "profile already exists: {target} (rename the import, or re-import with \
-                         overwrite — which also replaces any conflicting bundled macros)"
-                    )),
-                    vec![],
-                );
-            }
-            if let Some(conflict) = macros.iter().find(|bundled_macro| {
-                self.config
-                    .macros
-                    .get(&bundled_macro.name)
-                    .is_some_and(|existing| *existing != **bundled_macro)
-            }) {
-                return (
-                    error_response(format!(
-                        "macro already exists with different steps: {} (re-import with overwrite)",
-                        conflict.name
-                    )),
-                    vec![],
-                );
-            }
-        }
-
-        // evdev has aliases, so two spellings in one bundle can name the same key
-        // and one action would be silently dropped.
-        for layer in [Layer::Base, Layer::Hypershift] {
-            let mut canonical_binds = BTreeMap::new();
-            let mut spellings: BTreeMap<String, String> = BTreeMap::new();
-            for (bundled_key_name, action) in std::mem::take(profile.layer_mut(layer)) {
-                let Some(code) = parse_key(&bundled_key_name) else {
-                    return (
-                        error_response(format!("unknown key name in bundle: {bundled_key_name}")),
-                        vec![],
-                    );
-                };
-                let name = key_name(code);
-                if let Some(first_spelling) =
-                    spellings.insert(name.clone(), bundled_key_name.clone())
-                {
-                    return (
-                        error_response(format!(
-                            "bundle binds {first_spelling} and {bundled_key_name}, which are aliases of the same \
-                             physical key ({name})"
-                        )),
-                        vec![],
-                    );
-                }
-                canonical_binds.insert(name, action);
-            }
-            *profile.layer_mut(layer) = canonical_binds;
-        }
-
-        for bundled_macro in macros {
-            self.config
-                .macros
-                .insert(bundled_macro.name.clone(), bundled_macro);
-        }
-        if let Some(linked_app) = profile.linked_app.clone()
-            && self.config.profiles.values().any(|other| {
-                other.name != target && other.linked_app.as_deref() == Some(linked_app.as_str())
-            })
-        {
-            profile.linked_app = None;
-        }
-        profile.name = target.clone();
-        self.config.profiles.insert(target.clone(), profile);
-        if self.active_profile == target {
-            // `activate_profile` would no-op on the already active name.
-            return (Response::Ack, vec![self.active_lighting_command()]);
-        }
-        (Response::Ack, vec![])
-    }
-
-    fn rename_profile(
-        &mut self,
-        current_name: String,
-        new_name: String,
-    ) -> (Response, Vec<DeviceCommand>) {
-        if new_name.is_empty() {
-            return (
-                error_response("profile name must not be empty".into()),
-                vec![],
-            );
-        }
-        if !self.config.profiles.contains_key(&current_name) {
-            return (
-                error_response(format!("no such profile: {current_name}")),
-                vec![],
-            );
-        }
-        if self.config.profiles.contains_key(&new_name) {
-            return (
-                error_response(format!("profile already exists: {new_name}")),
-                vec![],
-            );
-        }
-
-        let mut profile = self
-            .config
-            .profiles
-            .remove(&current_name)
-            .expect("checked above");
-        profile.name = new_name.clone();
-        self.config.profiles.insert(new_name.clone(), profile);
-        if self.active_profile == current_name {
-            self.active_profile = new_name.clone();
-        }
-        if self.config.default_profile == current_name {
-            self.config.default_profile = new_name;
-        }
-        (Response::Ack, vec![])
-    }
-
-    fn delete_profile(&mut self, name: String) -> (Response, Vec<DeviceCommand>) {
-        if !self.config.profiles.contains_key(&name) {
-            return (error_response(format!("no such profile: {name}")), vec![]);
-        }
-        if self.active_profile == name {
-            return (
-                error_response("cannot delete the active profile".into()),
-                vec![],
-            );
-        }
-        if self.config.default_profile == name {
-            return (
-                error_response("cannot delete the startup (default) profile".into()),
-                vec![],
-            );
-        }
-        if self.config.profiles.len() == 1 {
-            return (
-                error_response("cannot delete the last profile".into()),
-                vec![],
-            );
-        }
-        self.config.profiles.remove(&name);
-        (Response::Ack, vec![])
-    }
-
-    fn switch_profile(&mut self, name: String) -> (Response, Vec<DeviceCommand>) {
-        if !self.config.profiles.contains_key(&name) {
-            return (error_response(format!("no such profile: {name}")), vec![]);
-        }
-        let device_commands = self.activate_profile(&name);
-        (Response::Ack, device_commands)
-    }
-
-    fn set_profile_linked_app(
-        &mut self,
-        name: String,
-        linked_app: Option<String>,
-    ) -> (Response, Vec<DeviceCommand>) {
-        let Some(profile) = self.config.profiles.get_mut(&name) else {
-            return (error_response(format!("no such profile: {name}")), vec![]);
-        };
-        profile.linked_app = linked_app;
-        (Response::Ack, vec![])
-    }
-
-    fn set_default_profile(&mut self, name: String) -> (Response, Vec<DeviceCommand>) {
-        if !self.config.profiles.contains_key(&name) {
-            return (error_response(format!("no such profile: {name}")), vec![]);
-        }
-        self.config.default_profile = name;
-        (Response::Ack, vec![])
-    }
-
-    fn set_thumb_axis_mode(
-        &mut self,
-        profile_name: String,
-        mode: ThumbAxisMode,
-    ) -> (Response, Vec<DeviceCommand>) {
-        let Some(profile) = self.config.profiles.get_mut(&profile_name) else {
-            return (
-                error_response(format!("no such profile: {profile_name}")),
-                vec![],
-            );
-        };
-        profile.thumb_axis_mode = mode;
-        (Response::Ack, vec![])
-    }
-
-    fn set_bind(
-        &mut self,
-        profile_name: String,
-        layer: Layer,
-        requested_key_name: String,
-        action: Option<BindAction>,
-    ) -> (Response, Vec<DeviceCommand>) {
-        let Some(code) = parse_key(&requested_key_name) else {
-            return (
-                error_response(format!("unknown key name: {requested_key_name}")),
-                vec![],
-            );
-        };
-        // Stored under the spelling `resolve` looks up, so that an alias still matches.
-        let canonical_name = key_name(code);
-        let Some(profile) = self.config.profiles.get_mut(&profile_name) else {
-            return (
-                error_response(format!("no such profile: {profile_name}")),
-                vec![],
-            );
-        };
-        match action {
-            Some(action) => {
-                profile.layer_mut(layer).insert(canonical_name, action);
-            }
-            None => {
-                profile.layer_mut(layer).remove(&canonical_name);
-            }
-        }
-        (Response::Ack, vec![])
-    }
-
-    fn get_lighting(&self, profile_name: Option<String>) -> (Response, Vec<DeviceCommand>) {
-        let name = profile_name.as_deref().unwrap_or(&self.active_profile);
-        match self.config.profiles.get(name) {
-            Some(profile) => (Response::Lighting(profile.lighting.clone()), vec![]),
-            None => (error_response(format!("no such profile: {name}")), vec![]),
+        DaemonState {
+            settings: match &self.invalid_settings {
+                Some(InvalidSettings { line, reason }) => Settings::Invalid {
+                    line: *line,
+                    reason: reason.clone(),
+                },
+                None => Settings::Loaded(Box::new(self.config.clone())),
+            },
+            unsaved: self.config != self.saved,
+            active_profile: self.active_profile.clone(),
+            keypad: KeypadState {
+                has_pressure,
+                ..self.keypad.clone()
+            },
+            problems,
         }
     }
 
-    fn set_lighting(
-        &mut self,
-        profile_name: Option<String>,
-        lighting: LightingState,
-    ) -> (Response, Vec<DeviceCommand>) {
-        let name = profile_name.unwrap_or_else(|| self.active_profile.clone());
-        let Some(profile) = self.config.profiles.get_mut(&name) else {
-            return (error_response(format!("no such profile: {name}")), vec![]);
-        };
-        let previous = std::mem::replace(&mut profile.lighting, lighting.clone());
-
-        let device_commands = if name != self.active_profile {
-            vec![]
-        } else if previous == lighting {
-            // Choosing the same colour again is how a user repairs a keypad that shows another.
-            vec![DeviceCommand::ApplyLighting(lighting)]
-        } else {
-            vec![DeviceCommand::UpdateLighting(lighting)]
-        };
-        (Response::Ack, device_commands)
+    /// Replaces an earlier problem of the same kind.
+    pub fn report(&mut self, problem: Problem) {
+        self.solve(|known| std::mem::discriminant(known) == std::mem::discriminant(&problem));
+        self.problems.push(problem);
     }
 
-    fn set_brightness(&mut self, level: u8) -> (Response, Vec<DeviceCommand>) {
-        let mut lighting = self
-            .config
-            .profiles
-            .get(&self.active_profile)
-            .map(|profile| profile.lighting.clone())
-            .unwrap_or_default();
-        lighting.brightness = level;
-        self.set_lighting(None, lighting)
+    pub fn solve(&mut self, is_solved: impl Fn(&Problem) -> bool) {
+        self.problems.retain(|problem| !is_solved(problem));
     }
 }
 
@@ -1054,30 +567,52 @@ pub(crate) fn parse_key(name: &str) -> Option<KeyCode> {
     name.parse::<KeyCode>().ok()
 }
 
-/// Playback drops unknown steps, so a mistyped `Release` would leave its key stuck
-/// on the virtual device.
-fn validate_macro(definition: &Macro) -> Result<(), String> {
-    if definition.name.is_empty() {
-        return Err("macro name must not be empty".into());
-    }
-    definition.validate()?;
-    for step in &definition.steps {
-        if let MacroStep::Press {
-            key_name: step_key_name,
-        }
-        | MacroStep::Release {
-            key_name: step_key_name,
-        } = step
-            && parse_key(step_key_name).is_none()
-        {
-            return Err(format!("unknown key name in macro step: {step_key_name}"));
-        }
-    }
-    Ok(())
-}
+/// Unknown keys are refused: playback skips unknown steps, so a mistyped release would leave its key
+/// down. Binds are stored under the name that a pressed key is looked up by, because evdev has aliases.
+fn check_key_names(mut edit: Edit) -> Result<Edit, Refusal> {
+    let canonical_name = |name: &str| match parse_key(name) {
+        Some(code) => Ok(key_name(code)),
+        None => Err(Refusal::UnknownKey { name: name.into() }),
+    };
+    let check_macro = |definition: &Macro| {
+        definition.steps.iter().try_for_each(|step| match step {
+            MacroStep::Press { key_name } | MacroStep::Release { key_name } => {
+                canonical_name(key_name).map(drop)
+            }
+            MacroStep::Delay { .. } => Ok(()),
+        })
+    };
 
-fn error_response(message: String) -> Response {
-    Response::Error { message }
+    match &mut edit {
+        Edit::SetBind { key_name, .. } => *key_name = canonical_name(key_name)?,
+        Edit::SetMacro { r#macro } => check_macro(r#macro)?,
+        Edit::SetActuation { keys } => {
+            for step in keys.iter().filter_map(|key| key.second_step.as_ref()) {
+                canonical_name(&step.key_name)?;
+            }
+        }
+        Edit::ImportProfile {
+            profile, macros, ..
+        } => {
+            macros.iter().try_for_each(check_macro)?;
+            for layer in [Layer::Base, Layer::Hypershift] {
+                // Two spellings of one key would silently drop one of the actions.
+                let mut spellings = BTreeMap::new();
+                for (spelling, action) in std::mem::take(profile.layer_mut(layer)) {
+                    let name = canonical_name(&spelling)?;
+                    if let Some(first) = spellings.insert(name.clone(), spelling.clone()) {
+                        return Err(Refusal::AmbiguousKey {
+                            first,
+                            second: spelling,
+                        });
+                    }
+                    profile.layer_mut(layer).insert(name, action);
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(edit)
 }
 
 #[cfg(test)]
@@ -1086,8 +621,7 @@ mod tests {
     use crate::input_thread::input_channel;
     use evdev::EventType;
     use std::collections::BTreeMap;
-    use tartarust_ipc::config::{AnalogConfig, InputMode};
-    use tartarust_ipc::model::{Effect, LightingState, MacroStep, Rgb};
+    use tartarust_ipc::{Actuation, Effect, Profile, Rgb, SecondStep};
 
     impl Engine {
         fn key(&mut self, code: KeyCode, value: i32) -> Outcome {
@@ -1329,31 +863,6 @@ mod tests {
     }
 
     #[test]
-    fn switch_profile_mid_hold_releases_old_layer_action() {
-        let mut first_profile = Profile::new("p1");
-        first_profile
-            .base
-            .insert("KEY_A".into(), key_action(&["KEY_1"]));
-        let mut second_profile = Profile::new("p2");
-        second_profile
-            .base
-            .insert("KEY_A".into(), key_action(&["KEY_2"]));
-        let mut engine = Engine::new(config_with("p1", vec![first_profile, second_profile]));
-
-        assert_eq!(
-            emitted_keys(&engine.key(KeyCode::KEY_A, 1)),
-            vec![(KeyCode::KEY_1.0, 1)]
-        );
-        let (response, _) = engine.apply(Request::SwitchProfile { name: "p2".into() }, "test");
-        assert_eq!(response, Response::Ack);
-        assert_eq!(engine.active_profile(), "p2");
-        assert_eq!(
-            emitted_keys(&engine.key(KeyCode::KEY_A, 0)),
-            vec![(KeyCode::KEY_1.0, 0)]
-        );
-    }
-
-    #[test]
     fn bound_switch_profile_emits_lighting_command() {
         let mut first_profile = Profile::new("p1");
         first_profile.base.insert(
@@ -1441,12 +950,7 @@ mod tests {
                 ),
             ],
         );
-        engine.apply(
-            Request::CreateProfile {
-                name: "other".into(),
-            },
-            "t",
-        );
+        engine.edit(create("other")).unwrap();
         let start = Instant::now();
         engine.handle_key(KeyCode::KEY_UP, 1, start);
         assert_eq!(engine.active_profile(), "default");
@@ -1457,457 +961,8 @@ mod tests {
         assert_eq!(engine.next_deadline(), None);
     }
 
-    #[test]
-    fn set_thumb_axis_mode_persists_and_is_live() {
-        let mut engine = thumb_engine(ThumbAxisMode::Eight, vec![]);
-        assert_eq!(
-            engine.active_profile_thumb_axis_mode(),
-            ThumbAxisMode::Eight
-        );
-        let (response, _) = engine.apply(
-            Request::SetThumbAxisMode {
-                profile: "default".into(),
-                mode: ThumbAxisMode::Four,
-            },
-            "t",
-        );
-        assert_eq!(response, Response::Ack);
-        assert_eq!(engine.active_profile_thumb_axis_mode(), ThumbAxisMode::Four);
-        assert_eq!(
-            engine.config_snapshot().profiles["default"].thumb_axis_mode,
-            ThumbAxisMode::Four
-        );
-    }
-
-    #[test]
-    fn set_profile_linked_app_sets_and_clears() {
-        let mut engine = single_profile_engine();
-        engine.apply(Request::CreateProfile { name: "fps".into() }, "t");
-        let (response, _) = engine.apply(
-            Request::SetProfileLinkedApp {
-                name: "fps".into(),
-                linked_app: Some("game".into()),
-            },
-            "t",
-        );
-        assert_eq!(response, Response::Ack);
-        assert_eq!(engine.profile_for_app("game"), Some("fps".to_string()));
-        let (unlink_response, _) = engine.apply(
-            Request::SetProfileLinkedApp {
-                name: "fps".into(),
-                linked_app: None,
-            },
-            "t",
-        );
-        assert_eq!(unlink_response, Response::Ack);
-        assert_eq!(engine.profile_for_app("game"), None);
-        assert!(matches!(
-            engine
-                .apply(
-                    Request::SetProfileLinkedApp {
-                        name: "ghost".into(),
-                        linked_app: None,
-                    },
-                    "t",
-                )
-                .0,
-            Response::Error { .. }
-        ));
-    }
-
-    #[test]
-    fn set_default_profile_validates_and_persists() {
-        let mut engine = single_profile_engine();
-        engine.apply(Request::CreateProfile { name: "fps".into() }, "t");
-        let (response, _) = engine.apply(Request::SetDefaultProfile { name: "fps".into() }, "t");
-        assert_eq!(response, Response::Ack);
-        assert_eq!(
-            engine.active_profile(),
-            "default",
-            "default change must not switch live"
-        );
-        assert_eq!(engine.config_snapshot().default_profile, "fps");
-        assert!(matches!(
-            engine
-                .apply(
-                    Request::SetDefaultProfile {
-                        name: "ghost".into()
-                    },
-                    "t"
-                )
-                .0,
-            Response::Error { .. }
-        ));
-    }
-
     fn single_profile_engine() -> Engine {
         Engine::new(config_with("default", vec![Profile::new("default")]))
-    }
-
-    #[test]
-    fn create_rename_delete_profile() {
-        let mut engine = single_profile_engine();
-        assert_eq!(
-            engine
-                .apply(Request::CreateProfile { name: "fps".into() }, "t")
-                .0,
-            Response::Ack
-        );
-        assert!(matches!(
-            engine
-                .apply(Request::CreateProfile { name: "fps".into() }, "t")
-                .0,
-            Response::Error { .. }
-        ));
-        assert_eq!(
-            engine
-                .apply(
-                    Request::RenameProfile {
-                        current_name: "fps".into(),
-                        new_name: "shooter".into()
-                    },
-                    "t"
-                )
-                .0,
-            Response::Ack
-        );
-        assert_eq!(
-            engine
-                .apply(
-                    Request::DeleteProfile {
-                        name: "shooter".into()
-                    },
-                    "t"
-                )
-                .0,
-            Response::Ack
-        );
-        assert!(matches!(
-            engine
-                .apply(
-                    Request::DeleteProfile {
-                        name: "default".into()
-                    },
-                    "t"
-                )
-                .0,
-            Response::Error { .. }
-        ));
-    }
-
-    #[test]
-    fn create_rename_duplicate_reject_empty_profile_names() {
-        let mut engine = single_profile_engine();
-        assert!(matches!(
-            engine
-                .apply(Request::CreateProfile { name: "".into() }, "t")
-                .0,
-            Response::Error { .. }
-        ));
-        assert!(matches!(
-            engine
-                .apply(
-                    Request::DuplicateProfile {
-                        source_name: "default".into(),
-                        new_name: "".into()
-                    },
-                    "t"
-                )
-                .0,
-            Response::Error { .. }
-        ));
-        assert!(matches!(
-            engine
-                .apply(
-                    Request::RenameProfile {
-                        current_name: "default".into(),
-                        new_name: "".into()
-                    },
-                    "t"
-                )
-                .0,
-            Response::Error { .. }
-        ));
-        assert!(
-            engine
-                .config_snapshot()
-                .profiles
-                .keys()
-                .all(|name| !name.is_empty())
-        );
-        assert_eq!(engine.active_profile(), "default");
-    }
-
-    #[test]
-    fn set_bind_validates_and_mutates() {
-        let mut engine = single_profile_engine();
-        let set_reply = engine.apply(
-            Request::SetBind {
-                profile: "default".into(),
-                layer: Layer::Base,
-                key_name: "KEY_A".into(),
-                action: Some(key_action(&["KEY_F1"])),
-            },
-            "t",
-        );
-        assert_eq!(set_reply.0, Response::Ack);
-        assert_eq!(
-            emitted_keys(&engine.key(KeyCode::KEY_A, 1)),
-            vec![(KeyCode::KEY_F1.0, 1)]
-        );
-        assert!(matches!(
-            engine
-                .apply(
-                    Request::SetBind {
-                        profile: "default".into(),
-                        layer: Layer::Base,
-                        key_name: "KEY_NOPE".into(),
-                        action: None,
-                    },
-                    "t",
-                )
-                .0,
-            Response::Error { .. }
-        ));
-    }
-
-    #[test]
-    fn set_bind_stores_canonical_key_name() {
-        let mut engine = single_profile_engine();
-        let requested_name = "KEY_A".to_string();
-        let canonical_name = key_name(KeyCode::KEY_A);
-        engine.apply(
-            Request::SetBind {
-                profile: "default".into(),
-                layer: Layer::Base,
-                key_name: requested_name,
-                action: Some(key_action(&["KEY_F1"])),
-            },
-            "t",
-        );
-        let profile = engine.config.profiles.get("default").unwrap();
-        assert!(
-            profile.base.contains_key(&canonical_name),
-            "bind must be stored under the canonical key name `{canonical_name}`"
-        );
-        assert_eq!(
-            emitted_keys(&engine.key(KeyCode::KEY_A, 1)),
-            vec![(KeyCode::KEY_F1.0, 1)]
-        );
-    }
-
-    #[test]
-    fn set_lighting_active_emits_device_command_inactive_does_not() {
-        let mut engine = single_profile_engine();
-        engine.apply(
-            Request::CreateProfile {
-                name: "other".into(),
-            },
-            "t",
-        );
-        let lighting = LightingState {
-            effect: Effect::None,
-            brightness: 200,
-        };
-
-        let (response, commands) = engine.apply(
-            Request::SetLighting {
-                profile: Some("default".into()),
-                lighting: lighting.clone(),
-            },
-            "t",
-        );
-        assert_eq!(response, Response::Ack);
-        assert_eq!(
-            commands,
-            vec![DeviceCommand::UpdateLighting(lighting.clone())]
-        );
-
-        let (_, commands) = engine.apply(
-            Request::SetLighting {
-                profile: Some("default".into()),
-                lighting: lighting.clone(),
-            },
-            "t",
-        );
-        assert_eq!(
-            commands,
-            vec![DeviceCommand::ApplyLighting(lighting.clone())],
-            "choosing the same lighting again writes all of it"
-        );
-
-        let (inactive_response, inactive_commands) = engine.apply(
-            Request::SetLighting {
-                profile: Some("other".into()),
-                lighting,
-            },
-            "t",
-        );
-        assert_eq!(inactive_response, Response::Ack);
-        assert!(inactive_commands.is_empty());
-    }
-
-    #[test]
-    fn set_brightness_emits_device_command_and_stores() {
-        let mut engine = single_profile_engine();
-        let (response, commands) = engine.apply(Request::SetBrightness { level: 42 }, "t");
-        assert_eq!(response, Response::Ack);
-        assert_eq!(
-            commands,
-            vec![DeviceCommand::UpdateLighting(LightingState {
-                brightness: 42,
-                ..LightingState::default()
-            })]
-        );
-
-        if let (Response::Lighting(lighting), _) =
-            engine.apply(Request::GetLighting { profile: None }, "t")
-        {
-            assert_eq!(lighting.brightness, 42);
-        } else {
-            panic!("expected lighting");
-        }
-    }
-
-    #[test]
-    fn macro_save_get_list_delete() {
-        let mut engine = single_profile_engine();
-        let saved_macro = Macro {
-            name: "m".into(),
-            steps: vec![MacroStep::Press {
-                key_name: "KEY_A".into(),
-            }],
-        };
-
-        assert_eq!(
-            engine
-                .apply(
-                    Request::SaveMacro {
-                        r#macro: saved_macro.clone()
-                    },
-                    "t"
-                )
-                .0,
-            Response::Ack
-        );
-        if let (Response::Macros { names }, _) = engine.apply(Request::ListMacros, "t") {
-            assert_eq!(names, vec!["m".to_string()]);
-        } else {
-            panic!("expected macros list");
-        }
-
-        assert_eq!(
-            engine.apply(Request::GetMacro { name: "m".into() }, "t").0,
-            Response::Macro(saved_macro)
-        );
-        assert!(matches!(
-            engine
-                .apply(
-                    Request::GetMacro {
-                        name: "nope".into()
-                    },
-                    "t"
-                )
-                .0,
-            Response::Error { .. }
-        ));
-
-        assert_eq!(
-            engine
-                .apply(Request::DeleteMacro { name: "m".into() }, "t")
-                .0,
-            Response::Ack
-        );
-        assert!(matches!(
-            engine
-                .apply(Request::DeleteMacro { name: "m".into() }, "t")
-                .0,
-            Response::Error { .. }
-        ));
-    }
-
-    #[test]
-    fn save_macro_rejects_bad_step_keys_and_empty_names() {
-        let mut engine = single_profile_engine();
-        let (response, _) = engine.apply(
-            Request::SaveMacro {
-                r#macro: Macro {
-                    name: "burst".into(),
-                    steps: vec![MacroStep::Press {
-                        key_name: "KEY_TPYO".into(),
-                    }],
-                },
-            },
-            "t",
-        );
-        let Response::Error { message } = response else {
-            panic!("a typo'd step key must reject the macro");
-        };
-        assert!(message.contains("KEY_TPYO"));
-        assert!(
-            !engine.config.macros.contains_key("burst"),
-            "nothing must be stored"
-        );
-
-        // TOML integers are i64, so an over-cap delay could never be saved.
-        assert!(matches!(
-            engine
-                .apply(
-                    Request::SaveMacro {
-                        r#macro: Macro {
-                            name: "stall".into(),
-                            steps: vec![MacroStep::Delay {
-                                milliseconds: tartarust_ipc::model::MAX_MACRO_DELAY_MS + 1,
-                            }],
-                        },
-                    },
-                    "t",
-                )
-                .0,
-            Response::Error { .. }
-        ));
-        assert!(
-            !engine.config.macros.contains_key("stall"),
-            "nothing must be stored"
-        );
-
-        assert!(matches!(
-            engine
-                .apply(
-                    Request::SaveMacro {
-                        r#macro: Macro {
-                            name: String::new(),
-                            steps: vec![],
-                        },
-                    },
-                    "t",
-                )
-                .0,
-            Response::Error { .. }
-        ));
-
-        assert_eq!(
-            engine
-                .apply(
-                    Request::SaveMacro {
-                        r#macro: Macro {
-                            name: "ok".into(),
-                            steps: vec![
-                                MacroStep::Delay { milliseconds: 5 },
-                                MacroStep::Press {
-                                    key_name: "KEY_A".into(),
-                                },
-                                MacroStep::Release {
-                                    key_name: "KEY_A".into(),
-                                },
-                            ],
-                        },
-                    },
-                    "t",
-                )
-                .0,
-            Response::Ack
-        );
     }
 
     fn auto_switch_engine(auto_switch: bool) -> Engine {
@@ -1941,7 +996,7 @@ mod tests {
     #[test]
     fn focusing_unlinked_app_does_not_revert() {
         let mut engine = auto_switch_engine(true);
-        engine.apply(Request::SwitchProfile { name: "fps".into() }, "t");
+        engine.select_profile("fps").unwrap();
         assert_eq!(engine.active_profile(), "fps");
         let commands = engine.on_focused_app("some-terminal");
         assert_eq!(engine.active_profile(), "fps", "must not revert to default");
@@ -1965,895 +1020,12 @@ mod tests {
     }
 
     #[test]
-    fn set_auto_switch_toggles_and_persists_in_snapshot() {
-        let mut engine = auto_switch_engine(true);
-        assert!(engine.auto_switch_enabled());
-        let (response, _) = engine.apply(Request::SetAutoSwitch { enabled: false }, "t");
-        assert_eq!(response, Response::Ack);
-        assert!(!engine.auto_switch_enabled());
-        assert!(!engine.config_snapshot().auto_switch);
-        assert!(engine.on_focused_app("game").is_empty());
-    }
-
-    #[test]
-    fn snapshot_keeps_configured_default_not_active() {
-        let mut engine = auto_switch_engine(true);
-        engine.on_focused_app("game");
-        assert_eq!(engine.active_profile(), "fps");
-        assert_eq!(
-            engine.config_snapshot().default_profile,
-            "default",
-            "auto-switch must not change the persisted startup profile"
-        );
-    }
-
-    #[test]
-    fn snapshot_preserves_input_mode_and_analog_through_mutation() {
-        let mut analog = AnalogConfig {
-            keys: BTreeMap::new(),
-        };
-        analog.keys.insert(
-            "5".to_string(),
-            AnalogKey {
-                key_name: "KEY_Q".into(),
-                actuation_point: 0x60,
-                release_point: 0x50,
-                second_actuation_point: Some(0xC0),
-                second_action: Some("KEY_LEFTSHIFT".into()),
-            },
-        );
-        let mut config = config_with("default", vec![Profile::new("default")]);
-        config.input_mode = InputMode::Analog;
-        config.analog = analog.clone();
-        let mut engine = Engine::new(config);
-
-        let (response, _) = engine.apply(
-            Request::SetBind {
-                profile: "default".into(),
-                layer: Layer::Base,
-                key_name: "KEY_A".into(),
-                action: Some(key_action(&["KEY_F1"])),
-            },
-            "t",
-        );
-        assert_eq!(response, Response::Ack);
-
-        let snapshot = engine.config_snapshot();
-        assert_eq!(snapshot.input_mode, InputMode::Analog);
-        assert_eq!(
-            snapshot.analog, analog,
-            "analog map must survive a mutating edit"
-        );
-    }
-
-    fn analog_engine() -> Engine {
-        let mut analog = AnalogConfig {
-            keys: BTreeMap::new(),
-        };
-        analog.keys.insert(
-            "5".to_string(),
-            AnalogKey {
-                key_name: "KEY_Q".into(),
-                actuation_point: 0x60,
-                release_point: 0x50,
-                second_actuation_point: None,
-                second_action: None,
-            },
-        );
-        let mut config = config_with("default", vec![Profile::new("default")]);
-        config.input_mode = InputMode::Analog;
-        config.analog = analog;
-        Engine::new(config)
-    }
-
-    #[test]
-    fn set_actuation_updates_config_and_persists() {
-        let mut engine = analog_engine();
-        let (response, commands) = engine.apply(
-            Request::SetActuation {
-                index: 5,
-                actuation_point: 0x40,
-                release_point: 0x30,
-                second_actuation_point: Some(0xC0),
-                second_action: Some("KEY_LEFTSHIFT".into()),
-            },
-            "t",
-        );
-        assert_eq!(response, Response::Ack);
-        assert!(commands.is_empty());
-        let analog_key = &engine.config_snapshot().analog.keys["5"];
-        assert_eq!(analog_key.actuation_point, 0x40);
-        assert_eq!(analog_key.release_point, 0x30);
-        assert_eq!(analog_key.second_actuation_point, Some(0xC0));
-        assert_eq!(analog_key.second_action.as_deref(), Some("KEY_LEFTSHIFT"));
-        assert_eq!(analog_key.key_name, "KEY_Q");
-    }
-
-    #[test]
-    fn set_actuation_rejects_unconfigured_index() {
-        let mut engine = analog_engine();
-        assert!(matches!(
-            engine
-                .apply(
-                    Request::SetActuation {
-                        index: 6,
-                        actuation_point: 0x60,
-                        release_point: 0x50,
-                        second_actuation_point: None,
-                        second_action: None,
-                    },
-                    "t",
-                )
-                .0,
-            Response::Error { .. }
-        ));
-    }
-
-    #[test]
-    fn set_actuation_rejects_out_of_range_index_and_bad_second() {
-        let mut engine = analog_engine();
-        assert!(matches!(
-            engine
-                .apply(
-                    Request::SetActuation {
-                        index: 99,
-                        actuation_point: 0x60,
-                        release_point: 0x50,
-                        second_actuation_point: None,
-                        second_action: None,
-                    },
-                    "t",
-                )
-                .0,
-            Response::Error { .. }
-        ));
-        assert!(matches!(
-            engine
-                .apply(
-                    Request::SetActuation {
-                        index: 5,
-                        actuation_point: 0x60,
-                        release_point: 0x50,
-                        second_actuation_point: Some(0xC0),
-                        second_action: None,
-                    },
-                    "t",
-                )
-                .0,
-            Response::Error { .. }
-        ));
-        assert!(matches!(
-            engine
-                .apply(
-                    Request::SetActuation {
-                        index: 5,
-                        actuation_point: 0x60,
-                        release_point: 0x50,
-                        second_actuation_point: Some(0xC0),
-                        second_action: Some("KEY_NOPE".into()),
-                    },
-                    "t",
-                )
-                .0,
-            Response::Error { .. }
-        ));
-    }
-
-    #[test]
-    fn get_analog_state_without_source_is_inactive_with_config() {
-        let mut engine = analog_engine();
-        let (response, _) = engine.apply(Request::GetAnalogState, "t");
-        let tartarust_ipc::Response::AnalogState(state) = response else {
-            panic!("expected AnalogState");
-        };
-        assert!(!state.analog_active);
-        assert!(state.pressures.is_empty());
-        assert_eq!(state.keys.len(), 1);
-        assert_eq!(state.keys[0].index, 5);
-        assert_eq!(state.keys[0].key_name, "KEY_Q");
-    }
-
-    #[test]
-    fn get_analog_state_skips_out_of_range_indices() {
-        let mut analog = AnalogConfig {
-            keys: BTreeMap::new(),
-        };
-        for (index, key_name) in [("5", "KEY_Q"), ("99", "KEY_X")] {
-            analog.keys.insert(
-                index.to_string(),
-                AnalogKey {
-                    key_name: key_name.into(),
-                    actuation_point: 0x60,
-                    release_point: 0x50,
-                    second_actuation_point: None,
-                    second_action: None,
-                },
-            );
-        }
-        let mut config = config_with("default", vec![Profile::new("default")]);
-        config.input_mode = InputMode::Analog;
-        config.analog = analog;
-        let mut engine = Engine::new(config);
-
-        let (response, _) = engine.apply(Request::GetAnalogState, "t");
-        let Response::AnalogState(state) = response else {
-            panic!("expected AnalogState");
-        };
-        assert_eq!(
-            state.keys.len(),
-            1,
-            "index 99 is out of range and must be dropped"
-        );
-        assert_eq!(state.keys[0].index, 5);
-    }
-
-    #[test]
-    fn get_analog_state_with_active_snapshot_reports_pressures() {
-        use crate::analog_source::AnalogSnapshot;
-        let mut engine = analog_engine();
-        let snapshot = AnalogSnapshot::new();
-        let (input, _input_receiver) = input_channel().unwrap();
-        let link = AnalogLink {
-            snapshot: snapshot.clone(),
-            input,
-        };
-        engine.attach(engine.device_info.clone(), Some(link));
-
-        let (response, _) = engine.apply(Request::GetAnalogState, "t");
-        if let tartarust_ipc::Response::AnalogState(state) = response {
-            assert!(!state.analog_active);
-            assert!(state.pressures.is_empty());
-        } else {
-            panic!("expected AnalogState");
-        }
-
-        snapshot.mark_active_for_test();
-        snapshot.store_frame_for_test(5, 0x7F);
-
-        let (response, _) = engine.apply(Request::GetAnalogState, "t");
-        let tartarust_ipc::Response::AnalogState(state) = response else {
-            panic!("expected AnalogState");
-        };
-        assert!(state.analog_active);
-        assert_eq!(state.pressures.len(), tartarust_protocol::ANALOG_KEY_COUNT);
-        assert_eq!(state.pressures[5], 0x7F);
-    }
-
-    #[test]
-    fn set_actuation_pushes_to_live_actuator_channel() {
-        use crate::analog_source::AnalogSnapshot;
-        let mut engine = analog_engine();
-        let snapshot = AnalogSnapshot::new();
-        let (input, input_receiver) = input_channel().unwrap();
-        engine.attach(
-            engine.device_info.clone(),
-            Some(AnalogLink { snapshot, input }),
-        );
-        let Ok(InputMessage::Actuation(update)) = input_receiver.messages.try_recv() else {
-            panic!("a new link gets the actuation points");
-        };
-        assert_eq!(update.settings.actuation_point, 0x60);
-
-        let (response, _) = engine.apply(
-            Request::SetActuation {
-                index: 5,
-                actuation_point: 0x40,
-                release_point: 0x30,
-                second_actuation_point: None,
-                second_action: None,
-            },
-            "t",
-        );
-        assert_eq!(response, Response::Ack);
-        let Ok(InputMessage::Actuation(update)) = input_receiver.messages.try_recv() else {
-            panic!("an update was sent");
-        };
-        assert_eq!(update.index, 5);
-        assert_eq!(update.settings.actuation_point, 0x40);
-        assert_eq!(update.settings.key_name, "KEY_Q");
-    }
-
-    #[test]
-    fn discard_restores_saved_config_and_reactivates() {
-        let mut engine = Engine::new(layered_config(vec![], vec![]));
-        let before = engine.config_snapshot();
-
-        let (response, _) = engine.apply(Request::SetBrightness { level: 7 }, "t");
-        assert_eq!(response, Response::Ack);
-        let (response, _) = engine.apply(
-            Request::CreateProfile {
-                name: "scratch".into(),
-            },
-            "t",
-        );
-        assert_eq!(response, Response::Ack);
-        let (response, _) = engine.apply(
-            Request::SwitchProfile {
-                name: "scratch".into(),
-            },
-            "t",
-        );
-        assert_eq!(response, Response::Ack);
-        assert!(engine.is_dirty(), "session edits must read as unsaved");
-
-        let (response, commands) = engine.apply(Request::DiscardChanges, "t");
-        assert_eq!(response, Response::Ack);
-        assert_eq!(commands, vec![engine.active_lighting_command()]);
-        assert!(!engine.is_dirty(), "a discarded session must read clean");
-        assert_eq!(
-            engine.config_snapshot(),
-            before,
-            "discard must restore the exact last-saved config"
-        );
-        let (response, _) = engine.apply(Request::GetStatus, "t");
-        let Response::Status(status) = response else {
-            panic!("expected Status");
-        };
-        assert_eq!(status.active_profile, status.default_profile);
-    }
-
-    #[test]
-    fn discard_restores_the_light_of_an_unchanged_profile() {
-        let mut engine = single_profile_engine();
-        let saved_lighting = engine.active_lighting_command();
-        engine.apply(Request::SetBrightness { level: 7 }, "t");
-
-        let (_, commands) = engine.apply(Request::DiscardChanges, "t");
-        assert_eq!(commands, vec![saved_lighting]);
-    }
-
-    #[test]
-    fn lost_input_releases_keys_and_reads_as_disconnected() {
-        let mut engine = single_profile_engine();
-        let device_info = DeviceInfo {
-            firmware: Some("v1.02".into()),
-            serial: None,
-            connected: true,
-        };
-        engine.attach(device_info, None);
-        engine.key(KeyCode::KEY_X, 1);
-
-        let released = engine.detach();
-        assert_eq!(frame_keys(&released), vec![(KeyCode::KEY_X.0, 0)]);
-        let (Response::Status(status), _) = engine.apply(Request::GetStatus, "t") else {
-            panic!("expected status");
-        };
-        assert!(!status.device_connected);
-    }
-
-    #[test]
     fn a_direction_held_when_the_keypad_was_lost_works_again() {
         let mut engine = single_profile_engine();
         engine.key(KeyCode::KEY_UP, 1);
         engine.detach();
         let press = engine.key(KeyCode::KEY_UP, 1);
         assert_eq!(emitted_keys(&press), vec![(KeyCode::KEY_UP.0, 1)]);
-    }
-
-    #[test]
-    fn unsaved_is_a_saved_config_diff_and_manual_revert_clears_it() {
-        let mut engine = Engine::new(layered_config(vec![], vec![]));
-        let bind = |action: Option<BindAction>| Request::SetBind {
-            profile: "default".into(),
-            layer: Layer::Base,
-            key_name: "KEY_A".into(),
-            action,
-        };
-
-        assert!(!engine.is_dirty());
-        let (Response::Status(status), _) = engine.apply(Request::GetStatus, "v") else {
-            panic!("expected status");
-        };
-        assert!(!status.unsaved_changes);
-
-        engine.apply(bind(Some(BindAction::Disable)), "v");
-        assert!(engine.is_dirty());
-        let (Response::Status(status), _) = engine.apply(Request::GetStatus, "v") else {
-            panic!("expected status");
-        };
-        assert!(status.unsaved_changes, "status must surface pending edits");
-
-        engine.apply(bind(None), "v");
-        assert!(
-            !engine.is_dirty(),
-            "a reverted edit must not read as unsaved"
-        );
-
-        engine.apply(bind(Some(BindAction::Disable)), "v");
-        let (response, commands) = engine.apply(Request::SaveProfile { name: None }, "v");
-        assert_eq!(response, Response::Ack);
-        assert!(commands.is_empty());
-        assert!(engine.is_dirty());
-
-        let written = engine.config_snapshot();
-        engine.apply(bind(None), "v");
-        engine.mark_saved(written.clone());
-        assert!(
-            engine.is_dirty(),
-            "an edit made while a save runs is not saved"
-        );
-
-        engine.apply(bind(Some(BindAction::Disable)), "v");
-        assert!(!engine.is_dirty());
-        assert_eq!(engine.config_snapshot(), written);
-    }
-
-    #[test]
-    fn duplicate_profile_deep_copies_but_not_the_app_link() {
-        let mut config = layered_config(vec![("KEY_A", BindAction::Disable)], vec![]);
-        let profile = config.profiles.get_mut("default").unwrap();
-        profile.linked_app = Some("game.exe".into());
-        profile.thumb_axis_mode = ThumbAxisMode::Four;
-        let mut engine = Engine::new(config);
-
-        let (response, commands) = engine.apply(
-            Request::DuplicateProfile {
-                source_name: "default".into(),
-                new_name: "copy".into(),
-            },
-            "v",
-        );
-        assert_eq!(response, Response::Ack);
-        assert!(commands.is_empty());
-
-        let (Response::Profile(copy), _) = engine.apply(
-            Request::GetProfile {
-                name: "copy".into(),
-            },
-            "v",
-        ) else {
-            panic!("expected the copied profile");
-        };
-        assert_eq!(copy.name, "copy");
-        assert_eq!(copy.base.get("KEY_A"), Some(&BindAction::Disable));
-        assert_eq!(copy.thumb_axis_mode, ThumbAxisMode::Four);
-        assert_eq!(copy.linked_app, None, "app link must not be copied");
-
-        let (Response::Profile(source_profile), _) = engine.apply(
-            Request::GetProfile {
-                name: "default".into(),
-            },
-            "v",
-        ) else {
-            panic!("expected the source profile");
-        };
-        assert_eq!(source_profile.linked_app.as_deref(), Some("game.exe"));
-
-        assert!(matches!(
-            engine
-                .apply(
-                    Request::DuplicateProfile {
-                        source_name: "ghost".into(),
-                        new_name: "x".into()
-                    },
-                    "v"
-                )
-                .0,
-            Response::Error { .. }
-        ));
-        assert!(matches!(
-            engine
-                .apply(
-                    Request::DuplicateProfile {
-                        source_name: "default".into(),
-                        new_name: "copy".into()
-                    },
-                    "v"
-                )
-                .0,
-            Response::Error { .. }
-        ));
-    }
-
-    #[test]
-    fn export_bundles_the_profile_with_only_its_referenced_macros() {
-        let mut config = layered_config(
-            vec![(
-                "KEY_A",
-                BindAction::Macro {
-                    name: "used".into(),
-                },
-            )],
-            vec![(
-                "KEY_B",
-                BindAction::Macro {
-                    name: "ghost".into(),
-                },
-            )],
-        );
-        config.macros.insert(
-            "used".into(),
-            Macro {
-                name: "used".into(),
-                steps: vec![MacroStep::Delay { milliseconds: 5 }],
-            },
-        );
-        config.macros.insert(
-            "unused".into(),
-            Macro {
-                name: "unused".into(),
-                steps: vec![],
-            },
-        );
-        let mut engine = Engine::new(config);
-
-        let (Response::ProfileExport(bundle), commands) = engine.apply(
-            Request::ExportProfile {
-                name: "default".into(),
-            },
-            "v",
-        ) else {
-            panic!("expected a profile bundle");
-        };
-        assert!(commands.is_empty());
-        assert_eq!(bundle.format, tartarust_ipc::PROFILE_EXPORT_FORMAT);
-        assert_eq!(bundle.version, tartarust_ipc::PROFILE_EXPORT_VERSION);
-        assert_eq!(bundle.profile.name, "default");
-        assert_eq!(
-            bundle
-                .macros
-                .iter()
-                .map(|bundled_macro| bundled_macro.name.as_str())
-                .collect::<Vec<_>>(),
-            vec!["used"]
-        );
-
-        assert!(matches!(
-            engine
-                .apply(
-                    Request::ExportProfile {
-                        name: "ghost".into()
-                    },
-                    "v"
-                )
-                .0,
-            Response::Error { .. }
-        ));
-    }
-
-    #[test]
-    fn import_roundtrips_an_exported_bundle_into_another_engine() {
-        let mut config = layered_config(
-            vec![(
-                "KEY_A",
-                BindAction::Macro {
-                    name: "burst".into(),
-                },
-            )],
-            vec![],
-        );
-        config.macros.insert(
-            "burst".into(),
-            Macro {
-                name: "burst".into(),
-                steps: vec![MacroStep::Press {
-                    key_name: "KEY_1".into(),
-                }],
-            },
-        );
-        let mut source_engine = Engine::new(config);
-        let (Response::ProfileExport(bundle), _) = source_engine.apply(
-            Request::ExportProfile {
-                name: "default".into(),
-            },
-            "v",
-        ) else {
-            panic!("expected a profile bundle");
-        };
-
-        let mut target_engine = Engine::new(layered_config(vec![], vec![]));
-        assert!(!target_engine.is_dirty());
-        let (response, commands) = target_engine.apply(
-            Request::ImportProfile {
-                profile: bundle.profile.clone(),
-                macros: bundle.macros.clone(),
-                rename: Some("imported".into()),
-                overwrite: false,
-            },
-            "v",
-        );
-        assert_eq!(response, Response::Ack);
-        assert!(
-            commands.is_empty(),
-            "importing an inactive profile is device-quiet"
-        );
-        assert!(target_engine.is_dirty(), "an import is an unsaved edit");
-
-        let (Response::Profile(imported), _) = target_engine.apply(
-            Request::GetProfile {
-                name: "imported".into(),
-            },
-            "v",
-        ) else {
-            panic!("expected the imported profile");
-        };
-        let mut expected = bundle.profile.clone();
-        expected.name = "imported".into();
-        assert_eq!(imported, expected);
-        let (Response::Macro(imported_macro), _) = target_engine.apply(
-            Request::GetMacro {
-                name: "burst".into(),
-            },
-            "v",
-        ) else {
-            panic!("expected the imported macro");
-        };
-        assert_eq!(imported_macro, bundle.macros[0]);
-    }
-
-    #[test]
-    fn import_rejects_collisions_atomically() {
-        let mut config = layered_config(vec![], vec![]);
-        config.macros.insert(
-            "m".into(),
-            Macro {
-                name: "m".into(),
-                steps: vec![MacroStep::Delay { milliseconds: 1 }],
-            },
-        );
-        let mut engine = Engine::new(config);
-
-        assert!(matches!(
-            engine
-                .apply(
-                    Request::ImportProfile {
-                        profile: Profile::new("default"),
-                        macros: vec![],
-                        rename: None,
-                        overwrite: false,
-                    },
-                    "v"
-                )
-                .0,
-            Response::Error { .. }
-        ));
-
-        let (response, _) = engine.apply(
-            Request::ImportProfile {
-                profile: Profile::new("fresh"),
-                macros: vec![Macro {
-                    name: "m".into(),
-                    steps: vec![MacroStep::Delay { milliseconds: 99 }],
-                }],
-                rename: None,
-                overwrite: false,
-            },
-            "v",
-        );
-        assert!(matches!(response, Response::Error { .. }));
-        assert!(
-            matches!(
-                engine
-                    .apply(
-                        Request::GetProfile {
-                            name: "fresh".into()
-                        },
-                        "v"
-                    )
-                    .0,
-                Response::Error { .. }
-            ),
-            "rejected import must not insert the profile"
-        );
-        let (Response::Macro(original_macro), _) =
-            engine.apply(Request::GetMacro { name: "m".into() }, "v")
-        else {
-            panic!("expected the original macro");
-        };
-        assert_eq!(
-            original_macro.steps,
-            vec![MacroStep::Delay { milliseconds: 1 }]
-        );
-        assert!(
-            !engine.is_dirty(),
-            "a rejected import must not dirty the config"
-        );
-
-        let (response, _) = engine.apply(
-            Request::ImportProfile {
-                profile: Profile::new("fresh"),
-                macros: vec![Macro {
-                    name: "m".into(),
-                    steps: vec![MacroStep::Delay { milliseconds: 1 }],
-                }],
-                rename: None,
-                overwrite: false,
-            },
-            "v",
-        );
-        assert_eq!(response, Response::Ack);
-    }
-
-    #[test]
-    fn import_overwrite_replaces_and_relights_the_active_profile() {
-        let mut engine = Engine::new(layered_config(vec![("KEY_A", BindAction::Disable)], vec![]));
-        let mut incoming = Profile::new("default");
-        incoming
-            .base
-            .insert("KEY_A".into(), key_action(&["KEY_F5"]));
-        incoming.lighting = LightingState {
-            effect: Effect::Static {
-                color: Rgb::new(1, 2, 3),
-            },
-            brightness: 9,
-        };
-
-        let (response, commands) = engine.apply(
-            Request::ImportProfile {
-                profile: incoming,
-                macros: vec![],
-                rename: None,
-                overwrite: true,
-            },
-            "v",
-        );
-        assert_eq!(response, Response::Ack);
-        assert_eq!(
-            commands,
-            vec![DeviceCommand::ApplyLighting(LightingState {
-                effect: Effect::Static {
-                    color: Rgb::new(1, 2, 3),
-                },
-                brightness: 9,
-            })],
-            "overwriting the ACTIVE profile must re-apply its lighting"
-        );
-
-        let down = engine.key(KeyCode::KEY_A, 1);
-        assert_eq!(emitted_keys(&down), vec![(KeyCode::KEY_F5.0, 1)]);
-    }
-
-    #[test]
-    fn import_rejects_intra_bundle_macro_conflicts() {
-        let mut engine = Engine::new(layered_config(vec![], vec![]));
-        let twins = vec![
-            Macro {
-                name: "burst".into(),
-                steps: vec![MacroStep::Delay { milliseconds: 1 }],
-            },
-            Macro {
-                name: "burst".into(),
-                steps: vec![MacroStep::Delay { milliseconds: 2 }],
-            },
-        ];
-        for overwrite in [false, true] {
-            let (response, _) = engine.apply(
-                Request::ImportProfile {
-                    profile: Profile::new("fresh"),
-                    macros: twins.clone(),
-                    rename: None,
-                    overwrite,
-                },
-                "v",
-            );
-            assert!(matches!(response, Response::Error { .. }));
-        }
-        assert!(matches!(
-            engine
-                .apply(
-                    Request::GetMacro {
-                        name: "burst".into()
-                    },
-                    "v"
-                )
-                .0,
-            Response::Error { .. }
-        ));
-        assert!(!engine.is_dirty());
-    }
-
-    #[test]
-    fn import_clears_a_colliding_app_link_but_keeps_a_unique_one() {
-        let mut config = layered_config(vec![], vec![]);
-        config.profiles.get_mut("default").unwrap().linked_app = Some("game".into());
-        let mut engine = Engine::new(config);
-
-        let mut colliding = Profile::new("backup");
-        colliding.linked_app = Some("game".into());
-        assert_eq!(
-            engine
-                .apply(
-                    Request::ImportProfile {
-                        profile: colliding,
-                        macros: vec![],
-                        rename: None,
-                        overwrite: false,
-                    },
-                    "v",
-                )
-                .0,
-            Response::Ack
-        );
-        let (Response::Profile(imported), _) = engine.apply(
-            Request::GetProfile {
-                name: "backup".into(),
-            },
-            "v",
-        ) else {
-            panic!("expected the imported profile");
-        };
-        assert_eq!(
-            imported.linked_app, None,
-            "colliding app link must be cleared"
-        );
-
-        let mut unique = Profile::new("solo");
-        unique.linked_app = Some("editor".into());
-        engine.apply(
-            Request::ImportProfile {
-                profile: unique,
-                macros: vec![],
-                rename: None,
-                overwrite: false,
-            },
-            "v",
-        );
-        let (Response::Profile(imported), _) = engine.apply(
-            Request::GetProfile {
-                name: "solo".into(),
-            },
-            "v",
-        ) else {
-            panic!("expected the imported profile");
-        };
-        assert_eq!(imported.linked_app.as_deref(), Some("editor"));
-    }
-
-    #[test]
-    fn import_rejects_aliased_bind_keys() {
-        // Both names are evdev code 372.
-        let mut engine = Engine::new(layered_config(vec![], vec![]));
-        let mut profile = Profile::new("fresh");
-        profile
-            .base
-            .insert("KEY_ZOOM".into(), key_action(&["KEY_F1"]));
-        profile
-            .base
-            .insert("KEY_FULL_SCREEN".into(), key_action(&["KEY_F2"]));
-
-        let (response, _) = engine.apply(
-            Request::ImportProfile {
-                profile,
-                macros: vec![],
-                rename: None,
-                overwrite: false,
-            },
-            "v",
-        );
-        let Response::Error { message } = response else {
-            panic!("aliased bind keys must reject the import");
-        };
-        assert!(
-            message.contains("KEY_ZOOM") && message.contains("KEY_FULL_SCREEN"),
-            "the error must name both spellings: {message}"
-        );
-        assert!(matches!(
-            engine
-                .apply(
-                    Request::GetProfile {
-                        name: "fresh".into()
-                    },
-                    "v"
-                )
-                .0,
-            Response::Error { .. }
-        ));
-    }
-
-    #[test]
-    fn export_normalizes_the_profile_name_to_its_map_key() {
-        let mut config = layered_config(vec![], vec![]);
-        config.profiles.get_mut("default").unwrap().name = "stale".into();
-        let mut engine = Engine::new(config);
-        let (Response::ProfileExport(bundle), _) = engine.apply(
-            Request::ExportProfile {
-                name: "default".into(),
-            },
-            "v",
-        ) else {
-            panic!("expected a profile bundle");
-        };
-        assert_eq!(bundle.profile.name, "default");
     }
 
     #[test]
@@ -2871,114 +1043,326 @@ mod tests {
                 steps: vec![],
             },
         );
-        let mut engine = Engine::new(config);
+        let engine = Engine::new(config);
         assert_eq!(engine.profile_for_app("game"), Some("default".to_string()));
-        let (Response::Profiles(list), _) = engine.apply(Request::ListProfiles, "t") else {
-            panic!("expected profile list");
-        };
-        assert_eq!(list.profiles[0].name, "default");
+        assert_eq!(engine.config.profiles["default"].name, "default");
         assert_eq!(engine.config.macros.get("burst").unwrap().name, "burst");
-        assert!(!engine.is_dirty());
+        assert!(!engine.state().unsaved);
+    }
+
+    fn create(name: &str) -> Edit {
+        Edit::CreateProfile { name: name.into() }
+    }
+
+    fn set_bind(key_name: &str, action: Option<BindAction>) -> Edit {
+        Edit::SetBind {
+            profile: "default".into(),
+            layer: Layer::Base,
+            key_name: key_name.into(),
+            action,
+        }
+    }
+
+    fn set_brightness(profile: &str, brightness: u8) -> Edit {
+        Edit::SetBrightness {
+            profile: profile.into(),
+            brightness,
+        }
+    }
+
+    fn import(profile: Profile, macros: Vec<Macro>, overwrite: bool) -> Edit {
+        Edit::ImportProfile {
+            profile,
+            macros,
+            overwrite,
+        }
     }
 
     #[test]
-    fn import_validates_bind_key_names() {
-        let mut engine = Engine::new(layered_config(vec![], vec![]));
-        let mut invalid_profile = Profile::new("fresh");
-        invalid_profile
-            .hypershift
-            .insert("KEY_BOGUS".into(), BindAction::Disable);
-        let (response, _) = engine.apply(
-            Request::ImportProfile {
-                profile: invalid_profile,
-                macros: vec![],
-                rename: None,
-                overwrite: false,
-            },
-            "v",
-        );
-        let Response::Error { message } = response else {
-            panic!("an unknown bind key must reject the import");
-        };
-        assert!(message.contains("KEY_BOGUS"));
-        assert!(
-            matches!(
-                engine
-                    .apply(
-                        Request::GetProfile {
-                            name: "fresh".into()
-                        },
-                        "v"
-                    )
-                    .0,
-                Response::Error { .. }
-            ),
-            "rejected import must not insert the profile"
-        );
+    fn switch_profile_mid_hold_releases_old_layer_action() {
+        let mut first_profile = Profile::new("p1");
+        first_profile
+            .base
+            .insert("KEY_A".into(), key_action(&["KEY_1"]));
+        let mut second_profile = Profile::new("p2");
+        second_profile
+            .base
+            .insert("KEY_A".into(), key_action(&["KEY_2"]));
+        let mut engine = Engine::new(config_with("p1", vec![first_profile, second_profile]));
 
-        let mut valid_profile = Profile::new("fresh");
-        valid_profile
+        assert_eq!(
+            emitted_keys(&engine.key(KeyCode::KEY_A, 1)),
+            vec![(KeyCode::KEY_1.0, 1)]
+        );
+        engine.select_profile("p2").unwrap();
+        assert_eq!(engine.active_profile(), "p2");
+        assert_eq!(
+            emitted_keys(&engine.key(KeyCode::KEY_A, 0)),
+            vec![(KeyCode::KEY_1.0, 0)]
+        );
+    }
+
+    #[test]
+    fn a_new_bind_works_at_once_under_any_name_of_its_key() {
+        let mut engine = single_profile_engine();
+        // Both names are evdev code 372.
+        let bind = set_bind("KEY_ZOOM", Some(key_action(&["KEY_F1"])));
+        engine.edit(bind).unwrap();
+        assert_eq!(
+            emitted_keys(&engine.key(KeyCode::KEY_FULL_SCREEN, 1)),
+            vec![(KeyCode::KEY_F1.0, 1)]
+        );
+    }
+
+    #[test]
+    fn unknown_keys_are_refused_everywhere() {
+        let bad_macro = Macro {
+            name: "bad".into(),
+            steps: vec![MacroStep::Press {
+                key_name: "KEY_TPYO".into(),
+            }],
+        };
+        let mut bad_profile = Profile::new("fresh");
+        bad_profile
+            .hypershift
+            .insert("KEY_TPYO".into(), BindAction::Disable);
+        let actuation = Actuation {
+            index: 5,
+            actuation_point: 0x40,
+            release_point: 0x30,
+            second_step: Some(SecondStep {
+                actuation_point: 0xC0,
+                key_name: "KEY_TPYO".into(),
+            }),
+        };
+        let edits = [
+            set_bind("KEY_TPYO", None),
+            Edit::SetMacro {
+                r#macro: bad_macro.clone(),
+            },
+            Edit::SetActuation {
+                keys: vec![actuation],
+            },
+            import(bad_profile, vec![], false),
+            import(Profile::new("fresh"), vec![bad_macro], false),
+        ];
+
+        let mut engine = single_profile_engine();
+        let before = engine.state();
+        for edit in edits {
+            let refusal = Refusal::UnknownKey {
+                name: "KEY_TPYO".into(),
+            };
+            assert_eq!(engine.edit(edit), Err(refusal));
+        }
+        assert_eq!(engine.state(), before);
+    }
+
+    #[test]
+    fn an_import_with_two_names_for_one_key_is_refused() {
+        let mut profile = Profile::new("fresh");
+        for key_name in ["KEY_ZOOM", "KEY_FULL_SCREEN"] {
+            profile.base.insert(key_name.into(), BindAction::Disable);
+        }
+        assert!(matches!(
+            single_profile_engine().edit(import(profile, vec![], false)),
+            Err(Refusal::AmbiguousKey { .. })
+        ));
+    }
+
+    #[test]
+    fn only_the_light_of_the_active_profile_is_sent() {
+        let mut engine = single_profile_engine();
+        engine.edit(create("other")).unwrap();
+        let effect = Edit::SetEffect {
+            profile: "default".into(),
+            effect: Effect::None,
+        };
+        let lighting = LightingState {
+            effect: Effect::None,
+            ..LightingState::default()
+        };
+
+        assert_eq!(
+            engine.edit(effect.clone()).unwrap(),
+            [DeviceCommand::UpdateLighting(lighting.clone())]
+        );
+        assert_eq!(
+            engine.edit(effect).unwrap(),
+            [DeviceCommand::ApplyLighting(lighting.clone())],
+            "choosing the same light again writes all of it"
+        );
+        assert_eq!(
+            engine.edit(set_brightness("default", 42)).unwrap(),
+            [DeviceCommand::UpdateLighting(LightingState {
+                brightness: 42,
+                ..lighting
+            })]
+        );
+        assert!(engine.edit(set_brightness("other", 7)).unwrap().is_empty());
+        assert!(engine.edit(create("third")).unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_import_over_the_active_profile_works_at_once() {
+        let mut engine = Engine::new(layered_config(vec![("KEY_A", BindAction::Disable)], vec![]));
+        let mut incoming = Profile::new("default");
+        incoming
             .base
             .insert("KEY_A".into(), key_action(&["KEY_F5"]));
-        assert_eq!(
-            engine
-                .apply(
-                    Request::ImportProfile {
-                        profile: valid_profile,
-                        macros: vec![],
-                        rename: None,
-                        overwrite: false,
-                    },
-                    "v",
-                )
-                .0,
-            Response::Ack
-        );
-        let (Response::Profile(imported), _) = engine.apply(
-            Request::GetProfile {
-                name: "fresh".into(),
-            },
-            "v",
-        ) else {
-            panic!("expected the imported profile");
-        };
-        assert!(imported.base.contains_key("KEY_A"));
+        incoming.lighting.brightness = 9;
+
+        let commands = engine.edit(import(incoming.clone(), vec![], true)).unwrap();
+        assert_eq!(commands, [DeviceCommand::UpdateLighting(incoming.lighting)]);
+        let down = engine.key(KeyCode::KEY_A, 1);
+        assert_eq!(emitted_keys(&down), vec![(KeyCode::KEY_F5.0, 1)]);
     }
 
     #[test]
-    fn import_validates_macro_step_keys() {
-        let mut engine = Engine::new(layered_config(vec![], vec![]));
-        let (response, _) = engine.apply(
-            Request::ImportProfile {
-                profile: Profile::new("fresh"),
-                macros: vec![Macro {
-                    name: "bad".into(),
-                    steps: vec![MacroStep::Press {
-                        key_name: "KEY_TPYO".into(),
-                    }],
-                }],
-                rename: None,
-                overwrite: false,
-            },
-            "v",
+    fn the_active_profile_keeps_its_place() {
+        let mut engine = single_profile_engine();
+        engine.edit(create("other")).unwrap();
+        engine.select_profile("other").unwrap();
+        assert_eq!(
+            engine.edit(Edit::DeleteProfile {
+                name: "other".into()
+            }),
+            Err(Refusal::ActiveProfile {
+                name: "other".into()
+            })
         );
-        let Response::Error { message } = response else {
-            panic!("a typo'd macro step must reject the import");
+        let rename = Edit::RenameProfile {
+            name: "other".into(),
+            new_name: "new".into(),
         };
-        assert!(message.contains("KEY_TPYO"));
-        assert!(!engine.config.macros.contains_key("bad"));
+        engine.edit(rename).unwrap();
+        assert_eq!(engine.active_profile(), "new");
+        assert!(engine.select_profile("other").is_err());
+    }
+
+    #[test]
+    fn only_changed_actuation_points_are_sent() {
+        let mut config = config_with("default", vec![Profile::new("default")]);
+        config.input_mode = InputMode::Analog;
+        let mut engine = Engine::new(config);
+        let (input, input_receiver) = input_channel().unwrap();
+        engine.attach(None, None, Some(AnalogLink { input }));
+        assert!(engine.state().keypad.has_pressure);
+        assert_eq!(input_receiver.messages.try_iter().count(), 20);
+
+        let actuation = Actuation {
+            index: 5,
+            actuation_point: 0x40,
+            release_point: 0x30,
+            second_step: None,
+        };
+        let keys = vec![actuation];
+        engine.edit(Edit::SetActuation { keys }).unwrap();
+        for expected_point in [0x40, 0x60] {
+            let sent: Vec<InputMessage> = input_receiver.messages.try_iter().collect();
+            let [InputMessage::Actuation(update)] = &sent[..] else {
+                panic!("expected one update");
+            };
+            assert_eq!(update.index, 5);
+            assert_eq!(update.settings.actuation_point, expected_point);
+            engine.discard().unwrap();
+        }
+    }
+
+    #[test]
+    fn discard_restores_the_saved_config_its_profile_and_its_light() {
+        let mut engine = single_profile_engine();
+        let before = engine.state();
+        let saved_light = engine.active_lighting_command();
+
+        engine.edit(set_brightness("default", 7)).unwrap();
+        assert_eq!(
+            engine.discard().unwrap(),
+            std::slice::from_ref(&saved_light)
+        );
+        engine.edit(create("scratch")).unwrap();
+        engine.select_profile("scratch").unwrap();
+        assert!(engine.state().unsaved);
+        assert_eq!(engine.discard().unwrap(), [saved_light]);
+        assert_eq!(engine.state(), before);
+    }
+
+    #[test]
+    fn unsaved_means_different_from_what_is_on_disk() {
+        let mut engine = single_profile_engine();
+        assert!(!engine.state().unsaved);
+        engine
+            .edit(set_bind("KEY_A", Some(BindAction::Disable)))
+            .unwrap();
+        assert!(engine.state().unsaved);
+        engine.edit(set_bind("KEY_A", None)).unwrap();
+        assert!(!engine.state().unsaved, "undone by hand");
+
+        engine
+            .edit(set_bind("KEY_A", Some(BindAction::Disable)))
+            .unwrap();
+        let written = engine.config_snapshot();
+        engine.edit(set_bind("KEY_A", None)).unwrap();
+        engine.mark_saved(written);
+        assert!(engine.state().unsaved, "edited while the save ran");
+    }
+
+    #[test]
+    fn a_broken_config_file_is_left_alone() {
+        let mut engine = single_profile_engine();
+        engine.invalid_settings = Some(InvalidSettings {
+            line: Some(3),
+            reason: "expected `=`".into(),
+        });
+        assert_eq!(engine.edit(create("new")), Err(Refusal::SettingsInvalid));
+        assert_eq!(engine.discard(), Err(Refusal::SettingsInvalid));
         assert!(matches!(
-            engine
-                .apply(
-                    Request::GetProfile {
-                        name: "fresh".into()
-                    },
-                    "v"
-                )
-                .0,
-            Response::Error { .. }
+            engine.state().settings,
+            Settings::Invalid { line: Some(3), .. }
         ));
-        assert!(!engine.is_dirty());
+    }
+
+    #[test]
+    fn the_state_follows_the_keypad() {
+        let mut engine = single_profile_engine();
+        engine.report(Problem::KeypadUnusable {
+            reason: "no access".into(),
+        });
+        engine.report(Problem::KeypadUnusable {
+            reason: "in use".into(),
+        });
+        assert_eq!(engine.state().problems.len(), 1);
+        engine.on_key_held();
+        assert_eq!(engine.state().keypad.presence, KeypadPresence::KeyHeld);
+
+        engine.attach(Some("v1.02".into()), None, None);
+        let state = engine.state();
+        assert_eq!(state.keypad.presence, KeypadPresence::Attached);
+        assert_eq!(state.keypad.firmware.as_deref(), Some("v1.02"));
+        assert!(state.problems.is_empty());
+
+        engine.key(KeyCode::KEY_X, 1);
+        assert_eq!(frame_keys(&engine.detach()), vec![(KeyCode::KEY_X.0, 0)]);
+        assert_eq!(engine.state().keypad, KeypadState::default());
+    }
+
+    #[test]
+    fn missing_pressure_is_a_problem_in_analog_mode_only() {
+        for input_mode in [InputMode::Digital, InputMode::Analog] {
+            let mut config = config_with("default", vec![Profile::new("default")]);
+            config.input_mode = input_mode;
+            let mut engine = Engine::new(config);
+            let (input, _input_receiver) = input_channel().unwrap();
+            engine.attach(None, None, Some(AnalogLink { input }));
+            assert!(engine.state().problems.is_empty());
+
+            engine.on_pressure_lost();
+            let expected = match input_mode {
+                InputMode::Digital => vec![],
+                InputMode::Analog => vec![Problem::NoPressure],
+            };
+            assert_eq!(engine.state().problems, expected);
+        }
     }
 
     fn milliseconds(count: u64) -> std::time::Duration {
@@ -3075,12 +1459,7 @@ mod tests {
         engine.handle_key(KeyCode::KEY_1, 1, start);
         engine.handle_key(KeyCode::KEY_1, 0, start);
         engine.run_due(start + milliseconds(100));
-        engine.apply(
-            Request::SwitchProfile {
-                name: "other".into(),
-            },
-            "t",
-        );
+        engine.select_profile("other").unwrap();
 
         let stopped = engine.handle_key(KeyCode::KEY_1, 1, start + milliseconds(150));
         assert_eq!(
@@ -3221,20 +1600,22 @@ mod tests {
                 let profile = ["default", "other"][pick(2)].to_string();
                 match pick(20) {
                     0 => {
-                        engine.apply(Request::SwitchProfile { name: profile }, "t");
+                        engine.select_profile(&profile).unwrap();
                     }
                     1 => {
-                        let bind = Request::SetBind {
+                        let bind = Edit::SetBind {
                             profile,
                             layer: [Layer::Base, Layer::Hypershift][pick(2)],
                             key_name: key_name([key, diagonals[pick(4)]][pick(2)]),
                             action: binds[pick(binds.len())].clone(),
                         };
-                        engine.apply(bind, "t");
+                        engine.edit(bind).unwrap();
                     }
                     2 => {
                         let mode = [ThumbAxisMode::Four, ThumbAxisMode::Eight][pick(2)];
-                        engine.apply(Request::SetThumbAxisMode { profile, mode }, "t");
+                        engine
+                            .edit(Edit::SetThumbAxisMode { profile, mode })
+                            .unwrap();
                     }
                     3 if pick(5) == 0 => {
                         keyboard.write(&[engine.detach()], &history);

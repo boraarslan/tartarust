@@ -2,37 +2,46 @@
 
 mod support;
 
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tartarust_daemon::ipc_server::EngineMessage;
 use tartarust_daemon::state;
 use tartarust_hid::fake::{Condition, FakeKeypad};
+use tartarust_ipc::client::Client;
 use tartarust_ipc::config::Config;
-use tartarust_ipc::{BindAction, Effect, Layer, LightingState, Request, Response};
+use tartarust_ipc::{
+    BindAction, Edit, Effect, GreetingReply, Layer, MAX_LINE_BYTES, PROTOCOL_VERSION, Refusal,
+    Request, ServerMessage, Settings,
+};
 use tartarust_protocol::{device, lighting};
 
-use support::{TestDaemon, wait_until};
+use support::{TestDaemon, ask, has_keypad, wait_until};
 
 fn start(test_name: &str) -> TestDaemon {
     let keypad = FakeKeypad::new(Duration::ZERO);
     let daemon = TestDaemon::start(test_name, Config::default_single(), keypad);
-    wait_until("the device report", || {
-        daemon.client.status().device_connected
-    });
+    wait_until("the keypad", || has_keypad(&daemon.socket));
     daemon
 }
 
 fn disable_key(key_name: &str) -> Request {
-    Request::SetBind {
+    Request::Edit(Edit::SetBind {
         profile: "default".into(),
         layer: Layer::Base,
         key_name: key_name.into(),
         action: Some(BindAction::Disable),
-    }
+    })
+}
+
+fn set_brightness(brightness: u8) -> Request {
+    Request::Edit(Edit::SetBrightness {
+        profile: "default".into(),
+        brightness,
+    })
 }
 
 /// Opening a named pipe for writing blocks until someone reads it, like a disk that does
@@ -45,82 +54,189 @@ fn block_saves(config_path: &Path) {
     assert!(status.success());
 }
 
-#[test]
-fn requests_are_answered() {
-    let daemon = start("requests");
-
-    assert_eq!(daemon.client.request(&Request::Ping), Response::Pong);
-    let Response::Profiles(listing) = daemon.client.request(&Request::ListProfiles) else {
-        panic!("expected the profiles");
-    };
-    assert_eq!(listing.active, "default");
-    assert_eq!(listing.profiles.len(), 1);
-
-    let Response::DeviceInfo(device_info) = daemon.client.request(&Request::GetDeviceInfo) else {
-        panic!("expected the device");
-    };
-    assert_eq!(device_info.firmware.as_deref(), Some("v1.02"));
-
-    daemon.key_delay(evdev::KeyCode::KEY_X);
-    let Response::KeyDelays(delays) = daemon.client.request(&Request::GetKeyDelays) else {
-        panic!("expected the key delays");
-    };
-    assert_eq!(delays.measured_keys, 2, "a press and a release");
+/// Sends `line` as the first one and returns all that comes back until the daemon hangs up.
+fn answer_to_first_line(socket: &Path, line: &str) -> String {
+    let mut stream = UnixStream::connect(socket).expect("connect");
+    writeln!(stream, "{line}").expect("send");
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).expect("read to the end");
+    answer
 }
 
 #[test]
-fn malformed_and_oversized_requests_are_refused() {
+fn only_clients_with_the_same_protocol_get_in() {
+    let daemon = start("greeting");
+    let strangers = [
+        r#"{"kind":"get_status"}"#.to_string(),
+        format!(r#"{{"kind":"hello","protocol":{}}}"#, PROTOCOL_VERSION + 1),
+        "not even JSON".to_string(),
+    ];
+    for line in strangers {
+        let answer = answer_to_first_line(&daemon.socket, &line);
+        assert!(
+            matches!(
+                serde_json::from_str(&answer),
+                Ok(GreetingReply::VersionMismatch {
+                    protocol: PROTOCOL_VERSION,
+                    ..
+                })
+            ),
+            "{line}: {answer}"
+        );
+    }
+
+    let client = Client::connect(&daemon.socket).unwrap();
+    assert_eq!(client.daemon_build, tartarust_ipc::BUILD_VERSION);
+}
+
+#[test]
+fn a_bad_request_is_refused_and_an_endless_one_ends_the_connection() {
     let daemon = start("refusals");
+    let mut stream = UnixStream::connect(&daemon.socket).unwrap();
+    writeln!(
+        stream,
+        r#"{{"kind":"hello","protocol":{PROTOCOL_VERSION}}}"#
+    )
+    .unwrap();
+    writeln!(stream, "{{ this is not json").unwrap();
+    let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+    lines.next().unwrap().unwrap();
+    let answer = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+    assert!(matches!(
+        answer,
+        ServerMessage::Refused {
+            refusal: Refusal::Malformed { .. }
+        }
+    ));
 
-    let refusal = daemon.client.send_line("{ this is not json");
-    assert!(refusal.contains("malformed request"), "got {refusal}");
-
-    let mut stream = UnixStream::connect(&daemon.client.socket).expect("connect");
-    // The server may close the connection before it has read everything.
-    let _ = stream.write_all(&vec![b'x'; 256 * 1024]);
-    let mut refusal = String::new();
-    let _ = stream.read_to_string(&mut refusal);
-    assert!(refusal.contains("exceeds"), "got {refusal}");
-
-    assert_eq!(daemon.client.request(&Request::Ping), Response::Pong);
+    // The daemon may hang up before it has read everything.
+    let _ = stream.write_all(&vec![b'x'; 2 * MAX_LINE_BYTES]);
+    assert!(lines.next().is_none_or(|line| line.is_err()));
+    assert!(has_keypad(&daemon.socket));
 }
 
 #[test]
-fn shutdown_is_answered_before_the_daemon_ends() {
-    let mut daemon = start("shutdown");
-    assert!(daemon.quit_receiver.try_recv().is_err());
+fn a_subscriber_hears_of_every_change_before_the_reply() {
+    let daemon = start("subscribe");
+    let mut subscriber = Client::connect(&daemon.socket).unwrap();
+    let first = subscriber.request(&Request::Subscribe).unwrap().unwrap();
+    let [ServerMessage::State(state)] = &first[..] else {
+        panic!("expected the state, got {first:?}");
+    };
+    assert!(!state.unsaved);
 
-    assert_eq!(daemon.client.request(&Request::Shutdown), Response::Ack);
-    assert_eq!(daemon.quit_receiver.blocking_recv(), Some(()));
+    let own_change = subscriber.request(&set_brightness(7)).unwrap().unwrap();
+    let [ServerMessage::State(state)] = &own_change[..] else {
+        panic!("expected the new state, got {own_change:?}");
+    };
+    assert!(state.unsaved);
+
+    let edit = Edit::CreateProfile {
+        name: "other".into(),
+    };
+    ask(&daemon.socket, &Request::Edit(edit)).unwrap();
+    let ServerMessage::State(state) = subscriber.reader.read().unwrap() else {
+        panic!("expected the change of the other client");
+    };
+    let Settings::Loaded(config) = &state.settings else {
+        panic!("the settings are fine");
+    };
+    assert!(config.profiles.contains_key("other"));
+
+    daemon.engine_sender.send(EngineMessage::Detached).unwrap();
+    assert!(matches!(
+        subscriber.reader.read().unwrap(),
+        ServerMessage::State(state) if state.keypad == Default::default()
+    ));
+}
+
+#[test]
+fn a_client_that_does_not_read_gets_the_newest_state_later() {
+    let daemon = start("slow-client");
+    let mut sleeper = Client::connect(&daemon.socket).unwrap();
+    sleeper.request(&Request::Subscribe).unwrap().unwrap();
+
+    let started_at = Instant::now();
+    let mut editor = Client::connect(&daemon.socket).unwrap();
+    for step in 0..2000 {
+        editor
+            .request(&set_brightness((step % 200) as u8))
+            .unwrap()
+            .unwrap();
+    }
+    editor.request(&set_brightness(201)).unwrap().unwrap();
+    assert!(started_at.elapsed() < Duration::from_secs(5));
+
+    let mut received = 0;
+    loop {
+        received += 1;
+        let ServerMessage::State(state) = sleeper.reader.read().unwrap() else {
+            panic!("expected only states");
+        };
+        let Settings::Loaded(config) = state.settings else {
+            panic!("the settings are fine");
+        };
+        if config.profiles["default"].lighting.brightness == 201 {
+            break;
+        }
+    }
+    assert!(received < 1000, "{received} of 2001 states were sent");
+}
+
+#[test]
+fn pressures_come_while_they_are_wanted() {
+    let daemon = start("pressures");
+    let mut client = Client::connect(&daemon.socket).unwrap();
+    let watch = |enabled| Request::WatchPressure { enabled };
+    client.request(&watch(true)).unwrap().unwrap();
+
+    let started_at = Instant::now();
+    for pressure in 1..=100 {
+        daemon.pressures.send_replace([pressure; _]);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let mut received = 0;
+    loop {
+        received += 1;
+        let ServerMessage::Pressure { pressures } = client.reader.read().unwrap() else {
+            panic!("expected only pressures");
+        };
+        if pressures == [100; 23] {
+            break;
+        }
+    }
+    let most = started_at.elapsed().as_millis() / 16 + 2;
+    assert!(received <= most, "{received} messages instead of {most}");
+
+    client.request(&watch(false)).unwrap().unwrap();
+    daemon.pressures.send_replace([1; _]);
+    assert!(client.request(&watch(false)).unwrap().unwrap().is_empty());
 }
 
 #[test]
 fn a_save_is_on_disk_when_it_is_answered() {
     let daemon = start("save");
-    daemon.client.request(&disable_key("KEY_A"));
-    assert!(daemon.client.status().unsaved_changes);
+    ask(&daemon.socket, &disable_key("KEY_A")).unwrap();
+    assert!(support::state(&daemon.socket).unsaved);
 
-    assert_eq!(
-        daemon.client.request(&Request::SaveProfile { name: None }),
-        Response::Ack
-    );
+    ask(&daemon.socket, &Request::Save).unwrap();
     let saved = state::load(&daemon.config_path()).expect("saved config");
     assert_eq!(saved.profiles["default"].base["KEY_A"], BindAction::Disable);
-    assert!(!daemon.client.status().unsaved_changes);
+    assert!(!support::state(&daemon.socket).unsaved);
 }
 
 #[test]
 fn a_failed_save_says_why_and_stays_unsaved() {
     let daemon = start("failed-save");
     std::fs::create_dir(daemon.config_path()).expect("a directory where the file belongs");
-    daemon.client.request(&disable_key("KEY_A"));
+    ask(&daemon.socket, &disable_key("KEY_A")).unwrap();
 
-    let Response::Error { message } = daemon.client.request(&Request::SaveProfile { name: None })
-    else {
-        panic!("the save must fail");
-    };
-    assert!(message.contains("config.toml"), "got {message}");
-    assert!(daemon.client.status().unsaved_changes);
+    let refusal = ask(&daemon.socket, &Request::Save).unwrap_err();
+    assert!(
+        matches!(&refusal, Refusal::SaveFailed { detail } if detail.contains("config.toml")),
+        "{refusal}"
+    );
+    assert!(support::state(&daemon.socket).unsaved);
 }
 
 #[test]
@@ -129,56 +245,42 @@ fn everything_else_goes_on_while_a_save_and_the_device_hang() {
     block_saves(&daemon.config_path());
     daemon.keypad.set_condition(Condition::Stalled);
 
-    let client = &daemon.client;
-    std::thread::scope(|scope| {
-        let save = scope.spawn(|| client.request(&Request::SaveProfile { name: None }));
-        daemon.client.request(&Request::SetBrightness { level: 7 });
-        assert!(daemon.client.status().unsaved_changes);
-        daemon.key_delay(evdev::KeyCode::KEY_X);
-        assert!(!save.is_finished());
+    let socket = daemon.socket.clone();
+    let save = std::thread::spawn(move || ask(&socket, &Request::Save));
+    ask(&daemon.socket, &set_brightness(7)).unwrap();
+    assert!(support::state(&daemon.socket).unsaved);
+    daemon.key_delay(evdev::KeyCode::KEY_X);
+    assert!(!save.is_finished());
 
-        // Reading the pipe lets the save go on. It fails, because a pipe cannot be synced.
-        let pipe = daemon.config_path().with_extension("toml.tmp");
-        std::fs::read(pipe).expect("read what the save wrote");
-        assert!(matches!(save.join().unwrap(), Response::Error { .. }));
-    });
+    // Reading the pipe lets the save go on. It fails, because a pipe cannot be synced.
+    let pipe = daemon.config_path().with_extension("toml.tmp");
+    std::fs::read(pipe).expect("read what the save wrote");
+    assert!(matches!(
+        save.join().unwrap(),
+        Err(Refusal::SaveFailed { .. })
+    ));
     daemon.keypad.set_condition(Condition::Answering);
 }
 
 #[test]
 fn discard_brings_the_saved_light_back() {
     let daemon = start("discard");
-    let brightness = |level: u8| device::set_brightness(level);
+    let light_ends_with = |reports: [_; 2]| daemon.keypad.writes().ends_with(&reports);
+    let saved_light = [lighting::effect_spectrum(), device::set_brightness(255)];
     wait_until("the light at start", || {
-        daemon.keypad.writes() == [lighting::effect_spectrum(), brightness(255)]
+        light_ends_with(saved_light.clone())
     });
 
-    daemon.client.request(&Request::SetLighting {
-        profile: Some("default".into()),
-        lighting: LightingState {
-            effect: Effect::None,
-            brightness: 7,
-        },
-    });
+    let effect = Edit::SetEffect {
+        profile: "default".into(),
+        effect: Effect::None,
+    };
+    ask(&daemon.socket, &Request::Edit(effect)).unwrap();
+    ask(&daemon.socket, &set_brightness(7)).unwrap();
     wait_until("the edited light", || {
-        daemon
-            .keypad
-            .writes()
-            .ends_with(&[lighting::effect_none(), brightness(7)])
+        light_ends_with([lighting::effect_none(), device::set_brightness(7)])
     });
 
-    daemon.client.request(&Request::DiscardChanges);
-    wait_until("the saved light", || {
-        daemon
-            .keypad
-            .writes()
-            .ends_with(&[lighting::effect_spectrum(), brightness(255)])
-    });
-}
-
-#[test]
-fn a_lost_keypad_reads_as_disconnected() {
-    let daemon = start("lost");
-    daemon.engine_sender.send(EngineMessage::Detached).unwrap();
-    assert!(!daemon.client.status().device_connected);
+    ask(&daemon.socket, &Request::Discard).unwrap();
+    wait_until("the saved light", || light_ends_with(saved_light.clone()));
 }

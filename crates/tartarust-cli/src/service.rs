@@ -4,8 +4,10 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use clap::Subcommand;
 
+use tartarust_ipc::client::{Client, ConnectError};
 use tartarust_ipc::service::{self, ServiceAction, UNIT_NAME};
-use tartarust_ipc::{Request, Response};
+
+use crate::Daemon;
 
 const UNIT_TEMPLATE: &str = include_str!("../../../docs/packaging/tartarust.service");
 const DAEMON_PLACEHOLDER: &str = "@DAEMON@";
@@ -18,17 +20,29 @@ pub enum ServiceCommand {
     Restart,
 }
 
-pub async fn run(command: ServiceCommand, socket: &Path) -> Result<()> {
-    let status = match crate::send(socket, &Request::GetStatus).await {
-        Ok(Response::Status(status)) => Some(status),
-        _ => None,
-    };
-    if status.is_some() && !service::is_active() {
+pub fn run(command: ServiceCommand) -> Result<()> {
+    let socket = tartarust_ipc::socket_path().context("finding the daemon's socket")?;
+    let connection = Client::connect(&socket).map(Daemon);
+    let is_running = !matches!(connection, Err(ConnectError::Unreachable(_)));
+    if is_running && !service::is_active() {
         bail!(
             "a daemon runs outside of the service. Quit it from its tray icon, then run this again"
         );
     }
-    if status.is_some_and(|status| status.unsaved_changes) && !confirm_loss()? {
+    let warning = match connection {
+        Ok(mut daemon) => daemon
+            .state()?
+            .unsaved
+            .then_some("The daemon has unsaved edits, which a restart discards."),
+        Err(ConnectError::Unreachable(_)) => None,
+        Err(ConnectError::OutdatedDaemon | ConnectError::OutdatedClient) => Some(
+            "The daemon has another version than this program. If it has unsaved edits, a restart \
+             discards them.",
+        ),
+    };
+    if let Some(warning) = warning
+        && !confirm(warning)?
+    {
         bail!("nothing was changed");
     }
 
@@ -48,8 +62,8 @@ pub async fn run(command: ServiceCommand, socket: &Path) -> Result<()> {
     Ok(())
 }
 
-fn confirm_loss() -> Result<bool> {
-    print!("The daemon has unsaved edits, which a restart discards. Go on? [y/N] ");
+fn confirm(warning: &str) -> Result<bool> {
+    print!("{warning} Go on? [y/N] ");
     std::io::stdout().flush()?;
     let mut answer = String::new();
     std::io::stdin().read_line(&mut answer)?;

@@ -1,18 +1,19 @@
 use std::convert::Infallible;
 use std::io;
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::Instant;
 
 use evdev::InputEvent;
 use tokio::sync::mpsc::UnboundedSender;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 
-use tartarust_ipc::{Request, Response};
+use tartarust_ipc::{DaemonState, Problem, Refusal};
 
 use crate::device::DeviceCommand;
 use crate::engine::{Command, Engine, Frame};
-use crate::ipc_server::EngineMessage;
+use crate::ipc_server::{EngineMessage, Reply};
 use crate::services::ServiceRequest;
 
 /// Writes to the virtual keyboard.
@@ -27,6 +28,8 @@ pub struct EngineOutputs {
     /// `None` while no keypad is attached.
     pub device: Option<Sender<DeviceCommand>>,
     pub services: UnboundedSender<ServiceRequest>,
+    /// The newest state. Slow readers skip older ones.
+    pub state: watch::Sender<Arc<DaemonState>>,
 }
 
 /// The receiver ends with the thread, which only happens after a panic.
@@ -34,13 +37,13 @@ pub fn spawn_engine(
     mut engine: Engine,
     message_receiver: Receiver<EngineMessage>,
     mut outputs: EngineOutputs,
-    daemon_version: &'static str,
 ) -> oneshot::Receiver<Infallible> {
     let (alive_sender, ended) = oneshot::channel();
     thread::Builder::new()
         .name("tartarust-engine".into())
         .spawn(move || {
             let _alive_sender = alive_sender;
+            outputs.publish(&engine);
             loop {
                 let received = match engine.next_deadline() {
                     Some(deadline) => message_receiver
@@ -53,7 +56,7 @@ pub fn spawn_engine(
                 // On every pass, so that a flood of messages cannot hold up a macro.
                 let due = engine.run_due(now);
                 outputs.write_frames(due.frames);
-                outputs.run_commands(due.commands);
+                outputs.run_commands(&engine, due.commands);
 
                 let message = match received {
                     Ok(message) => message,
@@ -71,50 +74,75 @@ pub fn spawn_engine(
                             outputs.write_frames(outcome.frames);
                             engine.key_delays.record(read_at.elapsed());
                         }
-                        outputs.run_commands(outcome.commands);
+                        outputs.run_commands(&engine, outcome.commands);
+                        continue;
                     }
-                    EngineMessage::Ipc(Request::SaveProfile { .. }, reply_sender) => {
+                    EngineMessage::GetKeyDelays(reply_sender) => {
+                        let _ = reply_sender.send(engine.key_delays.summary());
+                    }
+                    EngineMessage::Save(reply_sender) if engine.invalid_settings.is_some() => {
+                        let _ = reply_sender.send(Err(Refusal::SettingsInvalid));
+                    }
+                    EngineMessage::Save(reply_sender) => {
                         let _ = outputs.services.send(ServiceRequest::Save {
                             config: Box::new(engine.config_snapshot()),
                             reply_sender,
                         });
                     }
+                    EngineMessage::Edit(edit, reply_sender) => {
+                        let outcome = engine.edit(edit);
+                        outputs.finish_change(&engine, outcome, reply_sender);
+                    }
+                    EngineMessage::SelectProfile(profile, reply_sender) => {
+                        let outcome = engine.select_profile(&profile);
+                        outputs.finish_change(&engine, outcome, reply_sender);
+                    }
+                    EngineMessage::Discard(reply_sender) => {
+                        let outcome = engine.discard();
+                        outputs.finish_change(&engine, outcome, reply_sender);
+                    }
                     EngineMessage::SaveFinished {
                         outcome,
                         reply_sender,
                     } => {
-                        let response = match outcome {
-                            Ok(written) => {
-                                engine.mark_saved(*written);
-                                Response::Ack
-                            }
-                            Err(message) => Response::Error { message },
-                        };
-                        let _ = reply_sender.send(response);
+                        let outcome = outcome
+                            .map(|written| engine.mark_saved(*written))
+                            .map_err(|detail| Refusal::SaveFailed { detail });
+                        outputs.publish(&engine);
+                        let _ = reply_sender.send(outcome);
                     }
-                    EngineMessage::Ipc(request, reply_sender) => {
-                        let (response, device_commands) = engine.apply(request, daemon_version);
-                        outputs.send_to_device(device_commands);
-                        let _ = reply_sender.send(response);
+                    EngineMessage::Output(write_frame) => {
+                        outputs.write_frame = Some(write_frame);
+                        engine
+                            .solve(|problem| matches!(problem, Problem::NoVirtualKeyboard { .. }));
                     }
-                    EngineMessage::Output(write_frame) => outputs.write_frame = Some(write_frame),
+                    EngineMessage::KeyHeld => engine.on_key_held(),
                     EngineMessage::Attached(attachment) => {
                         outputs.device = Some(attachment.commands);
-                        engine.attach(attachment.device_info, attachment.analog);
+                        engine.attach(attachment.firmware, attachment.serial, attachment.analog);
                         outputs.send_to_device([engine.active_lighting_command()]);
                     }
-                    EngineMessage::FocusedApp(window_class) => {
-                        outputs.send_to_device(engine.on_focused_app(&window_class));
+                    EngineMessage::PressureLost => engine.on_pressure_lost(),
+                    EngineMessage::Detached => {
+                        outputs.device = None;
+                        outputs.write_frames([engine.detach()]);
                     }
                     EngineMessage::Resumed => {
                         // The keypad may have lost it with the power.
                         outputs.send_to_device([engine.active_lighting_command()]);
                     }
-                    EngineMessage::Detached => {
-                        outputs.device = None;
-                        outputs.write_frames([engine.detach()]);
+                    EngineMessage::FocusedApp(window_class) => {
+                        outputs.send_to_device(engine.on_focused_app(&window_class));
+                    }
+                    EngineMessage::Problem(problem) => engine.report(problem),
+                    EngineMessage::KeypadAbsent => {
+                        engine.solve(|problem| matches!(problem, Problem::KeypadUnusable { .. }));
+                    }
+                    EngineMessage::ProgramStarted => {
+                        engine.solve(|problem| matches!(problem, Problem::ProgramNotFound { .. }));
                     }
                 }
+                outputs.publish(&engine);
             }
             tracing::debug!("engine thread exiting");
         })
@@ -142,7 +170,35 @@ impl EngineOutputs {
         }
     }
 
-    fn run_commands(&self, commands: Vec<Command>) {
+    /// Publishes before it replies, so that the client never hears of the change too late.
+    fn finish_change(
+        &self,
+        engine: &Engine,
+        outcome: Result<Vec<DeviceCommand>, Refusal>,
+        reply_sender: Reply,
+    ) {
+        let outcome = outcome.map(|commands| self.send_to_device(commands));
+        self.publish(engine);
+        let _ = reply_sender.send(outcome);
+    }
+
+    fn publish(&self, engine: &Engine) {
+        let state = engine.state();
+        self.state.send_if_modified(|published| {
+            let is_new = **published != state;
+            if is_new {
+                *published = Arc::new(state);
+            }
+            is_new
+        });
+    }
+
+    /// A key can switch the profile, which is part of the state.
+    fn run_commands(&self, engine: &Engine, commands: Vec<Command>) {
+        if commands.is_empty() {
+            return;
+        }
+        self.publish(engine);
         for command in commands {
             match command {
                 Command::DeviceCommand(device_command) => self.send_to_device([device_command]),
@@ -165,13 +221,14 @@ mod tests {
     #[test]
     fn a_panic_of_the_engine_is_noticed() {
         let (engine_sender, engine_receiver) = std::sync::mpsc::channel();
+        let engine = Engine::new(Config::default_single());
         let outputs = EngineOutputs {
             write_frame: Some(Box::new(|_| panic!("a panic for the test"))),
             device: None,
             services: tokio::sync::mpsc::unbounded_channel().0,
+            state: watch::channel(Arc::new(engine.state())).0,
         };
-        let engine = Engine::new(Config::default_single());
-        let mut ended = spawn_engine(engine, engine_receiver, outputs, "test");
+        let mut ended = spawn_engine(engine, engine_receiver, outputs);
         assert!(matches!(
             ended.try_recv(),
             Err(oneshot::error::TryRecvError::Empty)

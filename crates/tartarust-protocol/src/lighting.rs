@@ -1,6 +1,8 @@
 //! Argument layouts are transcribed from `razer_chroma_extended_matrix_*` in OpenRazer
 //! `razerchromacommon.c`.
 
+use serde::{Deserialize, Serialize};
+
 use crate::{
     command::{Command, TransactionId},
     error::ProtocolError,
@@ -31,10 +33,13 @@ pub const MATRIX_ROWS: usize = 1;
 /// firmware v1.02).
 pub const MATRIX_COLUMNS: usize = 21;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rgb {
+    #[serde(rename = "r")]
     pub red: u8,
+    #[serde(rename = "g")]
     pub green: u8,
+    #[serde(rename = "b")]
     pub blue: u8,
 }
 
@@ -46,7 +51,8 @@ impl Rgb {
 
 /// Values are OpenRazer's `WAVE_LEFT` and `WAVE_RIGHT`. There is no wire capture for this device, so
 /// they are not verified on hardware.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 #[repr(u8)]
 pub enum WaveDirection {
     Left = 0x01,

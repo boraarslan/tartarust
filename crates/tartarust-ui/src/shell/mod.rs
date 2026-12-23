@@ -9,9 +9,10 @@ use gpui::{
     AnyView, Context, Div, Entity, FontWeight, ScrollDelta, ScrollWheelEvent, Stateful, Window,
     div, px, transparent_black,
 };
+use tartarust_ipc::KeypadPresence;
 
-use crate::elements::{InstrumentStyle, ViewCallback, column, dismiss_layer, status_led};
-use crate::model::{AppState, Layer};
+use crate::elements::{InstrumentStyle, Notice, ViewCallback, column, dismiss_layer, status_led};
+use crate::model::{AppState, Layer, Link};
 use crate::screens::Screen;
 use crate::theme::{self, palette, scaled};
 
@@ -25,41 +26,44 @@ enum ShellMenu {
 }
 
 struct ChromeState {
-    offline: bool,
+    link: Link,
     start_failure: Option<String>,
-    device_connected: bool,
+    keypad: KeypadPresence,
     unsaved: bool,
     profile_names: Vec<String>,
-    active_profile: usize,
-    daemon_version: Option<String>,
+    opened_profile: String,
+    active_profile: Option<String>,
+    daemon_build: Option<String>,
+    /// What the user should know or do, the most recent first.
+    messages: Vec<String>,
 }
 
 impl ChromeState {
     fn new(state: &AppState) -> Self {
+        let is_live = state.is_editable();
+        let refusal = state.refusal.iter().map(ToString::to_string);
+        let problems = state.problems.iter().map(ToString::to_string);
         Self {
-            offline: state.offline,
-            start_failure: state.start_failure.clone().filter(|_| state.offline),
-            device_connected: state.device.connected,
-            unsaved: state.unsaved && !state.offline,
-            profile_names: state
-                .profiles
-                .iter()
-                .map(|profile| profile.name.clone())
-                .collect(),
-            active_profile: state.active_profile,
-            daemon_version: state
-                .status
-                .as_ref()
-                .map(|status| status.daemon_version.clone()),
+            link: state.link.clone(),
+            start_failure: state
+                .start_failure
+                .clone()
+                .filter(|_| state.link == Link::Offline),
+            keypad: state.keypad.presence,
+            unsaved: state.unsaved && is_live,
+            profile_names: match state.has_settings() {
+                true => state.config.profiles.keys().cloned().collect(),
+                false => Vec::new(),
+            },
+            opened_profile: state.opened_profile.clone(),
+            active_profile: state.has_settings().then(|| state.active_profile.clone()),
+            daemon_build: state.daemon_build.clone(),
+            messages: refusal.chain(problems).filter(|_| is_live).collect(),
         }
     }
 
-    fn active_profile_name(&self) -> Option<&String> {
-        self.profile_names.get(self.active_profile)
-    }
-
     fn link_led(&self) -> Div {
-        status_led((!self.offline).then(palette::live))
+        status_led((self.link == Link::Live).then(palette::live))
     }
 }
 
@@ -98,7 +102,7 @@ impl Shell {
     }
 
     fn open_screen(&mut self, screen: Screen, window: &mut Window, context: &mut Context<Self>) {
-        // The calibration view polls the daemon for as long as it exists.
+        // The daemon sends pressures for as long as the calibration view exists.
         if screen != Screen::Calibration {
             self.views.remove(&Screen::Calibration);
         }
@@ -179,7 +183,10 @@ impl Shell {
 
 impl Render for Shell {
     fn render(&mut self, _window: &mut Window, context: &mut Context<Self>) -> impl IntoElement {
-        let chrome = ChromeState::new(self.store.read(context));
+        let state = self.store.read(context);
+        let chrome = ChromeState::new(state);
+        let has_settings = state.has_settings();
+        let notice = link_notice(state);
         let menu = self.open_menu.map(|menu| match menu {
             ShellMenu::Profiles => self.profile_menu(&chrome, context),
             ShellMenu::Daemon => self.daemon_menu(&chrome, context),
@@ -199,9 +206,28 @@ impl Render for Shell {
             .child(self.tab_rail(context))
             .child(
                 div()
+                    .relative()
                     .flex_1()
                     .min_h_0()
-                    .children(self.views.get(&self.screen).cloned()),
+                    .when(has_settings, |content| {
+                        content.children(self.views.get(&self.screen).cloned())
+                    })
+                    .when_some(notice, |content, notice| {
+                        content.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .occlude()
+                                .bg(palette::scrim())
+                                .child(
+                                    div()
+                                        .px(scaled(22.))
+                                        .pt(scaled(22.))
+                                        .bg(palette::chassis())
+                                        .child(notice),
+                                ),
+                        )
+                    }),
             )
             .child(self.status_bar(&chrome, context))
             .when_some(menu, |shell, menu| {
@@ -213,4 +239,41 @@ impl Render for Shell {
                     .child(menu)
             })
     }
+}
+
+/// Covers the screens while nothing can be edited.
+fn link_notice(state: &AppState) -> Option<Notice> {
+    let (headline, detail) = match &state.link {
+        Link::Live | Link::Sample => return None,
+        Link::Connecting => ("Connecting to the daemon", String::new()),
+        Link::Offline if state.unsaved => (
+            "The daemon does not run",
+            " — start it from the menu at the bottom left. Edits that were not saved are lost."
+                .into(),
+        ),
+        Link::Offline => (
+            "The daemon does not run",
+            " — start it from the menu at the bottom left.".into(),
+        ),
+        Link::BrokenConfig { line, reason } => {
+            let place = line.map_or(String::new(), |line| format!("line {line}: "));
+            (
+                "The config file is broken",
+                format!(" — {place}{reason}. Repair it, then restart the daemon."),
+            )
+        }
+        Link::OutdatedDaemon => (
+            "The running daemon is older than this app",
+            " — restart it from the menu at the bottom left.".into(),
+        ),
+        Link::OutdatedClient => (
+            "This app is older than the running daemon",
+            " — close it and start it again.".into(),
+        ),
+    };
+    Some(Notice {
+        glyph: "○",
+        headline,
+        detail: detail.into(),
+    })
 }

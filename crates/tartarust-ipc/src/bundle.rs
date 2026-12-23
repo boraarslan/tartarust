@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
 
+use crate::config::Config;
+use crate::edit::Refusal;
 use crate::model::{Macro, Profile, ProfileExport, referenced_macro_names};
 
 #[derive(Debug)]
@@ -16,6 +18,20 @@ struct ConfigProfiles {
     profiles: BTreeMap<String, Profile>,
     #[serde(default)]
     macros: BTreeMap<String, Macro>,
+}
+
+/// The profile with the macros that its keys play.
+pub fn export(config: &Config, profile_name: &str) -> Result<ProfileExport, Refusal> {
+    let Some(profile) = config.profiles.get(profile_name) else {
+        return Err(Refusal::NoSuchProfile {
+            name: profile_name.into(),
+        });
+    };
+    let macros = referenced_macro_names(profile)
+        .iter()
+        .filter_map(|name| config.macros.get(name).cloned())
+        .collect();
+    Ok(ProfileExport::new(profile.clone(), macros))
 }
 
 pub fn to_toml(bundle: &ProfileExport) -> Result<String, String> {
@@ -45,7 +61,9 @@ pub fn parse(text: &str) -> Result<ImportSource, String> {
             toml::from_str(text).map_err(|error| format!("invalid profile bundle: {error}"))?;
         bundle.validate()?;
         for bundled_macro in &bundle.macros {
-            bundled_macro.validate()?;
+            bundled_macro
+                .validate()
+                .map_err(|refusal| refusal.to_string())?;
         }
         return Ok(ImportSource::Bundle(bundle));
     }

@@ -22,7 +22,7 @@ pub const SPACE_FOR_DRAWER: f32 = DRAWER_WIDTH + DRAWER_INSET + 22.0;
 impl Calibration {
     pub(super) fn key_editor(&self, key_id: KeyId, context: &Context<Self>) -> Option<Div> {
         let edit = self.key_edit.as_ref()?;
-        let config = self.config_of(key_id)?;
+        let (_, settings) = self.settings_of(key_id, context)?;
         let mut marks = vec![
             (edit.release, palette::mute()),
             (edit.actuation, palette::rust()),
@@ -39,7 +39,7 @@ impl Calibration {
 
         let heading = panel_title(format!(
             "{} · #{}",
-            title_case_key(&config.key_name),
+            title_case_key(&settings.key_name),
             edit.index
         ))
         .flex()
@@ -139,21 +139,15 @@ impl Calibration {
                 "No keys selected — click caps on the board to add them.",
             ));
         }
-        // Without the daemon a cap can be selected but has no settings.
-        if self.multi_selected_configs().next().is_none() {
-            return drawer.child(note(
-                "The selected caps have no analog config to edit — daemon offline?",
-            ));
-        }
 
         let deepest_pressure = self
-            .multi_selected_configs()
-            .map(|config| self.animation.level(config.index))
+            .multi_selected_settings(context)
+            .map(|(index, _)| self.animation.level(index))
             .max()
             .unwrap_or(0);
         let key_names = self
-            .multi_selected_configs()
-            .map(|config| title_case_key(&config.key_name))
+            .multi_selected_settings(context)
+            .map(|(_, settings)| title_case_key(&settings.key_name))
             .collect::<Vec<_>>()
             .join(", ");
         drawer

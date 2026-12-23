@@ -26,13 +26,14 @@ crates:
   package plus all six member crates inherit it with `version.workspace = true`.
   Do not add a literal `version = "x.y.z"` to any member crate; that would let
   them drift.
-- **Current version: `0.2.0`.** To release a new version, edit that single
+- **Current version: `0.3.0`.** To release a new version, edit that single
   `[workspace.package].version` field and everything moves together.
 - **Semver intent:** pre-1.0, treat `0.MINOR.PATCH` as breaking-allowed on
   `MINOR`. The `tartarust-ipc` wire schema is the compatibility surface between a
-  running daemon and its clients — a breaking IPC change is a `MINOR` bump, and a
-  running daemon rejects request variants it does not know, so restart the daemon
-  after IPC changes.
+  running daemon and its clients. With every change to a message, raise
+  `PROTOCOL_VERSION`, store its new samples (the failing test in `tartarust-ipc` says
+  how) and bump `MINOR`. The daemon turns away clients with another number, so restart
+  it after IPC changes.
 
 ## Common commands
 
@@ -47,7 +48,8 @@ cargo build --bin tartarust-ui && ./scripts/headless-screenshot.sh ./target/debu
 
 - **The UI is headless-only in dev.** Never spawn a `tartarust-ui` window on a
   physical display — run it exclusively inside the headless `cage` harness
-  (`scripts/headless-screenshot.sh`). The harness sets
+  (`scripts/headless-screenshot.sh`). It shows sample data unless
+  `TARTARUST_UI_SAMPLE_DATA=0`, which connects to `TARTARUST_SOCKET`. The harness sets
   `TARTARUST_UI_NO_AUTOSTART=1` and `TARTARUST_UI_NO_DESKTOP_INSTALL=1`.
 - **The daemon is the single device owner.** Exactly one process holds the
   device (`hidraw` + EVIOCGRAB on every keyboard node of the keypad, boot as

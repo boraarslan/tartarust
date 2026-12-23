@@ -8,6 +8,7 @@
 #   HEADLESS_OUTPUT        PNG path (default: ./screenshots/ui.png)
 #   SETTLE_SECS            wait before the screenshot (default: 3)
 #   CAGE_TIMEOUT           hard kill after this many seconds (default: 30)
+#   TARTARUST_UI_SAMPLE_DATA  0 to connect to the daemon at TARTARUST_SOCKET (default: 1)
 #   HEADLESS_WLR_RENDERER  gles2 (default) or vulkan; pixman has no dmabuf, which GPUI
 #                          needs to present
 set -euo pipefail
@@ -46,6 +47,7 @@ export XDG_SESSION_TYPE=wayland
 # A daemon started by the UI would grab the real keypad while the user types.
 export TARTARUST_UI_NO_AUTOSTART=1
 export TARTARUST_UI_NO_DESKTOP_INSTALL=1
+export TARTARUST_UI_SAMPLE_DATA="${TARTARUST_UI_SAMPLE_DATA:-1}"
 
 export GDK_BACKEND=wayland
 export WEBKIT_DISABLE_COMPOSITING_MODE=1

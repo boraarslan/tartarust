@@ -8,14 +8,13 @@ rust-version.workspace = true
 description = "Shared request/response schema between the daemon and its clients (UI, CLI)."
 
 [dependencies]
+tartarust-protocol = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
 toml = { version = "0.8", optional = true }
 
 [features]
 bundle = ["dep:toml"]
-
-[dev-dependencies]
-serde_json = { workspace = true }
 
 [lints]
 workspace = true

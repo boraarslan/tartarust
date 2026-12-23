@@ -12,10 +12,10 @@ use evdev::KeyCode;
 use tartarust_daemon::ipc_server::EngineMessage;
 use tartarust_hid::fake::FakeKeypad;
 use tartarust_ipc::config::Config;
-use tartarust_ipc::{BindAction, Macro, MacroStep, Request};
+use tartarust_ipc::{Actuation, BindAction, Edit, Macro, MacroStep, Request};
 use tartarust_protocol::device;
 
-use support::{TestDaemon, wait_until};
+use support::{TestDaemon, ask, state, wait_until};
 
 /// What one USB command takes on the real keypad.
 const COMMAND_DURATION: Duration = Duration::from_millis(16);
@@ -24,11 +24,11 @@ const MEDIAN_LIMIT: Duration = Duration::from_millis(1);
 
 const DRAG_STEPS: u8 = 60;
 const FRAME: Duration = Duration::from_micros(16_667);
-/// The UI sends from a pool with one thread per CPU.
-const UI_WORKERS: usize = 16;
+/// Many more than the UI, which sends one request after another.
+const CLIENTS: usize = 16;
 
-/// Sends `requests` of every step as the UI does while a slider moves: each on its own
-/// connection, followed by a status request, without waiting for the one before.
+/// Sends `requests` of every step while a slider moves: each on its own connection, followed
+/// by a request for the state, without waiting for the one before.
 fn median_delay_while_dragging(
     test_name: &str,
     requests: impl Fn(u8) -> Vec<Request>,
@@ -44,15 +44,15 @@ fn median_delay_while_dragging(
 
     let (request_sender, request_receiver) = mpsc::channel::<Request>();
     let request_queue = Mutex::new(request_receiver);
-    let client = &daemon.client;
+    let socket = &daemon.socket;
     let mut delays = std::thread::scope(|scope| {
-        for _ in 0..UI_WORKERS {
+        for _ in 0..CLIENTS {
             scope.spawn(|| {
                 loop {
                     let next = request_queue.lock().unwrap().recv();
                     let Ok(request) = next else { return };
-                    client.request(&request);
-                    client.status();
+                    ask(socket, &request).unwrap();
+                    state(socket);
                 }
             });
         }
@@ -81,7 +81,10 @@ fn median_delay_while_dragging(
 #[test]
 fn dragging_the_brightness_does_not_delay_keys() {
     let (daemon, median) = median_delay_while_dragging("drag-brightness", |step| {
-        vec![Request::SetBrightness { level: step }]
+        vec![Request::Edit(Edit::SetBrightness {
+            profile: "default".into(),
+            brightness: step,
+        })]
     });
     assert!(median < MEDIAN_LIMIT, "median {median:?}");
 
@@ -94,23 +97,22 @@ fn dragging_the_brightness_does_not_delay_keys() {
 #[test]
 fn dragging_the_actuation_of_all_keys_does_not_delay_keys() {
     let (_, median) = median_delay_while_dragging("drag-actuation", |step| {
-        (0..20)
-            .map(|index| Request::SetActuation {
+        let keys = (0..20)
+            .map(|index| Actuation {
                 index,
                 actuation_point: 60 + step,
                 release_point: 40,
-                second_actuation_point: None,
-                second_action: None,
+                second_step: None,
             })
-            .collect()
+            .collect();
+        vec![Request::Edit(Edit::SetActuation { keys })]
     });
     assert!(median < MEDIAN_LIMIT, "median {median:?}");
 }
 
 #[test]
 fn saving_does_not_delay_keys() {
-    let (_, median) =
-        median_delay_while_dragging("saving", |_| vec![Request::SaveProfile { name: None }]);
+    let (_, median) = median_delay_while_dragging("saving", |_| vec![Request::Save]);
     assert!(median < MEDIAN_LIMIT, "median {median:?}");
 }
 

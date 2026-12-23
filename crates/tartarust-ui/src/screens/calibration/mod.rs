@@ -6,42 +6,29 @@ mod travel;
 
 use std::collections::BTreeSet;
 use std::rc::Rc;
-use std::time::Duration;
 
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Context, Div, Entity, Task, Window};
-use tartarust_ipc::{
-    AnalogKeyConfig, AnalogState, DEFAULT_ACTUATION_POINT, DEFAULT_RELEASE_POINT, Request,
-};
+use gpui::{AnyElement, App, Context, Div, Entity, Task, WeakEntity, Window};
+use tartarust_ipc::config::{AnalogKey, InputMode};
+use tartarust_ipc::{DEFAULT_ACTUATION_POINT, DEFAULT_RELEASE_POINT, Edit, KeypadPresence};
 
-use self::key_edit::{DEEPEST_FIRST_STEP, KeyEdit, actuation_request};
+use self::key_edit::{DEEPEST_FIRST_STEP, KeyEdit, ordered_actuation};
 use self::pressure::PressureAnimation;
 use self::threshold::{Threshold, ThresholdControls};
 use crate::elements::{
     Button, Notice, PopupLayer, ViewCallback, bench_stage, dismiss_layer, floating,
     redraw_next_frame, row, screen_frame,
 };
-use crate::ipc;
 use crate::key_picker::{KeyPicker, KeyPickerEvent};
 use crate::keypad::{CapPhase, CapPointer, Keypad, KeypadMode, PointerHandler};
-use crate::model::{AppState, KeyId, Layer};
+use crate::model::{AppState, KeyId, Layer, Link};
 use crate::store;
 use crate::theme::{palette, scaled};
-
-const POLL_INTERVAL: Duration = Duration::from_millis(50);
-
-#[derive(PartialEq)]
-enum AnalogLink {
-    /// Not asked yet, which is no reason to report the daemon as offline.
-    Pending,
-    Offline,
-    Live(AnalogState),
-}
 
 pub struct Calibration {
     store: Entity<AppState>,
     /// Kept out of the store, or every pressure change would redraw the whole window.
-    analog: AnalogLink,
+    pressures: Vec<u8>,
     animation: PressureAnimation,
     controls: ThresholdControls,
     /// The field that is being typed in. Rewriting its text would move the caret.
@@ -58,8 +45,8 @@ pub struct Calibration {
     bulk_actuation: u8,
     bulk_release: u8,
 
-    /// Dropping the task stops the poll.
-    _poll: Task<()>,
+    /// Dropping the task tells the daemon to stop.
+    _pressure_watch: Task<()>,
 }
 
 impl Calibration {
@@ -85,9 +72,19 @@ impl Calibration {
             })
             .detach();
 
+        let pressures = store::watch_pressure(&store, context);
+        let watch = context.spawn(async move |calibration: WeakEntity<Self>, context| {
+            while let Ok(pressures) = pressures.recv().await {
+                let _ = calibration.update(context, |calibration, context| {
+                    calibration.pressures = pressures;
+                    context.notify();
+                });
+            }
+        });
+
         let mut calibration = Self {
             store,
-            analog: AnalogLink::Pending,
+            pressures: Vec::new(),
             animation: PressureAnimation::default(),
             controls: ThresholdControls::new(window, context),
             typing_in: None,
@@ -99,7 +96,7 @@ impl Calibration {
             dragging: false,
             bulk_actuation: DEFAULT_ACTUATION_POINT,
             bulk_release: DEFAULT_RELEASE_POINT,
-            _poll: poll_analog_state(context),
+            _pressure_watch: watch,
         };
         // The headless harness cannot click, so it can start in Edit Mode.
         if std::env::var("TARTARUST_CAL_EDIT").as_deref() == Ok("1") {
@@ -108,45 +105,33 @@ impl Calibration {
         calibration
     }
 
-    fn analog_state(&self) -> Option<&AnalogState> {
-        match &self.analog {
-            AnalogLink::Live(state) => Some(state),
-            AnalogLink::Pending | AnalogLink::Offline => None,
-        }
-    }
-
-    fn configs(&self) -> &[AnalogKeyConfig] {
-        self.analog_state()
-            .map_or(&[], |state| state.keys.as_slice())
-    }
-
-    fn config_of(&self, key_id: KeyId) -> Option<&AnalogKeyConfig> {
+    /// With the key's position in the pressure report.
+    fn settings_of<'app>(
+        &self,
+        key_id: KeyId,
+        app_context: &'app App,
+    ) -> Option<(u8, &'app AnalogKey)> {
         let key_name = key_id.evdev_name()?;
-        self.configs()
-            .iter()
-            .find(|config| config.key_name == key_name)
+        self.store
+            .read(app_context)
+            .analog_keys()
+            .find(|(_, settings)| settings.key_name == key_name)
     }
 
-    fn multi_selected_configs(&self) -> impl Iterator<Item = &AnalogKeyConfig> {
+    fn multi_selected_settings<'app>(
+        &self,
+        app_context: &'app App,
+    ) -> impl Iterator<Item = (u8, &'app AnalogKey)> {
         self.multi_selected
             .iter()
-            .filter_map(|&key_id| self.config_of(key_id))
-    }
-
-    fn customized_keys(&self) -> BTreeSet<KeyId> {
-        self.configs()
-            .iter()
-            .filter(|config| config.is_custom())
-            .filter_map(|config| KeyId::from_analog_name(&config.key_name))
-            .collect()
+            .filter_map(|&key_id| self.settings_of(key_id, app_context))
     }
 
     fn animate_pressures(&mut self, window: &mut Window, context: &mut Context<Self>) {
-        let analog = match &self.analog {
-            AnalogLink::Live(state) => Some(state),
-            AnalogLink::Pending | AnalogLink::Offline => None,
-        };
-        if self.animation.advance(analog) {
+        if self.store.read(context).link != Link::Live {
+            self.pressures.clear();
+        }
+        if self.animation.advance(&self.pressures) {
             let view = context.entity().downgrade();
             window.on_next_frame(move |_, app_context| {
                 let _ = view.update(app_context, |_, context| context.notify());
@@ -166,12 +151,10 @@ impl Calibration {
     }
 
     fn open_edit_mode(&mut self, window: &mut Window, context: &mut Context<Self>) {
-        let (actuation, release) = self
-            .multi_selected_configs()
-            .next()
-            .map_or((DEFAULT_ACTUATION_POINT, DEFAULT_RELEASE_POINT), |config| {
-                (config.actuation_point, config.release_point)
-            });
+        let (actuation, release) = self.multi_selected_settings(context).next().map_or(
+            (DEFAULT_ACTUATION_POINT, DEFAULT_RELEASE_POINT),
+            |(_, settings)| (settings.actuation_point, settings.release_point),
+        );
         self.bulk_actuation = actuation;
         self.bulk_release = release;
         self.show_thresholds(window, context);
@@ -358,26 +341,25 @@ impl Calibration {
         }
     }
 
-    fn send_key_edit(&mut self, app_context: &mut App) {
-        if let Some(edit) = self.key_edit.as_mut() {
-            store::submit(&self.store, edit.send(), app_context);
+    fn send_key_edit(&self, app_context: &mut App) {
+        if let Some(edit) = &self.key_edit {
+            let keys = vec![edit.actuation()];
+            store::edit(&self.store, Edit::SetActuation { keys }, app_context);
         }
     }
 
     /// Every key keeps its own second step.
     fn send_bulk_thresholds(&self, app_context: &mut App) {
-        for config in self.multi_selected_configs() {
-            let second_step = config
-                .second_actuation_point
-                .map(|point| (point, config.second_action.clone()));
-            let request = actuation_request(
-                config.index,
-                self.bulk_actuation,
-                self.bulk_release,
-                second_step,
-            );
-            store::submit(&self.store, request, app_context);
-        }
+        let keys = self
+            .multi_selected_settings(app_context)
+            .map(|(index, settings)| {
+                let second_step = settings
+                    .second_actuation_point
+                    .zip(settings.second_action.clone());
+                ordered_actuation(index, self.bulk_actuation, self.bulk_release, second_step)
+            })
+            .collect();
+        store::edit(&self.store, Edit::SetActuation { keys }, app_context);
     }
 
     fn set_second_step(&mut self, enabled: bool, window: &mut Window, context: &mut Context<Self>) {
@@ -416,23 +398,16 @@ impl Calibration {
     }
 
     fn reset_all_keys(&mut self, _window: &mut Window, context: &mut Context<Self>) {
-        let requests: Vec<Request> = self
-            .configs()
-            .iter()
-            .filter(|config| config.is_custom())
-            .map(|config| {
-                actuation_request(
-                    config.index,
-                    DEFAULT_ACTUATION_POINT,
-                    DEFAULT_RELEASE_POINT,
-                    None,
-                )
+        let state = self.store.read(context);
+        let keys = state
+            .analog_keys()
+            .filter(|(_, settings)| settings.is_custom())
+            .map(|(index, _)| {
+                ordered_actuation(index, DEFAULT_ACTUATION_POINT, DEFAULT_RELEASE_POINT, None)
             })
             .collect();
         self.close_key_editor(context);
-        for request in requests {
-            store::submit(&self.store, request, context);
-        }
+        store::edit(&self.store, Edit::SetActuation { keys }, context);
     }
 
     /// Returns the key whose editor is open.
@@ -446,35 +421,33 @@ impl Calibration {
             .read(context)
             .selected_key
             .filter(|_| !self.edit_mode);
-        let Some((key_id, config)) =
-            selected.and_then(|key_id| Some((key_id, self.config_of(key_id)?.clone())))
-        else {
+        let Some((key_id, index, settings)) = selected.and_then(|key_id| {
+            let (index, settings) = self.settings_of(key_id, context)?;
+            Some((key_id, index, settings.clone()))
+        }) else {
             self.key_edit = None;
             self.picker_open = false;
             return None;
         };
 
-        let same_key = self
+        let is_current = self
             .key_edit
             .as_ref()
-            .filter(|edit| edit.index == config.index);
-        match same_key {
-            Some(edit) if !edit.differs_from(&config) => {}
-            // Too early to tell whether the poll is behind or someone else changed the
-            // key. An idle keypad causes no more redraws, so look again next frame.
-            Some(edit) if edit.sent_recently() => redraw_next_frame(context),
-            _ => {
-                self.key_edit = Some(KeyEdit::new(&config));
-                self.picker_open = false;
-                self.show_thresholds(window, context);
-                redraw_next_frame(context);
-            }
+            .is_some_and(|edit| edit.index == index && !edit.differs_from(&settings));
+        if !is_current {
+            self.key_edit = Some(KeyEdit::new(index, &settings));
+            self.picker_open = false;
+            self.show_thresholds(window, context);
+            redraw_next_frame(context);
         }
         Some(key_id)
     }
 
     fn toolbar(&self, context: &Context<Self>) -> Div {
-        let any_customized = self.configs().iter().any(AnalogKeyConfig::is_custom);
+        let state = self.store.read(context);
+        let any_customized = state
+            .analog_keys()
+            .any(|(_, settings)| settings.is_custom());
         let toggle_label = if self.edit_mode {
             "Exit Edit Mode"
         } else {
@@ -497,22 +470,30 @@ impl Calibration {
             )
     }
 
-    fn notice(&self) -> Option<Notice> {
-        match &self.analog {
-            AnalogLink::Pending => None,
-            AnalogLink::Offline => Some(Notice {
-                glyph: "○",
-                headline: "Daemon offline",
-                detail: " — start it from the menu at the bottom left to read live key pressure and edit actuation.",
-            }),
-            AnalogLink::Live(state) if !state.analog_active => Some(Notice {
-                glyph: "⚠",
-                headline: "Analog mode is off",
-                detail: " — set input_mode = \"analog\" in the daemon config to calibrate per-key \
-                         pressure.",
-            }),
-            AnalogLink::Live(_) => None,
+    fn notice(&self, app_context: &App) -> Option<Notice> {
+        let state = self.store.read(app_context);
+        if state.keypad.has_pressure {
+            return None;
         }
+        let (headline, detail) = match (state.config.input_mode, state.keypad.presence) {
+            (InputMode::Digital, _) => (
+                "Analog mode is off",
+                " — set input_mode = \"analog\" in the daemon config to calibrate per-key pressure.",
+            ),
+            (InputMode::Analog, KeypadPresence::Attached) => (
+                "The keypad sends no pressure",
+                " — it does not stay in analog mode. Unplug it and plug it in again.",
+            ),
+            (InputMode::Analog, _) => (
+                "No keypad",
+                " — the live pressure shows once the daemon can use one.",
+            ),
+        };
+        Some(Notice {
+            glyph: "⚠",
+            headline,
+            detail: detail.into(),
+        })
     }
 
     fn pointer_handler(&self, context: &Context<Self>) -> PointerHandler {
@@ -523,37 +504,20 @@ impl Calibration {
     }
 
     fn keypad(&self, key_editor: Option<AnyElement>, context: &Context<Self>) -> Keypad {
-        let pressures = self.animation.for_keypad(self.analog_state());
+        let state = self.store.read(context);
+        let pressures = self.animation.for_keypad(state.analog_keys());
+        let customized = state
+            .analog_keys()
+            .filter(|(_, settings)| settings.is_custom())
+            .filter_map(|(_, settings)| KeyId::from_analog_name(&settings.key_name))
+            .collect();
         Keypad::new(KeypadMode::Pressure(pressures), Layer::Base)
             .multi_selected(self.multi_selected.clone())
-            .customized(self.customized_keys())
-            .selected(self.store.read(context).selected_key)
+            .customized(customized)
+            .selected(state.selected_key)
             .on_cap_pointer(self.pointer_handler(context))
             .popover(key_editor)
     }
-}
-
-/// Asks first and then waits, so the first answer arrives without a delay.
-fn poll_analog_state(context: &Context<Calibration>) -> Task<()> {
-    context.spawn(async move |calibration, context| {
-        loop {
-            let answer = context
-                .background_executor()
-                .spawn(async { ipc::get_analog_state() })
-                .await
-                .map_or(AnalogLink::Offline, AnalogLink::Live);
-            let updated = calibration.update(context, |calibration, context| {
-                if calibration.analog != answer {
-                    calibration.analog = answer;
-                    context.notify();
-                }
-            });
-            if updated.is_err() {
-                return;
-            }
-            context.background_executor().timer(POLL_INTERVAL).await;
-        }
-    })
 }
 
 impl Render for Calibration {
@@ -571,7 +535,7 @@ impl Render for Calibration {
         .when(self.edit_mode, |screen| {
             screen.pr(scaled(panels::SPACE_FOR_DRAWER))
         })
-        .children(self.notice())
+        .children(self.notice(context))
         .child(self.toolbar(context))
         // Before the stage, so the keypad stays bright and clickable on top of it.
         .when(key_editor.is_some(), |screen| {

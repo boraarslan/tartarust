@@ -2,27 +2,27 @@
 // Every test binary compiles this module and uses only a part of it.
 #![allow(dead_code)]
 
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use evdev::uinput::VirtualDevice;
 use evdev::{AttributeSet, Device, EventType, InputEvent, KeyCode, KeyEvent};
-use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::watch;
 
 use tartarust_daemon::engine::Engine;
 use tartarust_daemon::input::{self, DeviceNode};
-use tartarust_daemon::ipc_server::{self, EngineMessage};
+use tartarust_daemon::ipc_server::{self, EngineMessage, Pressures, Sources};
 use tartarust_daemon::link::{Link, LinkParts};
 use tartarust_daemon::output;
 use tartarust_daemon::pipeline::{self, EngineOutputs};
 use tartarust_daemon::services;
 use tartarust_hid::fake::FakeKeypad;
 use tartarust_hid::{AnalogReader, Transport};
+use tartarust_ipc::client::Client;
 use tartarust_ipc::config::Config;
-use tartarust_ipc::{DaemonStatus, Request, Response};
+use tartarust_ipc::{DaemonState, Edit, KeypadPresence, Refusal, Request, ServerMessage};
 use tartarust_protocol::device;
 
 /// Set in CI, where a missing uinput has to fail instead of skipping the tests.
@@ -115,6 +115,7 @@ impl Loopback {
             .expect("non-blocking output device");
 
         let (engine_sender, engine_receiver) = mpsc::channel();
+        let engine = Engine::new(config);
         let keypad = FakeKeypad::new(Duration::ZERO);
         let outputs = EngineOutputs {
             write_frame: Some(Box::new(move |frame: &[InputEvent]| {
@@ -122,8 +123,9 @@ impl Loopback {
             })),
             device: None,
             services: tokio::sync::mpsc::unbounded_channel().0,
+            state: watch::channel(Arc::new(engine.state())).0,
         };
-        pipeline::spawn_engine(Engine::new(config), engine_receiver, outputs, "test");
+        pipeline::spawn_engine(engine, engine_receiver, outputs);
         Loopback {
             keypad,
             engine_sender,
@@ -152,6 +154,7 @@ impl Loopback {
             transport: Transport::over(self.keypad.clone()),
             nodes,
             reader,
+            pressures: watch::channel([0; _]).0,
             grab: input::grab_unchecked,
         };
         start_link(parts, &self.engine_sender);
@@ -159,11 +162,14 @@ impl Loopback {
 
     /// Makes the device thread send a command.
     pub fn change_lighting(&self) {
-        let request = Request::SetBrightness { level: 9 };
+        let edit = Edit::SetBrightness {
+            profile: "default".into(),
+            brightness: 9,
+        };
         let (reply_sender, _reply_receiver) = tokio::sync::oneshot::channel();
         let _ = self
             .engine_sender
-            .send(EngineMessage::Ipc(request, reply_sender));
+            .send(EngineMessage::Edit(edit, reply_sender));
     }
 
     /// Waits until `expected_count` key events arrived or the time is up.
@@ -237,9 +243,9 @@ pub struct TestDaemon {
     pub engine_sender: Sender<EngineMessage>,
     /// What would go to the virtual keyboard.
     pub frame_receiver: Receiver<Vec<InputEvent>>,
-    pub quit_receiver: UnboundedReceiver<()>,
     pub keypad: FakeKeypad,
-    pub client: Client,
+    pub pressures: watch::Sender<Pressures>,
+    pub socket: PathBuf,
     directory: PathBuf,
 }
 
@@ -254,7 +260,9 @@ impl TestDaemon {
         let (engine_sender, engine_receiver) = mpsc::channel();
         let (frame_sender, frame_receiver) = mpsc::channel();
         let (service_sender, service_receiver) = tokio::sync::mpsc::unbounded_channel();
-        let (quit_sender, quit_receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (pressures, pressure_receiver) = watch::channel([0; _]);
+        let engine = Engine::new(config);
+        let (state_sender, state) = watch::channel(Arc::new(engine.state()));
         let outputs = EngineOutputs {
             write_frame: Some(Box::new(move |frame: &[InputEvent]| {
                 let _ = frame_sender.send(frame.to_vec());
@@ -262,13 +270,15 @@ impl TestDaemon {
             })),
             device: None,
             services: service_sender,
+            state: state_sender,
         };
-        pipeline::spawn_engine(Engine::new(config), engine_receiver, outputs, "test");
+        pipeline::spawn_engine(engine, engine_receiver, outputs);
 
         let parts = LinkParts {
             transport: Transport::over(keypad.clone()),
             nodes: Vec::new(),
             reader: None,
+            pressures: watch::channel([0; _]).0,
             grab: input::grab_unchecked,
         };
         start_link(parts, &engine_sender);
@@ -288,20 +298,22 @@ impl TestDaemon {
                 ));
                 let (listener, _lock) = ipc_server::bind(&socket).await.expect("bind socket");
                 ready_sender.send(()).expect("the test waits for this");
-                ipc_server::serve(listener, server_sender, quit_sender).await;
+                let sources = Sources {
+                    engine_sender: server_sender,
+                    state,
+                    pressures: pressure_receiver,
+                };
+                ipc_server::serve(listener, sources).await;
             });
         });
         ready_receiver.recv().expect("the IPC server started");
-        let client = Client {
-            socket: directory.join("socket"),
-        };
 
         TestDaemon {
             engine_sender,
             frame_receiver,
-            quit_receiver,
             keypad,
-            client,
+            pressures,
+            socket: directory.join("socket"),
             directory,
         }
     }
@@ -344,34 +356,21 @@ impl Drop for TestDaemon {
     }
 }
 
-/// Opens a connection for each request, as the UI does.
-pub struct Client {
-    pub socket: PathBuf,
+/// Asks on a new connection, as the CLI does.
+pub fn ask(socket: &Path, request: &Request) -> Result<Vec<ServerMessage>, Refusal> {
+    let mut client = Client::connect(socket).expect("connect");
+    client.request(request).expect("a whole reply")
 }
 
-impl Client {
-    pub fn request(&self, request: &Request) -> Response {
-        let line = serde_json::to_string(request).expect("request serializes");
-        serde_json::from_str(&self.send_line(&line)).expect("reply parses")
+pub fn state(socket: &Path) -> DaemonState {
+    match ask(socket, &Request::GetState).as_deref() {
+        Ok([ServerMessage::State(state)]) => (**state).clone(),
+        other => panic!("expected the state, got {other:?}"),
     }
+}
 
-    pub fn send_line(&self, line: &str) -> String {
-        let mut stream = UnixStream::connect(&self.socket).expect("connect");
-        stream
-            .set_read_timeout(Some(Duration::from_secs(20)))
-            .expect("read timeout");
-        writeln!(stream, "{line}").expect("send");
-        let mut reply = String::new();
-        BufReader::new(stream).read_line(&mut reply).expect("reply");
-        reply
-    }
-
-    pub fn status(&self) -> DaemonStatus {
-        match self.request(&Request::GetStatus) {
-            Response::Status(status) => status,
-            other => panic!("expected a status, got {other:?}"),
-        }
-    }
+pub fn has_keypad(socket: &Path) -> bool {
+    state(socket).keypad.presence == KeypadPresence::Attached
 }
 
 /// Polls, because the device thread reports to the engine and not to the test.

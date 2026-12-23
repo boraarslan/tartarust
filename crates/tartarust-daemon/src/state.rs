@@ -2,6 +2,8 @@ use std::path::{Path, PathBuf};
 
 use tartarust_ipc::config::Config;
 
+use crate::engine::InvalidSettings;
+
 #[derive(Debug, thiserror::Error)]
 pub enum StateError {
     #[error("reading config {path}: {source}")]
@@ -9,8 +11,8 @@ pub enum StateError {
         path: PathBuf,
         source: std::io::Error,
     },
-    #[error("parsing config: {0}")]
-    Parse(#[from] toml::de::Error),
+    #[error("line {line}: {message}")]
+    Parse { line: usize, message: String },
     #[error("serializing config: {0}")]
     Serialize(#[from] toml::ser::Error),
     #[error("invalid config: {0}")]
@@ -22,8 +24,29 @@ pub enum StateError {
     },
 }
 
+impl From<StateError> for InvalidSettings {
+    fn from(error: StateError) -> Self {
+        match error {
+            StateError::Parse { line, message } => InvalidSettings {
+                line: Some(line),
+                reason: message,
+            },
+            other => InvalidSettings {
+                line: None,
+                reason: other.to_string(),
+            },
+        }
+    }
+}
+
 pub fn parse(toml_text: &str) -> Result<Config, StateError> {
-    let mut config: Config = toml::from_str(toml_text)?;
+    let mut config: Config = toml::from_str(toml_text).map_err(|error| {
+        let position = error.span().map_or(0, |span| span.start);
+        StateError::Parse {
+            line: toml_text[..position].matches('\n').count() + 1,
+            message: error.message().to_string(),
+        }
+    })?;
     config.analog.fill_default_keys();
     validate(&config)?;
     Ok(config)

@@ -1,6 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
+pub use tartarust_protocol::lighting::{Rgb, WaveDirection};
+
+use crate::edit::Refusal;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -77,29 +80,6 @@ pub enum Effect {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WaveDirection {
-    Left,
-    Right,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Rgb {
-    #[serde(rename = "r")]
-    pub red: u8,
-    #[serde(rename = "g")]
-    pub green: u8,
-    #[serde(rename = "b")]
-    pub blue: u8,
-}
-
-impl Rgb {
-    pub const fn new(red: u8, green: u8, blue: u8) -> Self {
-        Self { red, green, blue }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LightingState {
     pub effect: Effect,
@@ -146,16 +126,15 @@ pub struct Macro {
 
 impl Macro {
     /// Key names are not checked here; the daemon does that.
-    pub fn validate(&self) -> Result<(), String> {
-        for step in &self.steps {
-            if let MacroStep::Delay { milliseconds } = step
-                && *milliseconds > MAX_MACRO_DELAY_MS
-            {
-                return Err(format!(
-                    "macro \"{}\": delay of {milliseconds} ms exceeds the maximum of {MAX_MACRO_DELAY_MS} ms",
-                    self.name
-                ));
-            }
+    pub fn validate(&self) -> Result<(), Refusal> {
+        if self.name.is_empty() {
+            return Err(Refusal::EmptyName);
+        }
+        let is_too_long = |step: &MacroStep| matches!(step, MacroStep::Delay { milliseconds } if *milliseconds > MAX_MACRO_DELAY_MS);
+        if self.steps.iter().any(is_too_long) {
+            return Err(Refusal::DelayTooLong {
+                macro_name: self.name.clone(),
+            });
         }
         Ok(())
     }
@@ -264,13 +243,6 @@ pub fn referenced_macro_names(profile: &Profile) -> BTreeSet<String> {
         .collect()
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DeviceInfo {
-    pub firmware: Option<String>,
-    pub serial: Option<String>,
-    pub connected: bool,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -287,10 +259,10 @@ mod tests {
         macro_definition.steps.push(MacroStep::Delay {
             milliseconds: MAX_MACRO_DELAY_MS + 1,
         });
-        let error = macro_definition.validate().unwrap_err();
-        assert!(
-            error.contains("delay"),
-            "want a delay-cap error, got: {error}"
+        let macro_name = "m".into();
+        assert_eq!(
+            macro_definition.validate(),
+            Err(Refusal::DelayTooLong { macro_name })
         );
     }
 }

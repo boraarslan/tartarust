@@ -1,17 +1,27 @@
-//! Messages are newline-delimited JSON over a Unix domain socket, tagged by `kind`.
+//! Newline-delimited JSON over a Unix domain socket.
+//!
+//! A client sends [`Greeting::Hello`] first and gets a [`GreetingReply`]. After that every [`Request`]
+//! ends with [`ServerMessage::Done`] or [`ServerMessage::Refused`], in the order of the requests. After
+//! [`Request::Subscribe`] the whole [`DaemonState`] also arrives on its own after every change, and
+//! always before the reply to the request that caused it.
+
+use std::io;
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
 
 #[cfg(feature = "bundle")]
 pub mod bundle;
+pub mod client;
 pub mod config;
+pub mod edit;
 pub mod model;
 pub mod service;
 
-pub use config::{DEFAULT_ACTUATION_POINT, DEFAULT_RELEASE_POINT};
+pub use config::{Config, DEFAULT_ACTUATION_POINT, DEFAULT_RELEASE_POINT};
+pub use edit::{Actuation, Edit, Refusal, SecondStep};
 pub use model::{
-    BindAction, DeviceInfo, Effect, Layer, LightingState, Macro, MacroStep, PROFILE_EXPORT_FORMAT,
+    BindAction, Effect, Layer, LightingState, Macro, MacroStep, PROFILE_EXPORT_FORMAT,
     PROFILE_EXPORT_VERSION, Profile, ProfileExport, Rgb, ThumbAxisMode, WaveDirection,
     referenced_macro_names,
 };
@@ -19,174 +29,162 @@ pub use model::{
 /// The version and the commit it was built from.
 pub const BUILD_VERSION: &str = env!("TARTARUST_BUILD_VERSION");
 
-/// Bump on any breaking change to `Request` or `Response`.
-pub const PROTOCOL_VERSION: u32 = 0;
+/// Raise it with every change to a message. `samples/` has one file per number.
+pub const PROTOCOL_VERSION: u32 = 1;
 
-/// An empty `XDG_RUNTIME_DIR` counts as unset, otherwise the daemon and its clients would resolve a
-/// relative socket path against different working directories.
-pub fn default_socket_path() -> PathBuf {
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR")
-        .filter(|value| !value.is_empty())
-        .map_or_else(|| PathBuf::from("/tmp"), PathBuf::from);
-    runtime.join("tartarust.sock")
-}
+pub const MAX_LINE_BYTES: usize = 1024 * 1024;
 
-/// The daemon and every client must resolve the socket through this so they cannot disagree.
-pub fn socket_path() -> PathBuf {
-    match std::env::var_os("TARTARUST_SOCKET").filter(|value| !value.is_empty()) {
-        Some(path) => PathBuf::from(path),
-        None => default_socket_path(),
+/// The daemon and every client have to find the socket through this. Only the user can enter the
+/// directory it is in.
+pub fn socket_path() -> io::Result<PathBuf> {
+    let variable = |name| std::env::var_os(name).filter(|value| !value.is_empty());
+    if let Some(path) = variable("TARTARUST_SOCKET") {
+        return Ok(path.into());
+    }
+    match variable("XDG_RUNTIME_DIR") {
+        Some(directory) => Ok(PathBuf::from(directory).join("tartarust.sock")),
+        None => Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "XDG_RUNTIME_DIR is not set",
+        )),
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Greeting {
+    Hello { protocol: u32 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum GreetingReply {
+    Welcome {
+        protocol: u32,
+        build: String,
+    },
+    /// The daemon closes the connection after this.
+    VersionMismatch {
+        protocol: u32,
+        build: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
-    Ping,
-    GetStatus,
-
-    GetDeviceInfo,
-    GetKeyDelays,
-
-    ListProfiles,
-    GetProfile {
-        name: String,
-    },
-    CreateProfile {
-        name: String,
-    },
-    /// The app link is not copied: two profiles linked to one app would make auto-switch ambiguous.
-    DuplicateProfile {
-        #[serde(rename = "from")]
-        source_name: String,
-        #[serde(rename = "to")]
-        new_name: String,
-    },
-    RenameProfile {
-        #[serde(rename = "from")]
-        current_name: String,
-        #[serde(rename = "to")]
-        new_name: String,
-    },
-    /// The active profile and the last profile cannot be deleted.
-    DeleteProfile {
-        name: String,
-    },
-    SwitchProfile {
-        name: String,
-    },
-    SetProfileLinkedApp {
-        name: String,
-        linked_app: Option<String>,
-    },
-    SetDefaultProfile {
-        name: String,
-    },
-    /// Edits apply live but are session-only until this request, which writes the whole config. `name`
-    /// is advisory.
-    SaveProfile {
-        name: Option<String>,
-    },
-    /// The daemon replies `Ack` before it exits. Respawning it is the caller's job.
-    Shutdown,
-    /// Reverts to the last saved config and re-applies it to the device. If the active profile was
-    /// never saved, the saved default profile is activated.
-    DiscardChanges,
-    SetThumbAxisMode {
-        profile: String,
-        mode: ThumbAxisMode,
-    },
-    ExportProfile {
-        name: String,
-    },
-    /// Atomic: a name collision without `overwrite`, a conflicting same-name macro or an unknown bind
-    /// key rejects the whole import. A `linked_app` that another profile already claims is cleared.
-    /// Session-only until `SaveProfile`.
-    ImportProfile {
-        profile: Profile,
-        macros: Vec<Macro>,
-        rename: Option<String>,
-        overwrite: bool,
-    },
-
-    SetBind {
-        profile: String,
-        layer: Layer,
-        #[serde(rename = "key")]
-        key_name: String,
-        /// `None` removes the bind, so the key passes through.
-        action: Option<BindAction>,
-    },
-
-    /// `None` means the active profile.
-    GetLighting {
-        profile: Option<String>,
-    },
-    /// `None` means the active profile.
-    SetLighting {
-        profile: Option<String>,
-        lighting: LightingState,
-    },
-    SetBrightness {
-        level: u8,
-    },
-
-    ListMacros,
-    GetMacro {
-        name: String,
-    },
-    SaveMacro {
-        r#macro: Macro,
-    },
-    DeleteMacro {
-        name: String,
-    },
-
-    SetAutoSwitch {
+    /// Sends the state now and after every change, until the connection ends.
+    Subscribe,
+    /// Sends [`ServerMessage::Pressure`] while the pressure of the grid keys changes.
+    WatchPressure {
         enabled: bool,
     },
-
-    GetAnalogState,
-    /// Session-only until `SaveProfile`.
-    SetActuation {
-        /// Analog byte index, below 23; anything else is rejected.
-        index: u8,
-        actuation_point: u8,
-        /// Keep below `actuation_point` for hysteresis.
-        release_point: u8,
-        /// Requires `second_action`, and the reverse.
-        second_actuation_point: Option<u8>,
-        /// An evdev `KEY_*` name, not an action: whatever is bound to that key runs.
-        second_action: Option<String>,
+    GetState,
+    GetKeyDelays,
+    SelectProfile {
+        profile: String,
     },
+    Edit(Edit),
+    /// Writes the config file.
+    Save,
+    /// Goes back to the last saved config.
+    Discard,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-pub enum Response {
-    Pong,
-    Status(DaemonStatus),
-    Ack,
-    DeviceInfo(DeviceInfo),
-    KeyDelays(KeyDelays),
-    Profiles(ProfileList),
-    Profile(Profile),
-    ProfileExport(ProfileExport),
-    Lighting(LightingState),
-    /// A struct variant because serde cannot serialize an internally tagged newtype variant that
-    /// wraps a sequence.
-    Macros {
-        names: Vec<String>,
+pub enum ServerMessage {
+    State(Box<DaemonState>),
+    /// Indexed like the pressure report: 0 is released, 255 fully pressed.
+    Pressure {
+        pressures: Vec<u8>,
     },
-    Macro(Macro),
-    AnalogState(AnalogState),
-    Error {
-        message: String,
+    KeyDelays(KeyDelays),
+    Done,
+    Refused {
+        refusal: Refusal,
     },
 }
 
-/// How long keys took from being read to being written to the virtual keyboard, since the
-/// daemon started. The median and the percentile are upper bounds.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DaemonState {
+    pub settings: Settings,
+    /// The settings differ from the config file.
+    pub unsaved: bool,
+    pub active_profile: String,
+    pub keypad: KeypadState,
+    pub problems: Vec<Problem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum Settings {
+    Loaded(Box<Config>),
+    /// The file is broken. The daemon does not touch it, refuses every edit and leaves the keypad alone.
+    Invalid {
+        line: Option<usize>,
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct KeypadState {
+    pub presence: KeypadPresence,
+    pub firmware: Option<String>,
+    pub serial: Option<String>,
+    /// The grid sends pressure and not only presses.
+    pub has_pressure: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeypadPresence {
+    #[default]
+    Absent,
+    /// The daemon takes the keypad over as soon as no key is held.
+    KeyHeld,
+    Attached,
+}
+
+/// Something that does not work and that the user can do something about.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(tag = "problem", rename_all = "snake_case")]
+pub enum Problem {
+    NoVirtualKeyboard {
+        reason: String,
+    },
+    KeypadUnusable {
+        reason: String,
+    },
+    /// Analog mode is on, but the keypad does not stay in the mode it needs.
+    NoPressure,
+    ProgramNotFound {
+        name: String,
+    },
+}
+
+impl std::fmt::Display for Problem {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Problem::NoVirtualKeyboard { reason } => write!(
+                formatter,
+                "cannot create the virtual keyboard: {reason}. Run scripts/install-udev.sh"
+            ),
+            Problem::KeypadUnusable { reason } => {
+                write!(formatter, "cannot use the keypad: {reason}")
+            }
+            Problem::NoPressure => formatter.write_str(
+                "the keypad does not stay in analog mode, so its grid works without pressure",
+            ),
+            Problem::ProgramNotFound { name } => {
+                write!(formatter, "the program “{name}” was not found")
+            }
+        }
+    }
+}
+
+/// How long keys took from being read to being written to the virtual keyboard, since the daemon
+/// started. The median and the percentile are upper bounds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeyDelays {
     pub measured_keys: u64,
@@ -195,324 +193,288 @@ pub struct KeyDelays {
     pub slowest_microseconds: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AnalogState {
-    /// True while DRIVER mode is held, not only while frames arrive: the device is silent when keys
-    /// are steady.
-    pub analog_active: bool,
-    /// The last frame, held while the device is idle. Empty when not in analog mode.
-    pub pressures: Vec<u8>,
-    pub keys: Vec<AnalogKeyConfig>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AnalogKeyConfig {
-    pub index: u8,
-    #[serde(rename = "key")]
-    pub key_name: String,
-    pub actuation_point: u8,
-    pub release_point: u8,
-    pub second_actuation_point: Option<u8>,
-    /// An evdev `KEY_*` name, not an action. Present exactly when `second_actuation_point` is.
-    pub second_action: Option<String>,
-}
-
-impl AnalogKeyConfig {
-    pub fn is_custom(&self) -> bool {
-        self.actuation_point != DEFAULT_ACTUATION_POINT
-            || self.release_point != DEFAULT_RELEASE_POINT
-            || self.second_actuation_point.is_some()
-            || self.second_action.is_some()
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct DaemonStatus {
-    pub protocol_version: u32,
-    pub daemon_version: String,
-    pub device_connected: bool,
-    pub active_profile: String,
-    pub default_profile: String,
-    pub auto_switch: bool,
-    #[serde(default)]
-    pub unsaved_changes: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ProfileList {
-    pub profiles: Vec<ProfileSummary>,
-    pub active: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ProfileSummary {
-    pub name: String,
-    pub linked_app: Option<String>,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde::de::DeserializeOwned;
+    use std::fmt::Debug;
 
-    // Clients depend on these exact wire forms.
-    #[test]
-    fn frozen_variants_have_stable_wire_form() {
-        assert_eq!(
-            serde_json::to_string(&Request::Ping).unwrap(),
-            r#"{"kind":"ping"}"#
-        );
-        assert_eq!(
-            serde_json::to_string(&Request::GetStatus).unwrap(),
-            r#"{"kind":"get_status"}"#
-        );
-        assert_eq!(
-            serde_json::to_string(&Response::Pong).unwrap(),
-            r#"{"kind":"pong"}"#
-        );
-        assert_eq!(
-            serde_json::to_string(&Response::Error {
-                message: "x".into()
+    /// Writes the messages one per line and checks that they read back.
+    fn render<Message>(messages: impl IntoIterator<Item = Message>) -> String
+    where
+        Message: Serialize + DeserializeOwned + PartialEq + Debug,
+    {
+        messages
+            .into_iter()
+            .map(|message| {
+                let line = serde_json::to_string(&message).unwrap();
+                assert!(!line.contains('\n'), "a newline ends a message: {line}");
+                assert_eq!(serde_json::from_str::<Message>(&line).unwrap(), message);
+                line + "\n"
             })
-            .unwrap(),
-            r#"{"kind":"error","message":"x"}"#
-        );
+            .collect()
     }
 
-    fn sample_requests() -> Vec<Request> {
-        // A new variant fails to compile here. Add it to the list below as well.
-        fn _exhaustive(request: &Request) {
-            match request {
-                Request::Ping
-                | Request::GetStatus
-                | Request::GetDeviceInfo
-                | Request::GetKeyDelays
-                | Request::ListProfiles
-                | Request::GetProfile { .. }
-                | Request::CreateProfile { .. }
-                | Request::DuplicateProfile { .. }
-                | Request::RenameProfile { .. }
-                | Request::DeleteProfile { .. }
-                | Request::SwitchProfile { .. }
-                | Request::SetProfileLinkedApp { .. }
-                | Request::SetDefaultProfile { .. }
-                | Request::SaveProfile { .. }
-                | Request::Shutdown
-                | Request::DiscardChanges
-                | Request::SetThumbAxisMode { .. }
-                | Request::ExportProfile { .. }
-                | Request::ImportProfile { .. }
-                | Request::SetBind { .. }
-                | Request::GetLighting { .. }
-                | Request::SetLighting { .. }
-                | Request::SetBrightness { .. }
-                | Request::ListMacros
-                | Request::GetMacro { .. }
-                | Request::SaveMacro { .. }
-                | Request::DeleteMacro { .. }
-                | Request::SetAutoSwitch { .. }
-                | Request::GetAnalogState
-                | Request::SetActuation { .. } => {}
-            }
-        }
-        vec![
-            Request::Ping,
-            Request::GetStatus,
-            Request::GetDeviceInfo,
-            Request::GetKeyDelays,
-            Request::ListProfiles,
-            Request::GetProfile { name: "fps".into() },
-            Request::CreateProfile { name: "fps".into() },
-            Request::DuplicateProfile {
-                source_name: "fps".into(),
-                new_name: "fps (copy)".into(),
+    fn edits() -> Vec<Edit> {
+        let profile = String::from("game");
+        let name = String::from("hi");
+        let steps = vec![
+            MacroStep::Press {
+                key_name: "KEY_H".into(),
             },
-            Request::RenameProfile {
-                current_name: "a".into(),
-                new_name: "b".into(),
+            MacroStep::Delay { milliseconds: 30 },
+            MacroStep::Release {
+                key_name: "KEY_H".into(),
             },
-            Request::DeleteProfile { name: "fps".into() },
-            Request::SwitchProfile { name: "fps".into() },
-            Request::SetProfileLinkedApp {
-                name: "fps".into(),
-                linked_app: Some("steam".into()),
+        ];
+        let r#macro = Macro {
+            name: name.clone(),
+            steps,
+        };
+        let color = Rgb::new(1, 2, 3);
+        let mut edits = vec![
+            Edit::CreateProfile {
+                name: profile.clone(),
             },
-            Request::SetDefaultProfile { name: "fps".into() },
-            Request::SaveProfile {
-                name: Some("fps".into()),
+            Edit::DuplicateProfile {
+                source: profile.clone(),
+                new_name: "copy".into(),
             },
-            Request::Shutdown,
-            Request::DiscardChanges,
-            Request::SetThumbAxisMode {
-                profile: "fps".into(),
+            Edit::RenameProfile {
+                name: profile.clone(),
+                new_name: "play".into(),
+            },
+            Edit::DeleteProfile {
+                name: profile.clone(),
+            },
+            Edit::ImportProfile {
+                profile: Profile::new("new"),
+                macros: vec![r#macro.clone()],
+                overwrite: false,
+            },
+            Edit::SetLinkedApp {
+                profile: profile.clone(),
+                linked_app: Some("cs2".into()),
+            },
+            Edit::SetStartProfile {
+                profile: profile.clone(),
+            },
+            Edit::SetAutoSwitch { enabled: true },
+            Edit::SetThumbAxisMode {
+                profile: profile.clone(),
                 mode: ThumbAxisMode::Four,
             },
-            Request::ExportProfile { name: "fps".into() },
-            Request::ImportProfile {
-                profile: Profile::new("fps"),
-                macros: vec![Macro {
-                    name: "m".into(),
-                    steps: vec![MacroStep::Delay { milliseconds: 10 }],
+            Edit::SetBrightness {
+                profile: profile.clone(),
+                brightness: 200,
+            },
+            Edit::SetMacro { r#macro },
+            Edit::RenameMacro {
+                name: name.clone(),
+                new_name: "hello".into(),
+            },
+            Edit::DeleteMacro { name: name.clone() },
+            Edit::SetActuation {
+                keys: vec![Actuation {
+                    index: 5,
+                    actuation_point: 0x60,
+                    release_point: 0x50,
+                    second_step: Some(SecondStep {
+                        actuation_point: 0xC0,
+                        key_name: "KEY_LEFTSHIFT".into(),
+                    }),
                 }],
-                rename: Some("fps (imported)".into()),
-                overwrite: true,
             },
-            Request::SetBind {
-                profile: "default".into(),
-                layer: Layer::Hypershift,
-                key_name: "KEY_A".into(),
-                action: Some(BindAction::Key {
-                    keys: vec!["KEY_LEFTCTRL".into(), "KEY_C".into()],
-                }),
+        ];
+        let actions = [
+            None,
+            Some(BindAction::Key {
+                keys: vec!["KEY_LEFTCTRL".into(), "KEY_C".into()],
+            }),
+            Some(BindAction::MouseButton {
+                button: "BTN_LEFT".into(),
+            }),
+            Some(BindAction::Macro { name }),
+            Some(BindAction::SwitchProfile {
+                name: profile.clone(),
+            }),
+            Some(BindAction::LaunchProgram {
+                command: vec!["firefox".into(), "two words".into()],
+            }),
+            Some(BindAction::Hypershift),
+            Some(BindAction::Disable),
+            Some(BindAction::Passthrough),
+        ];
+        edits.extend(actions.map(|action| Edit::SetBind {
+            profile: profile.clone(),
+            layer: Layer::Hypershift,
+            key_name: "KEY_1".into(),
+            action,
+        }));
+        let effects = [
+            Effect::None,
+            Effect::Static { color },
+            Effect::Breathing {
+                colors: vec![color, color],
             },
-            Request::GetLighting { profile: None },
-            Request::SetLighting {
-                profile: Some("fps".into()),
-                lighting: LightingState::default(),
+            Effect::Spectrum,
+            Effect::Wave {
+                direction: WaveDirection::Left,
             },
-            Request::SetBrightness { level: 128 },
-            Request::ListMacros,
-            Request::GetMacro { name: "m".into() },
-            Request::SaveMacro {
-                r#macro: Macro {
-                    name: "m".into(),
-                    steps: vec![MacroStep::Press {
-                        key_name: "KEY_A".into(),
-                    }],
-                },
+            Effect::Reactive { speed: 2, color },
+            Effect::Starlight {
+                speed: 1,
+                colors: vec![],
             },
-            Request::DeleteMacro { name: "m".into() },
-            Request::SetAutoSwitch { enabled: false },
-            Request::GetAnalogState,
-            Request::SetActuation {
-                index: 5,
-                actuation_point: 0x60,
-                release_point: 0x50,
-                second_actuation_point: Some(0xC0),
-                second_action: Some("KEY_LEFTSHIFT".into()),
-            },
-        ]
+            Effect::Custom { frame: vec![color] },
+        ];
+        edits.extend(effects.map(|effect| Edit::SetEffect {
+            profile: profile.clone(),
+            effect,
+        }));
+        edits
     }
 
-    fn sample_responses() -> Vec<Response> {
-        fn _exhaustive(response: &Response) {
-            match response {
-                Response::Pong
-                | Response::Status(_)
-                | Response::Ack
-                | Response::DeviceInfo(_)
-                | Response::KeyDelays(_)
-                | Response::Profiles(_)
-                | Response::Profile(_)
-                | Response::ProfileExport(_)
-                | Response::Lighting(_)
-                | Response::Macros { .. }
-                | Response::Macro(_)
-                | Response::AnalogState(_)
-                | Response::Error { .. } => {}
-            }
-        }
-        vec![
-            Response::Pong,
-            Response::Status(DaemonStatus {
-                protocol_version: PROTOCOL_VERSION,
-                daemon_version: "0.0.0".into(),
-                device_connected: true,
+    fn server_messages() -> Vec<ServerMessage> {
+        let name = String::from("x");
+        let detail = String::from("why");
+        let refusals = [
+            Refusal::Malformed {
+                detail: detail.clone(),
+            },
+            Refusal::SettingsInvalid,
+            Refusal::EmptyName,
+            Refusal::NoSuchProfile { name: name.clone() },
+            Refusal::ProfileExists { name: name.clone() },
+            Refusal::ActiveProfile { name: name.clone() },
+            Refusal::StartProfile { name: name.clone() },
+            Refusal::NoSuchMacro { name: name.clone() },
+            Refusal::MacroExists { name: name.clone() },
+            Refusal::MacroDiffers { name: name.clone() },
+            Refusal::DelayTooLong {
+                macro_name: name.clone(),
+            },
+            Refusal::UnknownKey { name: name.clone() },
+            Refusal::AmbiguousKey {
+                first: name.clone(),
+                second: name.clone(),
+            },
+            Refusal::NoSuchActuator { index: 99 },
+            Refusal::SaveFailed {
+                detail: detail.clone(),
+            },
+            Refusal::DaemonFailed,
+        ];
+        let state = |settings, presence, problems| {
+            ServerMessage::State(Box::new(DaemonState {
+                settings,
+                unsaved: true,
                 active_profile: "default".into(),
-                default_profile: "default".into(),
-                auto_switch: true,
-                unsaved_changes: false,
-            }),
-            Response::Ack,
-            Response::DeviceInfo(DeviceInfo {
-                firmware: Some("1.5".into()),
-                serial: Some("SN123".into()),
-                connected: true,
-            }),
-            Response::KeyDelays(KeyDelays {
+                keypad: KeypadState {
+                    presence,
+                    firmware: Some("v1.02".into()),
+                    serial: None,
+                    has_pressure: true,
+                },
+                problems,
+            }))
+        };
+        let mut messages = vec![
+            state(
+                Settings::Loaded(Box::new(Config::default_single())),
+                KeypadPresence::Attached,
+                vec![
+                    Problem::NoVirtualKeyboard {
+                        reason: detail.clone(),
+                    },
+                    Problem::KeypadUnusable {
+                        reason: detail.clone(),
+                    },
+                    Problem::NoPressure,
+                    Problem::ProgramNotFound { name },
+                ],
+            ),
+            state(
+                Settings::Invalid {
+                    line: Some(3),
+                    reason: detail,
+                },
+                KeypadPresence::Absent,
+                vec![],
+            ),
+            state(
+                Settings::Loaded(Box::new(Config::default_single())),
+                KeypadPresence::KeyHeld,
+                vec![],
+            ),
+            ServerMessage::Pressure {
+                pressures: vec![0, 255],
+            },
+            ServerMessage::KeyDelays(KeyDelays {
                 measured_keys: 4,
                 median_microseconds: 16,
                 percentile_99_microseconds: 32,
                 slowest_microseconds: 40,
             }),
-            Response::Profiles(ProfileList {
-                profiles: vec![ProfileSummary {
-                    name: "default".into(),
-                    linked_app: Some("brave-browser".into()),
-                }],
-                active: "default".into(),
-            }),
-            Response::Profile(Profile::new("default")),
-            Response::ProfileExport(ProfileExport::new(
-                Profile::new("fps"),
-                vec![Macro {
-                    name: "m".into(),
-                    steps: vec![MacroStep::Press {
-                        key_name: "KEY_A".into(),
-                    }],
-                }],
-            )),
-            Response::Lighting(LightingState::default()),
-            Response::Macros {
-                names: vec!["m1".into(), "m2".into()],
+            ServerMessage::Done,
+        ];
+        messages.extend(refusals.map(|refusal| ServerMessage::Refused { refusal }));
+        messages
+    }
+
+    /// A program with another idea of the messages has to notice it from the protocol number.
+    #[test]
+    fn the_messages_are_the_stored_ones() {
+        let build = String::from("0.3.0 (abcdef012)");
+        let protocol = PROTOCOL_VERSION;
+        let mut requests = vec![
+            Request::Subscribe,
+            Request::WatchPressure { enabled: true },
+            Request::GetState,
+            Request::GetKeyDelays,
+            Request::SelectProfile {
+                profile: "game".into(),
             },
-            Response::Macro(Macro {
-                name: "m1".into(),
-                steps: vec![MacroStep::Press {
-                    key_name: "KEY_A".into(),
-                }],
-            }),
-            Response::AnalogState(AnalogState {
-                analog_active: true,
-                pressures: vec![0, 0, 0x60, 0, 0xC0],
-                keys: vec![AnalogKeyConfig {
-                    index: 2,
-                    key_name: "KEY_Q".into(),
-                    actuation_point: 0x60,
-                    release_point: 0x50,
-                    second_actuation_point: Some(0xC0),
-                    second_action: Some("KEY_LEFTSHIFT".into()),
-                }],
-            }),
-            Response::Error {
-                message: "x".into(),
-            },
+            Request::Save,
+            Request::Discard,
+        ];
+        requests.extend(edits().into_iter().map(Request::Edit));
+        let rendered = [
+            render([Greeting::Hello { protocol }]),
+            render([
+                GreetingReply::Welcome {
+                    protocol,
+                    build: build.clone(),
+                },
+                GreetingReply::VersionMismatch { protocol, build },
+            ]),
+            render(requests),
+            render(server_messages()),
         ]
-    }
+        .concat();
 
-    #[test]
-    fn every_variant_serializes_roundtrips_and_is_newline_free() {
-        // A newline is the wire framing delimiter.
-        for request in sample_requests() {
-            let json = serde_json::to_string(&request)
-                .unwrap_or_else(|error| panic!("Request {request:?} failed to serialize: {error}"));
-            assert!(
-                !json.contains('\n'),
-                "Request {request:?} serialized with a newline"
+        let path = format!(
+            "{}/samples/protocol-{PROTOCOL_VERSION}.jsonl",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let stored = std::fs::read_to_string(&path).unwrap_or_default();
+        if rendered != stored {
+            let new_path = format!("{path}.new");
+            std::fs::write(&new_path, rendered).unwrap();
+            panic!(
+                "a message has changed: raise PROTOCOL_VERSION and store {new_path} as the samples"
             );
-            let decoded: Request = serde_json::from_str(&json).unwrap();
-            assert_eq!(request, decoded, "Request roundtrip mismatch: {json}");
-        }
-
-        for response in sample_responses() {
-            let json = serde_json::to_string(&response).unwrap_or_else(|error| {
-                panic!("Response {response:?} failed to serialize: {error}")
-            });
-            assert!(
-                !json.contains('\n'),
-                "Response {response:?} serialized with a newline"
-            );
-            let decoded: Response = serde_json::from_str(&json).unwrap();
-            assert_eq!(response, decoded, "Response roundtrip mismatch: {json}");
         }
     }
 
     #[test]
-    fn macros_response_serializes() {
-        let response = Response::Macros {
-            names: vec!["a".into(), "b".into()],
-        };
-        let json = serde_json::to_string(&response).expect("Macros must serialize");
-        assert_eq!(json, r#"{"kind":"macros","names":["a","b"]}"#);
-        assert_eq!(serde_json::from_str::<Response>(&json).unwrap(), response);
+    fn unknown_fields_are_refused() {
+        let lines = [
+            r#"{"kind":"select_profile","profile":"a","device":"naga"}"#,
+            r#"{"kind":"edit","edit":"set_auto_switch","enabled":true,"extra":1}"#,
+        ];
+        for line in lines {
+            assert!(serde_json::from_str::<Request>(line).is_err(), "{line}");
+        }
     }
 }

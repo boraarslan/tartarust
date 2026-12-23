@@ -6,8 +6,8 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use gpui::{AsyncApp, Entity};
+use tartarust_ipc::Edit;
 use tartarust_ipc::bundle::{self, ImportSource};
-use tartarust_ipc::{ProfileExport, Request, Response};
 
 use crate::model::{AppState, Macro, Profile};
 use crate::store;
@@ -31,7 +31,10 @@ pub async fn export_profile(
     context: &mut AsyncApp,
 ) -> Result<String, String> {
     let path = parse_path(file_path).ok_or("enter a destination path")?;
-    let exported = request_export(store, name.clone(), context).await?;
+    let exported = store
+        .read_with(context, |state, _| bundle::export(&state.config, &name))
+        .map_err(|error| error.to_string())?
+        .map_err(|refusal| refusal.to_string())?;
     let contents = bundle::to_toml(&exported)?;
 
     let target = path.clone();
@@ -61,72 +64,48 @@ pub async fn import_profiles(
     .map_err(|error| format!("reading {}: {error}", path.display()))?;
 
     let entries = match bundle::parse(&contents)? {
-        ImportSource::Bundle(bundle) => vec![(bundle.profile, bundle.macros)],
+        ImportSource::Bundle(mut bundle) => {
+            if let Some(new_name) = options.rename {
+                bundle.profile.name = new_name;
+            }
+            vec![(bundle.profile, bundle.macros)]
+        }
+        ImportSource::Config(_) if options.rename.is_some() => {
+            return Err("a rename only applies to single-profile bundle files".into());
+        }
         ImportSource::Config(entries) => entries,
     };
-    let imported = send_imports(store, entries, options, context).await?;
+    let imported = send_imports(store, entries, options.overwrite, context).await?;
     Ok(format!(
         "Imported {imported} profile(s) — press Save to keep"
     ))
-}
-
-async fn request_export(
-    store: &Entity<AppState>,
-    name: String,
-    context: &mut AsyncApp,
-) -> Result<ProfileExport, String> {
-    match store::exchange(store, Request::ExportProfile { name }, context).await {
-        Ok(Response::ProfileExport(exported)) => Ok(exported),
-        Ok(Response::Error { message }) => Err(message),
-        Ok(other) => Err(format!("unexpected daemon reply: {other:?}")),
-        Err(_) => Err("daemon unreachable".into()),
-    }
 }
 
 /// A refused profile does not stop the ones after it. Returns how many were imported.
 async fn send_imports(
     store: &Entity<AppState>,
     entries: Vec<(Profile, Vec<Macro>)>,
-    options: ImportOptions,
+    overwrite: bool,
     context: &mut AsyncApp,
 ) -> Result<usize, String> {
-    if options.rename.is_some() && entries.len() != 1 {
-        return Err("a rename only applies to single-profile bundle files".into());
-    }
-
     let mut imported = 0;
     let mut failures = Vec::new();
     for (profile, macros) in entries {
-        let shown_name = options.rename.as_ref().unwrap_or(&profile.name).clone();
-        let request = Request::ImportProfile {
+        let name = profile.name.clone();
+        let import = Edit::ImportProfile {
             profile,
             macros,
-            rename: options.rename.clone(),
-            overwrite: options.overwrite,
+            overwrite,
         };
-        match store::exchange(store, request, context).await {
-            Ok(Response::Ack) => imported += 1,
-            Ok(Response::Error { message }) => failures.push(format!("“{shown_name}”: {message}")),
-            Ok(other) => {
-                failures.push(format!(
-                    "“{shown_name}”: unexpected daemon reply: {other:?}"
-                ));
-                break;
-            }
-            Err(error) => {
-                failures.push(format!("“{shown_name}”: {error} — import aborted"));
+        match store::edit_and_wait(store, import, context).await {
+            Ok(Ok(())) => imported += 1,
+            Ok(Err(refusal)) => failures.push(format!("“{name}”: {refusal}")),
+            Err(_) => {
+                failures.push(format!("“{name}”: the daemon is offline — import aborted"));
                 break;
             }
         }
     }
-
-    // Also after a failure, since the profiles before it are live in the daemon.
-    let _ = context.update(|app_context| {
-        if imported > 0 {
-            store::mark_unsaved(store, app_context);
-        }
-        store::reload(store.clone(), app_context);
-    });
 
     if failures.is_empty() {
         Ok(imported)

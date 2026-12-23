@@ -3,10 +3,13 @@ use std::time::{Duration, Instant};
 use gpui::prelude::*;
 use gpui::{ClickEvent, Context, Div, FontWeight, MouseButton, Stateful, Window, div};
 
+use tartarust_ipc::KeypadPresence;
+
 use super::{ChromeState, Shell, ShellMenu};
 use crate::elements::{
     Button, InstrumentStyle, ViewCallback, glyph_button, option_list, option_row, row, spacer,
 };
+use crate::model::Link;
 use crate::store;
 use crate::theme::{palette, scaled};
 
@@ -65,12 +68,10 @@ impl Shell {
             .on_click(context.callback(|shell: &mut Self, _, context| {
                 shell.toggle_menu(ShellMenu::Profiles, context);
             }))
-            .child(
-                chrome
-                    .active_profile_name()
-                    .cloned()
-                    .unwrap_or_else(|| "—".into()),
-            )
+            .child(match chrome.active_profile {
+                Some(_) => chrome.opened_profile.clone(),
+                None => "—".into(),
+            })
             .child(div().text_scaled(9.).text_color(palette::dim()).child("▾"));
 
         row()
@@ -105,7 +106,7 @@ impl Shell {
             .iter()
             .enumerate()
             .map(|(index, name)| {
-                let selected = index == chrome.active_profile;
+                let selected = *name == chrome.opened_profile;
                 let profile_name = name.clone();
                 option_row(("profile-option", index), name.clone(), selected).on_click(
                     context.callback(move |shell: &mut Self, window, context| {
@@ -150,13 +151,14 @@ fn brand() -> Div {
 }
 
 fn link_status(chrome: &ChromeState) -> Div {
-    let status = match (chrome.offline, chrome.device_connected) {
-        (true, _) => div().child("NO LINK"),
-        (false, true) => div()
+    let status = match (&chrome.link, chrome.keypad) {
+        (Link::Live | Link::Sample, KeypadPresence::Attached) => div()
             .text_color(palette::ink())
             .font_weight(FontWeight::SEMIBOLD)
             .child("LINK 1532:0244"),
-        (false, false) => div().child("DAEMON · NO DEVICE"),
+        (Link::Live, KeypadPresence::KeyHeld) => div().child("DAEMON · RELEASE ALL KEYS"),
+        (Link::Live | Link::Sample, _) => div().child("DAEMON · NO DEVICE"),
+        _ => div().child("NO LINK"),
     };
     row()
         .gap(scaled(8.))
