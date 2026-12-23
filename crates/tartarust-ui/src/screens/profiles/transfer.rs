@@ -6,8 +6,8 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use gpui::{AsyncApp, Entity};
-use tartarust_ipc::Edit;
 use tartarust_ipc::bundle::{self, ImportSource};
+use tartarust_ipc::{Edit, ProfileName};
 
 use crate::model::{AppState, Macro, Profile};
 use crate::store;
@@ -19,13 +19,13 @@ const FILE_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 pub struct ImportOptions {
     /// Only allowed for a file with a single profile.
-    pub rename: Option<String>,
+    pub rename: Option<ProfileName>,
     pub overwrite: bool,
 }
 
 pub async fn export_profile(
     store: &Entity<AppState>,
-    name: String,
+    name: ProfileName,
     file_path: &str,
     overwrite: bool,
     context: &mut AsyncApp,
@@ -212,8 +212,8 @@ fn expand_tilde(path: &str) -> PathBuf {
     }
 }
 
-pub fn default_export_path(profile_name: &str) -> String {
-    let file_name = profile_name.replace('/', "-");
+pub fn default_export_path(profile_name: &ProfileName) -> String {
+    let file_name = profile_name.as_str().replace('/', "-");
     let file_name = match file_name.trim() {
         "" => "profile",
         trimmed => trimmed,
@@ -239,10 +239,13 @@ mod tests {
     #[test]
     fn the_suggested_export_path_is_a_single_file_in_home() {
         assert_eq!(
-            default_export_path("MMO Grind"),
+            default_export_path(&"MMO Grind".into()),
             "~/MMO Grind.tartarust.toml"
         );
-        assert_eq!(default_export_path("a/b"), "~/a-b.tartarust.toml");
-        assert_eq!(default_export_path("  "), "~/profile.tartarust.toml");
+        assert_eq!(default_export_path(&"a/b".into()), "~/a-b.tartarust.toml");
+        assert_eq!(
+            default_export_path(&"  ".into()),
+            "~/profile.tartarust.toml"
+        );
     }
 }

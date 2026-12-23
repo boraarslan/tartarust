@@ -4,6 +4,7 @@ use std::time::Instant;
 
 use tartarust_ipc::config::{AnalogConfig, Config, InputMode};
 use tartarust_ipc::model::LightingState;
+use tartarust_ipc::names::{ProfileName, WindowClass};
 use tartarust_ipc::{DaemonState, Edit, KeypadPresence, KeypadState, Problem, Refusal};
 use tartarust_protocol::control::GridKey;
 
@@ -32,7 +33,7 @@ pub struct Engine {
     pub settings: SettingsStore,
     keys: KeyMachine,
     /// Not `default_profile`, which is the profile at the start and is saved.
-    active_profile: String,
+    active_profile: ProfileName,
 
     keypad: KeypadState,
     analog_link: Option<AnalogLink>,
@@ -106,7 +107,7 @@ impl Engine {
         }
     }
 
-    pub fn active_profile(&self) -> &str {
+    pub fn active_profile(&self) -> &ProfileName {
         &self.active_profile
     }
 
@@ -158,15 +159,15 @@ impl Engine {
 
     /// Re-activating the current profile returns nothing, because auto-switch calls
     /// this on every window change and would flood the device with lighting writes.
-    fn activate_profile(&mut self, name: &str) -> Vec<DeviceCommand> {
-        if !self.settings.live().profiles.contains_key(name) || name == self.active_profile {
+    fn activate_profile(&mut self, name: &ProfileName) -> Vec<DeviceCommand> {
+        if !self.settings.live().profiles.contains_key(name) || *name == self.active_profile {
             return Vec::new();
         }
-        self.active_profile = name.to_string();
+        self.active_profile = name.clone();
         vec![self.active_lighting_command()]
     }
 
-    fn profile_for_app(&self, window_class: &str) -> Option<String> {
+    fn profile_for_app(&self, window_class: &WindowClass) -> Option<ProfileName> {
         if window_class.is_empty() {
             return None;
         }
@@ -174,11 +175,11 @@ impl Engine {
             .live()
             .profiles
             .values()
-            .find(|profile| profile.linked_app.as_deref() == Some(window_class))
+            .find(|profile| profile.linked_app.as_ref() == Some(window_class))
             .map(|profile| profile.name.clone())
     }
 
-    pub fn on_focused_app(&mut self, window_class: &str) -> Vec<DeviceCommand> {
+    pub fn on_focused_app(&mut self, window_class: &WindowClass) -> Vec<DeviceCommand> {
         if !self.settings.live().auto_switch {
             return Vec::new();
         }
@@ -198,7 +199,7 @@ impl Engine {
     /// A refused edit changes nothing.
     pub fn edit(&mut self, edit: Edit) -> Result<Vec<DeviceCommand>, Refusal> {
         self.settings.check()?;
-        let active = self.active_profile.as_str();
+        let active = &self.active_profile;
         let mut new_active_name = None;
         let sets_light = match &edit {
             Edit::DeleteProfile { name } if name == active => {
@@ -211,7 +212,7 @@ impl Engine {
             Edit::SetEffect { profile, .. } | Edit::SetBrightness { profile, .. } => {
                 profile == active
             }
-            Edit::ImportProfile { profile, .. } => profile.name == active,
+            Edit::ImportProfile { profile, .. } => profile.name == *active,
             _ => false,
         };
 
@@ -233,10 +234,10 @@ impl Engine {
         Ok(vec![command])
     }
 
-    pub fn select_profile(&mut self, name: &str) -> Result<Vec<DeviceCommand>, Refusal> {
+    pub fn select_profile(&mut self, name: &ProfileName) -> Result<Vec<DeviceCommand>, Refusal> {
         self.settings.check()?;
         if !self.settings.live().profiles.contains_key(name) {
-            return Err(Refusal::NoSuchProfile { name: name.into() });
+            return Err(Refusal::NoSuchProfile { name: name.clone() });
         }
         Ok(self.activate_profile(name))
     }
@@ -294,7 +295,7 @@ mod tests {
     use evdev::{EventType, KeyCode};
     use std::collections::BTreeMap;
     use tartarust_ipc::{
-        Actuation, BindAction, Effect, Layer, Macro, MacroStep, Profile, Rgb, SecondStep, Settings,
+        Actuation, BindAction, Effect, Layer, Macro, MacroName, MacroStep, Profile, Rgb, Settings,
         ThumbAxisMode,
     };
 
@@ -328,7 +329,7 @@ mod tests {
             .map(|profile| (profile.name.clone(), profile))
             .collect();
         Config {
-            default_profile: default.to_string(),
+            default_profile: default.into(),
             auto_switch: true,
             tray: true,
             input_mode: InputMode::Digital,
@@ -354,7 +355,7 @@ mod tests {
 
     fn key_action(names: &[&str]) -> BindAction {
         BindAction::Key {
-            keys: names.iter().map(|name| name.to_string()).collect(),
+            keys: names.iter().map(|name| name.parse().unwrap()).collect(),
         }
     }
 
@@ -607,7 +608,7 @@ mod tests {
         let mut default = Profile::new("default");
         default.linked_app = None;
         let mut game_profile = Profile::new("fps");
-        game_profile.linked_app = Some("game".to_string());
+        game_profile.linked_app = Some("game".into());
         let mut config = config_with("default", vec![default, game_profile]);
         config.auto_switch = auto_switch;
         Engine::new(config)
@@ -616,17 +617,17 @@ mod tests {
     #[test]
     fn profile_for_app_matches_linked_app_exactly() {
         let engine = auto_switch_engine(true);
-        assert_eq!(engine.profile_for_app("game"), Some("fps".to_string()));
-        assert_eq!(engine.profile_for_app("other"), None);
-        assert_eq!(engine.profile_for_app(""), None);
-        assert_eq!(engine.profile_for_app("Game"), None);
+        assert_eq!(engine.profile_for_app(&"game".into()), Some("fps".into()));
+        assert_eq!(engine.profile_for_app(&"other".into()), None);
+        assert_eq!(engine.profile_for_app(&"".into()), None);
+        assert_eq!(engine.profile_for_app(&"Game".into()), None);
     }
 
     #[test]
     fn focusing_linked_app_switches_profile() {
         let mut engine = auto_switch_engine(true);
         assert_eq!(engine.active_profile(), "default");
-        let commands = engine.on_focused_app("game");
+        let commands = engine.on_focused_app(&"game".into());
         assert_eq!(engine.active_profile(), "fps");
         assert_eq!(commands.len(), 1);
     }
@@ -634,9 +635,9 @@ mod tests {
     #[test]
     fn focusing_unlinked_app_does_not_revert() {
         let mut engine = auto_switch_engine(true);
-        engine.select_profile("fps").unwrap();
+        engine.select_profile(&"fps".into()).unwrap();
         assert_eq!(engine.active_profile(), "fps");
-        let commands = engine.on_focused_app("some-terminal");
+        let commands = engine.on_focused_app(&"some-terminal".into());
         assert_eq!(engine.active_profile(), "fps", "must not revert to default");
         assert!(commands.is_empty());
     }
@@ -644,15 +645,15 @@ mod tests {
     #[test]
     fn refocusing_same_linked_app_is_a_noop() {
         let mut engine = auto_switch_engine(true);
-        engine.on_focused_app("game");
-        let commands = engine.on_focused_app("game");
+        engine.on_focused_app(&"game".into());
+        let commands = engine.on_focused_app(&"game".into());
         assert!(commands.is_empty(), "re-focus must not re-emit lighting");
     }
 
     #[test]
     fn auto_switch_disabled_does_nothing() {
         let mut engine = auto_switch_engine(false);
-        let commands = engine.on_focused_app("game");
+        let commands = engine.on_focused_app(&"game".into());
         assert_eq!(engine.active_profile(), "default");
         assert!(commands.is_empty());
     }
@@ -671,18 +672,21 @@ mod tests {
         let mut config = layered_config(vec![], vec![]);
         {
             let profile = config.profiles.get_mut("default").unwrap();
-            profile.name = String::new();
+            profile.name = ProfileName::default();
             profile.linked_app = Some("game".into());
         }
         config.macros.insert(
             "burst".into(),
             Macro {
-                name: String::new(),
+                name: MacroName::default(),
                 steps: vec![],
             },
         );
         let engine = Engine::new(config);
-        assert_eq!(engine.profile_for_app("game"), Some("default".to_string()));
+        assert_eq!(
+            engine.profile_for_app(&"game".into()),
+            Some("default".into())
+        );
         assert_eq!(engine.settings.live().profiles["default"].name, "default");
         assert_eq!(
             engine.settings.live().macros.get("burst").unwrap().name,
@@ -735,7 +739,7 @@ mod tests {
             emitted_keys(&engine.key(KeyCode::KEY_A, 1)),
             vec![(KeyCode::KEY_1.0, 1)]
         );
-        engine.select_profile("p2").unwrap();
+        engine.select_profile(&"p2".into()).unwrap();
         assert_eq!(engine.active_profile(), "p2");
         assert_eq!(
             emitted_keys(&engine.key(KeyCode::KEY_A, 0)),
@@ -764,7 +768,7 @@ mod tests {
     fn easing_a_deep_press_does_not_lift_a_held_shift() {
         let mut config = layered_config(vec![], vec![]);
         let tab = config.analog.keys.get_mut("5").unwrap();
-        tab.second_action = Some("KEY_LEFTSHIFT".into());
+        tab.second_action = Some(KeyCode::KEY_LEFTSHIFT.into());
         let mut engine = Engine::new(config);
 
         let shift = engine.key(KeyCode::KEY_LEFTSHIFT, 1);
@@ -810,35 +814,13 @@ mod tests {
 
     #[test]
     fn unknown_keys_are_refused_everywhere() {
-        let bad_macro = Macro {
-            name: "bad".into(),
-            steps: vec![MacroStep::Press {
-                key_name: "KEY_TPYO".into(),
-            }],
-        };
         let mut bad_profile = Profile::new("fresh");
         bad_profile
             .hypershift
             .insert("KEY_TPYO".into(), BindAction::Disable);
-        let actuation = Actuation {
-            index: 5,
-            actuation_point: 0x40,
-            release_point: 0x30,
-            second_step: Some(SecondStep {
-                actuation_point: 0xC0,
-                key_name: "KEY_TPYO".into(),
-            }),
-        };
         let edits = [
             set_bind("KEY_TPYO", None),
-            Edit::SetMacro {
-                r#macro: bad_macro.clone(),
-            },
-            Edit::SetActuation {
-                keys: vec![actuation],
-            },
             import(bad_profile, vec![], false),
-            import(Profile::new("fresh"), vec![bad_macro], false),
         ];
 
         let mut engine = single_profile_engine();
@@ -916,7 +898,7 @@ mod tests {
     fn the_active_profile_keeps_its_place() {
         let mut engine = single_profile_engine();
         engine.edit(create("other")).unwrap();
-        engine.select_profile("other").unwrap();
+        engine.select_profile(&"other".into()).unwrap();
         assert_eq!(
             engine.edit(Edit::DeleteProfile {
                 name: "other".into()
@@ -931,7 +913,7 @@ mod tests {
         };
         engine.edit(rename).unwrap();
         assert_eq!(engine.active_profile(), "new");
-        assert!(engine.select_profile("other").is_err());
+        assert!(engine.select_profile(&"other".into()).is_err());
     }
 
     #[test]
@@ -975,7 +957,7 @@ mod tests {
             std::slice::from_ref(&saved_light)
         );
         engine.edit(create("scratch")).unwrap();
-        engine.select_profile("scratch").unwrap();
+        engine.select_profile(&"scratch".into()).unwrap();
         assert!(engine.state().unsaved);
         assert_eq!(engine.discard().unwrap(), [saved_light]);
         assert_eq!(engine.state(), before);
@@ -1067,11 +1049,11 @@ mod tests {
     /// the same way. KEY_3 presses Shift and forgets to release it. KEY_4 types a click.
     /// KEY_5 is Ctrl, and a deep press of KEY_A adds Shift.
     fn macro_engine() -> Engine {
-        let press = |key_name: &str| MacroStep::Press {
-            key_name: key_name.into(),
+        let press = |name: &str| MacroStep::Press {
+            key: name.parse().unwrap(),
         };
-        let release = |key_name: &str| MacroStep::Release {
-            key_name: key_name.into(),
+        let release = |name: &str| MacroStep::Release {
+            key: name.parse().unwrap(),
         };
         let delay = MacroStep::Delay { milliseconds: 100 };
         let chord = |key_name: &str| {
@@ -1105,7 +1087,7 @@ mod tests {
             .profiles
             .insert("other".into(), Profile::new("other"));
         for (key_name, macro_name, steps) in macros {
-            let name = macro_name.to_string();
+            let name = MacroName::from(macro_name);
             let action = BindAction::Macro { name: name.clone() };
             config
                 .profiles
@@ -1120,7 +1102,7 @@ mod tests {
             .base
             .insert("KEY_5".into(), key_action(&["KEY_LEFTCTRL"]));
         let deep_key = config.analog.keys.get_mut("11").unwrap();
-        deep_key.second_action = Some("KEY_LEFTSHIFT".into());
+        deep_key.second_action = Some(KeyCode::KEY_LEFTSHIFT.into());
         Engine::new(config)
     }
 
@@ -1160,7 +1142,7 @@ mod tests {
         engine.key_at(KeyCode::KEY_1, 1, start);
         engine.key_at(KeyCode::KEY_1, 0, start);
         engine.run_due(start + milliseconds(100));
-        engine.select_profile("other").unwrap();
+        engine.select_profile(&"other".into()).unwrap();
 
         let stopped = engine.key_at(KeyCode::KEY_1, 1, start + milliseconds(150));
         assert_eq!(
@@ -1298,7 +1280,7 @@ mod tests {
                 now += milliseconds(pick(60) as u64);
                 keyboard.write(&engine.run_due(now).frames, &history);
                 let key = keys[pick(keys.len())];
-                let profile = ["default", "other"][pick(2)].to_string();
+                let profile = ProfileName::from(["default", "other"][pick(2)]);
                 match pick(20) {
                     0 => {
                         engine.select_profile(&profile).unwrap();

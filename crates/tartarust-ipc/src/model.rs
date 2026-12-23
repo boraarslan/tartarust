@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 pub use tartarust_protocol::lighting::{Rgb, WaveDirection};
 
 use crate::edit::Refusal;
+use crate::key::OutputKey;
+use crate::names::{MacroName, ProfileName, WindowClass};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -21,22 +23,21 @@ pub enum ThumbAxisMode {
     Four,
 }
 
-/// Keys and buttons are evdev `KEY_*` / `BTN_*` names.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum BindAction {
     Key {
         /// A chord, pressed in order and released in reverse.
-        keys: Vec<String>,
+        keys: Vec<OutputKey>,
     },
     MouseButton {
-        button: String,
+        button: OutputKey,
     },
     Macro {
-        name: String,
+        name: MacroName,
     },
     SwitchProfile {
-        name: String,
+        name: ProfileName,
     },
     LaunchProgram {
         /// The executable followed by its arguments.
@@ -99,12 +100,10 @@ impl Default for LightingState {
 #[serde(tag = "step", rename_all = "snake_case")]
 pub enum MacroStep {
     Press {
-        #[serde(rename = "key")]
-        key_name: String,
+        key: OutputKey,
     },
     Release {
-        #[serde(rename = "key")]
-        key_name: String,
+        key: OutputKey,
     },
     Delay {
         #[serde(rename = "ms")]
@@ -120,12 +119,11 @@ pub const MAX_MACRO_DELAY_MS: u64 = 86_400_000;
 pub struct Macro {
     /// May be omitted in a hand-written table: map-keyed consumers overwrite it with the table key.
     #[serde(default)]
-    pub name: String,
+    pub name: MacroName,
     pub steps: Vec<MacroStep>,
 }
 
 impl Macro {
-    /// Key names are not checked here; the daemon does that.
     pub fn validate(&self) -> Result<(), Refusal> {
         if self.name.is_empty() {
             return Err(Refusal::EmptyName);
@@ -145,9 +143,9 @@ pub struct Profile {
     /// May be omitted in a hand-written table: config load and bundle parse overwrite it with the
     /// map key.
     #[serde(default)]
-    pub name: String,
+    pub name: ProfileName,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub linked_app: Option<String>,
+    pub linked_app: Option<WindowClass>,
     #[serde(default)]
     pub base: BTreeMap<String, BindAction>,
     #[serde(default)]
@@ -159,7 +157,7 @@ pub struct Profile {
 }
 
 impl Profile {
-    pub fn new(name: impl Into<String>) -> Self {
+    pub fn new(name: impl Into<ProfileName>) -> Self {
         Profile {
             name: name.into(),
             linked_app: None,
@@ -231,7 +229,7 @@ impl ProfileExport {
 }
 
 /// Sorted, so exports are deterministic.
-pub fn referenced_macro_names(profile: &Profile) -> BTreeSet<String> {
+pub fn referenced_macro_names(profile: &Profile) -> BTreeSet<MacroName> {
     profile
         .base
         .values()

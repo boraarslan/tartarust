@@ -9,7 +9,7 @@ use gpui::{
     AnyView, Context, Div, Entity, FontWeight, ScrollDelta, ScrollWheelEvent, Stateful, Window,
     div, px, transparent_black,
 };
-use tartarust_ipc::KeypadPresence;
+use tartarust_ipc::{KeypadPresence, ProfileName};
 
 use crate::elements::{InstrumentStyle, Notice, ViewCallback, column, dismiss_layer, status_led};
 use crate::model::{AppState, Layer, Link};
@@ -30,9 +30,9 @@ struct ChromeState {
     start_failure: Option<String>,
     keypad: KeypadPresence,
     unsaved: bool,
-    profile_names: Vec<String>,
-    opened_profile: String,
-    active_profile: Option<String>,
+    profile_names: Vec<ProfileName>,
+    opened_profile: ProfileName,
+    active_profile: Option<ProfileName>,
     daemon_build: Option<String>,
     /// What the user should know or do, the most recent first.
     messages: Vec<String>,

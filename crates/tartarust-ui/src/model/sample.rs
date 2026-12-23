@@ -1,6 +1,6 @@
 use tartarust_ipc::{
-    Config, DaemonState, Effect, KeypadPresence, KeypadState, LightingState, Macro, MacroStep,
-    Profile, Settings,
+    Config, DaemonState, Effect, KeypadPresence, KeypadState, LightingState, Macro, MacroName,
+    MacroStep, Profile, Settings,
 };
 
 /// For the screenshot harness.
@@ -49,7 +49,7 @@ pub fn sample_state() -> DaemonState {
         ("Spam F", vec![press("KEY_F"), delay(30), release("KEY_F")]),
     ];
     for (name, steps) in macros {
-        let name = name.to_string();
+        let name = MacroName::from(name);
         config.macros.insert(name.clone(), Macro { name, steps });
     }
 
@@ -67,15 +67,15 @@ pub fn sample_state() -> DaemonState {
     }
 }
 
-fn press(key_name: &str) -> MacroStep {
+fn press(name: &str) -> MacroStep {
     MacroStep::Press {
-        key_name: key_name.into(),
+        key: name.parse().expect("a key"),
     }
 }
 
-fn release(key_name: &str) -> MacroStep {
+fn release(name: &str) -> MacroStep {
     MacroStep::Release {
-        key_name: key_name.into(),
+        key: name.parse().expect("a key"),
     }
 }
 

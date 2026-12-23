@@ -7,7 +7,7 @@ use std::rc::Rc;
 use gpui::prelude::*;
 use gpui::{App, Context, Div, Entity, FontWeight, Window, div};
 use gpui_component::input::{InputEvent, InputState};
-use tartarust_ipc::Edit;
+use tartarust_ipc::{Edit, OutputKey, ProfileName};
 
 use self::bind_kind::BindKind;
 use crate::elements::{
@@ -24,7 +24,7 @@ const INSPECTOR_WIDTH: f32 = 345.0;
 
 #[derive(Clone, PartialEq, Eq)]
 struct EditTarget {
-    profile: String,
+    profile: ProfileName,
     key_id: KeyId,
     layer: Layer,
 }
@@ -63,7 +63,7 @@ impl Customize {
         let picker = context.new(|context| KeyPicker::new(window, context));
         context
             .subscribe(&picker, |customize, _, event, context| match event {
-                KeyPickerEvent::Picked { evdev_name } => customize.apply_pick(evdev_name, context),
+                KeyPickerEvent::Picked { key } => customize.apply_pick(*key, context),
                 KeyPickerEvent::Dismissed => customize.close_popup(context),
             })
             .detach();
@@ -141,7 +141,7 @@ impl Customize {
         store::edit(&self.store, edit, app_context);
     }
 
-    fn commit_chord(&mut self, keys: Vec<String>, context: &mut Context<Self>) {
+    fn commit_chord(&mut self, keys: Vec<OutputKey>, context: &mut Context<Self>) {
         let action = (!keys.is_empty()).then_some(BindAction::Key { keys });
         self.commit_bind(action, context);
     }
@@ -182,7 +182,7 @@ impl Customize {
         context.notify();
     }
 
-    fn apply_pick(&mut self, evdev_name: &str, context: &mut Context<Self>) {
+    fn apply_pick(&mut self, key: OutputKey, context: &mut Context<Self>) {
         let popup = self.open_popup.take();
         context.notify();
         let Some(target) = self.selected_target(context) else {
@@ -199,15 +199,12 @@ impl Customize {
                     Some(BindAction::Key { keys }) => keys,
                     _ => Vec::new(),
                 };
-                keys.push(evdev_name.to_string());
+                keys.push(key);
                 self.commit_chord(keys, context);
             }
-            Some(OpenPopup::MouseButton) => self.commit_bind(
-                Some(BindAction::MouseButton {
-                    button: evdev_name.to_string(),
-                }),
-                context,
-            ),
+            Some(OpenPopup::MouseButton) => {
+                self.commit_bind(Some(BindAction::MouseButton { button: key }), context)
+            }
             Some(OpenPopup::Names) | None => {}
         }
     }

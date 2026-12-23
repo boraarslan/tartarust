@@ -15,7 +15,7 @@ use tokio::sync::{oneshot, watch};
 use tartarust_ipc::config::Config;
 use tartarust_ipc::{
     BUILD_VERSION, DaemonState, Edit, Greeting, GreetingReply, KeyDelays, MAX_LINE_BYTES,
-    PROTOCOL_VERSION, Problem, Refusal, Request, ServerMessage,
+    PROTOCOL_VERSION, Problem, ProfileName, Refusal, Request, ServerMessage, WindowClass,
 };
 use tartarust_protocol::ANALOG_KEY_COUNT;
 
@@ -39,7 +39,7 @@ pub enum EngineMessage {
         read_at: Instant,
     },
     Edit(Edit, Reply),
-    SelectProfile(String, Reply),
+    SelectProfile(ProfileName, Reply),
     Save(Reply),
     Discard(Reply),
     GetKeyDelays(oneshot::Sender<KeyDelays>),
@@ -56,7 +56,7 @@ pub enum EngineMessage {
     /// The system is back from sleep, and every key counts as released.
     Resumed,
     /// The focused window class; empty means no window has focus.
-    FocusedApp(String),
+    FocusedApp(WindowClass),
     SaveFinished {
         /// The config that is now on disk, or why it is not.
         outcome: Result<Box<Config>, String>,

@@ -119,6 +119,7 @@ fn event(key: GridKey, stage: Stage, is_down: bool) -> ControlEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tartarust_ipc::KeyCode;
     use tartarust_ipc::config::{DEFAULT_ACTUATION_POINT, DEFAULT_RELEASE_POINT};
     use tartarust_protocol::ANALOG_KEY_COUNT;
 
@@ -133,7 +134,7 @@ mod tests {
             actuation_point,
             release_point,
             second_actuation_point: second_point,
-            second_action: Some("KEY_LEFTSHIFT".into()),
+            second_action: Some(KeyCode::KEY_LEFTSHIFT.into()),
         }
     }
 

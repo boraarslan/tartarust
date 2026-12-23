@@ -151,12 +151,12 @@ fn validate(config: &Config) -> Result<(), StateError> {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
-    use tartarust_ipc::Profile;
     use tartarust_ipc::config::{
         AnalogConfig, AnalogKey, DEFAULT_ACTUATION_POINT, DEFAULT_HYSTERESIS, InputMode,
         default_analog_keys,
     };
     use tartarust_ipc::model::{BindAction, Effect, LightingState, Rgb};
+    use tartarust_ipc::{KeyCode, Profile};
 
     #[test]
     fn roundtrips_through_toml() {
@@ -165,7 +165,7 @@ mod tests {
         profile.base.insert(
             "KEY_A".into(),
             BindAction::Key {
-                keys: vec!["KEY_LEFTCTRL".into(), "KEY_C".into()],
+                keys: vec![KeyCode::KEY_LEFTCTRL.into(), KeyCode::KEY_C.into()],
             },
         );
         profile.lighting = LightingState {
@@ -189,7 +189,7 @@ mod tests {
             analog: AnalogConfig::default(),
             profiles: {
                 let mut profiles = BTreeMap::new();
-                profiles.insert("real".to_string(), Profile::new("real"));
+                profiles.insert("real".into(), Profile::new("real"));
                 profiles
             },
             macros: BTreeMap::new(),
@@ -363,7 +363,7 @@ mod tests {
 
         let w_key = &config.analog.keys["6"];
         assert_eq!(w_key.second_actuation_point, Some(0xC0));
-        assert_eq!(w_key.second_action.as_deref(), Some("KEY_LEFTSHIFT"));
+        assert_eq!(w_key.second_action, Some(KeyCode::KEY_LEFTSHIFT.into()));
     }
 
     #[test]
@@ -442,7 +442,7 @@ mod tests {
                 actuation_point: 0x70,
                 release_point: 0x55,
                 second_actuation_point: Some(0xD0),
-                second_action: Some("KEY_LEFTCTRL".into()),
+                second_action: Some(KeyCode::KEY_LEFTCTRL.into()),
             },
         );
         let text = toml::to_string_pretty(&config).unwrap();

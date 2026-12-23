@@ -1,8 +1,10 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
+use tartarust_ipc::{KeyCode, OutputKey};
+
 pub struct KeyEntry {
-    pub evdev_name: &'static str,
+    pub key: OutputKey,
     pub label: &'static str,
 }
 
@@ -39,8 +41,6 @@ impl KeyCategory {
     }
 }
 
-/// Every name here has to parse with `evdev::KeyCode::from_str`, or the daemon rejects
-/// the bind.
 const KEY_CATALOG: [(KeyCategory, &[KeyEntry]); 11] = [
     (KeyCategory::Letters, LETTERS),
     (KeyCategory::Numbers, NUMBERS),
@@ -80,7 +80,7 @@ pub fn search_index() -> &'static [SearchEntry] {
                     search_text: format!(
                         "{} {}",
                         key_entry.label,
-                        without_prefix(key_entry.evdev_name)
+                        without_prefix(&key_entry.key.to_string())
                     )
                     .to_lowercase(),
                 })
@@ -89,19 +89,20 @@ pub fn search_index() -> &'static [SearchEntry] {
     })
 }
 
-pub fn key_label(evdev_name: &str) -> String {
-    static LABELS: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
+pub fn key_label(key: OutputKey) -> String {
+    static LABELS: OnceLock<HashMap<OutputKey, &'static str>> = OnceLock::new();
     let labels = LABELS.get_or_init(|| {
         KEY_CATALOG
             .iter()
             .flat_map(|(_, keys)| keys.iter())
-            .map(|key_entry| (key_entry.evdev_name, key_entry.label))
+            .map(|key_entry| (key_entry.key, key_entry.label))
             .collect()
     });
 
-    labels
-        .get(evdev_name)
-        .map_or_else(|| title_case_key(evdev_name), |label| label.to_string())
+    match labels.get(&key) {
+        Some(label) => label.to_string(),
+        None => title_case_key(&key.to_string()),
+    }
 }
 
 pub fn title_case_key(evdev_name: &str) -> String {
@@ -122,203 +123,206 @@ fn without_prefix(evdev_name: &str) -> &str {
         .unwrap_or(evdev_name)
 }
 
-const fn entry(evdev_name: &'static str, label: &'static str) -> KeyEntry {
-    KeyEntry { evdev_name, label }
+const fn entry(code: KeyCode, label: &'static str) -> KeyEntry {
+    KeyEntry {
+        key: OutputKey::new(code),
+        label,
+    }
 }
 
 const LETTERS: &[KeyEntry] = &[
-    entry("KEY_A", "A"),
-    entry("KEY_B", "B"),
-    entry("KEY_C", "C"),
-    entry("KEY_D", "D"),
-    entry("KEY_E", "E"),
-    entry("KEY_F", "F"),
-    entry("KEY_G", "G"),
-    entry("KEY_H", "H"),
-    entry("KEY_I", "I"),
-    entry("KEY_J", "J"),
-    entry("KEY_K", "K"),
-    entry("KEY_L", "L"),
-    entry("KEY_M", "M"),
-    entry("KEY_N", "N"),
-    entry("KEY_O", "O"),
-    entry("KEY_P", "P"),
-    entry("KEY_Q", "Q"),
-    entry("KEY_R", "R"),
-    entry("KEY_S", "S"),
-    entry("KEY_T", "T"),
-    entry("KEY_U", "U"),
-    entry("KEY_V", "V"),
-    entry("KEY_W", "W"),
-    entry("KEY_X", "X"),
-    entry("KEY_Y", "Y"),
-    entry("KEY_Z", "Z"),
+    entry(KeyCode::KEY_A, "A"),
+    entry(KeyCode::KEY_B, "B"),
+    entry(KeyCode::KEY_C, "C"),
+    entry(KeyCode::KEY_D, "D"),
+    entry(KeyCode::KEY_E, "E"),
+    entry(KeyCode::KEY_F, "F"),
+    entry(KeyCode::KEY_G, "G"),
+    entry(KeyCode::KEY_H, "H"),
+    entry(KeyCode::KEY_I, "I"),
+    entry(KeyCode::KEY_J, "J"),
+    entry(KeyCode::KEY_K, "K"),
+    entry(KeyCode::KEY_L, "L"),
+    entry(KeyCode::KEY_M, "M"),
+    entry(KeyCode::KEY_N, "N"),
+    entry(KeyCode::KEY_O, "O"),
+    entry(KeyCode::KEY_P, "P"),
+    entry(KeyCode::KEY_Q, "Q"),
+    entry(KeyCode::KEY_R, "R"),
+    entry(KeyCode::KEY_S, "S"),
+    entry(KeyCode::KEY_T, "T"),
+    entry(KeyCode::KEY_U, "U"),
+    entry(KeyCode::KEY_V, "V"),
+    entry(KeyCode::KEY_W, "W"),
+    entry(KeyCode::KEY_X, "X"),
+    entry(KeyCode::KEY_Y, "Y"),
+    entry(KeyCode::KEY_Z, "Z"),
 ];
 
 const NUMBERS: &[KeyEntry] = &[
-    entry("KEY_1", "1"),
-    entry("KEY_2", "2"),
-    entry("KEY_3", "3"),
-    entry("KEY_4", "4"),
-    entry("KEY_5", "5"),
-    entry("KEY_6", "6"),
-    entry("KEY_7", "7"),
-    entry("KEY_8", "8"),
-    entry("KEY_9", "9"),
-    entry("KEY_0", "0"),
+    entry(KeyCode::KEY_1, "1"),
+    entry(KeyCode::KEY_2, "2"),
+    entry(KeyCode::KEY_3, "3"),
+    entry(KeyCode::KEY_4, "4"),
+    entry(KeyCode::KEY_5, "5"),
+    entry(KeyCode::KEY_6, "6"),
+    entry(KeyCode::KEY_7, "7"),
+    entry(KeyCode::KEY_8, "8"),
+    entry(KeyCode::KEY_9, "9"),
+    entry(KeyCode::KEY_0, "0"),
 ];
 
 const FUNCTION: &[KeyEntry] = &[
-    entry("KEY_F1", "F1"),
-    entry("KEY_F2", "F2"),
-    entry("KEY_F3", "F3"),
-    entry("KEY_F4", "F4"),
-    entry("KEY_F5", "F5"),
-    entry("KEY_F6", "F6"),
-    entry("KEY_F7", "F7"),
-    entry("KEY_F8", "F8"),
-    entry("KEY_F9", "F9"),
-    entry("KEY_F10", "F10"),
-    entry("KEY_F11", "F11"),
-    entry("KEY_F12", "F12"),
-    entry("KEY_F13", "F13"),
-    entry("KEY_F14", "F14"),
-    entry("KEY_F15", "F15"),
-    entry("KEY_F16", "F16"),
-    entry("KEY_F17", "F17"),
-    entry("KEY_F18", "F18"),
-    entry("KEY_F19", "F19"),
-    entry("KEY_F20", "F20"),
-    entry("KEY_F21", "F21"),
-    entry("KEY_F22", "F22"),
-    entry("KEY_F23", "F23"),
-    entry("KEY_F24", "F24"),
+    entry(KeyCode::KEY_F1, "F1"),
+    entry(KeyCode::KEY_F2, "F2"),
+    entry(KeyCode::KEY_F3, "F3"),
+    entry(KeyCode::KEY_F4, "F4"),
+    entry(KeyCode::KEY_F5, "F5"),
+    entry(KeyCode::KEY_F6, "F6"),
+    entry(KeyCode::KEY_F7, "F7"),
+    entry(KeyCode::KEY_F8, "F8"),
+    entry(KeyCode::KEY_F9, "F9"),
+    entry(KeyCode::KEY_F10, "F10"),
+    entry(KeyCode::KEY_F11, "F11"),
+    entry(KeyCode::KEY_F12, "F12"),
+    entry(KeyCode::KEY_F13, "F13"),
+    entry(KeyCode::KEY_F14, "F14"),
+    entry(KeyCode::KEY_F15, "F15"),
+    entry(KeyCode::KEY_F16, "F16"),
+    entry(KeyCode::KEY_F17, "F17"),
+    entry(KeyCode::KEY_F18, "F18"),
+    entry(KeyCode::KEY_F19, "F19"),
+    entry(KeyCode::KEY_F20, "F20"),
+    entry(KeyCode::KEY_F21, "F21"),
+    entry(KeyCode::KEY_F22, "F22"),
+    entry(KeyCode::KEY_F23, "F23"),
+    entry(KeyCode::KEY_F24, "F24"),
 ];
 
 const MODIFIERS: &[KeyEntry] = &[
-    entry("KEY_LEFTCTRL", "Left Ctrl"),
-    entry("KEY_RIGHTCTRL", "Right Ctrl"),
-    entry("KEY_LEFTSHIFT", "Left Shift"),
-    entry("KEY_RIGHTSHIFT", "Right Shift"),
-    entry("KEY_LEFTALT", "Left Alt"),
-    entry("KEY_RIGHTALT", "Right Alt (AltGr)"),
-    entry("KEY_LEFTMETA", "Left Super (Win)"),
-    entry("KEY_RIGHTMETA", "Right Super (Win)"),
-    entry("KEY_CAPSLOCK", "Caps Lock"),
-    entry("KEY_FN", "Fn"),
+    entry(KeyCode::KEY_LEFTCTRL, "Left Ctrl"),
+    entry(KeyCode::KEY_RIGHTCTRL, "Right Ctrl"),
+    entry(KeyCode::KEY_LEFTSHIFT, "Left Shift"),
+    entry(KeyCode::KEY_RIGHTSHIFT, "Right Shift"),
+    entry(KeyCode::KEY_LEFTALT, "Left Alt"),
+    entry(KeyCode::KEY_RIGHTALT, "Right Alt (AltGr)"),
+    entry(KeyCode::KEY_LEFTMETA, "Left Super (Win)"),
+    entry(KeyCode::KEY_RIGHTMETA, "Right Super (Win)"),
+    entry(KeyCode::KEY_CAPSLOCK, "Caps Lock"),
+    entry(KeyCode::KEY_FN, "Fn"),
 ];
 
 const NAVIGATION: &[KeyEntry] = &[
-    entry("KEY_UP", "Up Arrow"),
-    entry("KEY_DOWN", "Down Arrow"),
-    entry("KEY_LEFT", "Left Arrow"),
-    entry("KEY_RIGHT", "Right Arrow"),
+    entry(KeyCode::KEY_UP, "Up Arrow"),
+    entry(KeyCode::KEY_DOWN, "Down Arrow"),
+    entry(KeyCode::KEY_LEFT, "Left Arrow"),
+    entry(KeyCode::KEY_RIGHT, "Right Arrow"),
 ];
 
 const EDITING: &[KeyEntry] = &[
-    entry("KEY_HOME", "Home"),
-    entry("KEY_END", "End"),
-    entry("KEY_PAGEUP", "Page Up"),
-    entry("KEY_PAGEDOWN", "Page Down"),
-    entry("KEY_INSERT", "Insert"),
-    entry("KEY_DELETE", "Delete"),
-    entry("KEY_ESC", "Esc"),
-    entry("KEY_TAB", "Tab"),
-    entry("KEY_ENTER", "Enter"),
-    entry("KEY_SPACE", "Space"),
-    entry("KEY_BACKSPACE", "Backspace"),
-    entry("KEY_SYSRQ", "Print Screen"),
-    entry("KEY_SCROLLLOCK", "Scroll Lock"),
-    entry("KEY_PAUSE", "Pause / Break"),
-    entry("KEY_COMPOSE", "Menu (Context)"),
-    entry("KEY_MENU", "Menu"),
+    entry(KeyCode::KEY_HOME, "Home"),
+    entry(KeyCode::KEY_END, "End"),
+    entry(KeyCode::KEY_PAGEUP, "Page Up"),
+    entry(KeyCode::KEY_PAGEDOWN, "Page Down"),
+    entry(KeyCode::KEY_INSERT, "Insert"),
+    entry(KeyCode::KEY_DELETE, "Delete"),
+    entry(KeyCode::KEY_ESC, "Esc"),
+    entry(KeyCode::KEY_TAB, "Tab"),
+    entry(KeyCode::KEY_ENTER, "Enter"),
+    entry(KeyCode::KEY_SPACE, "Space"),
+    entry(KeyCode::KEY_BACKSPACE, "Backspace"),
+    entry(KeyCode::KEY_SYSRQ, "Print Screen"),
+    entry(KeyCode::KEY_SCROLLLOCK, "Scroll Lock"),
+    entry(KeyCode::KEY_PAUSE, "Pause / Break"),
+    entry(KeyCode::KEY_COMPOSE, "Menu (Context)"),
+    entry(KeyCode::KEY_MENU, "Menu"),
 ];
 
 const SYMBOLS: &[KeyEntry] = &[
-    entry("KEY_MINUS", "- Minus"),
-    entry("KEY_EQUAL", "= Equals"),
-    entry("KEY_LEFTBRACE", "[ Left Bracket"),
-    entry("KEY_RIGHTBRACE", "] Right Bracket"),
-    entry("KEY_BACKSLASH", "\\ Backslash"),
-    entry("KEY_SEMICOLON", "; Semicolon"),
-    entry("KEY_APOSTROPHE", "' Apostrophe"),
-    entry("KEY_GRAVE", "` Backtick"),
-    entry("KEY_COMMA", ", Comma"),
-    entry("KEY_DOT", ". Period"),
-    entry("KEY_SLASH", "/ Slash"),
-    entry("KEY_102ND", "< > (ISO key)"),
+    entry(KeyCode::KEY_MINUS, "- Minus"),
+    entry(KeyCode::KEY_EQUAL, "= Equals"),
+    entry(KeyCode::KEY_LEFTBRACE, "[ Left Bracket"),
+    entry(KeyCode::KEY_RIGHTBRACE, "] Right Bracket"),
+    entry(KeyCode::KEY_BACKSLASH, "\\ Backslash"),
+    entry(KeyCode::KEY_SEMICOLON, "; Semicolon"),
+    entry(KeyCode::KEY_APOSTROPHE, "' Apostrophe"),
+    entry(KeyCode::KEY_GRAVE, "` Backtick"),
+    entry(KeyCode::KEY_COMMA, ", Comma"),
+    entry(KeyCode::KEY_DOT, ". Period"),
+    entry(KeyCode::KEY_SLASH, "/ Slash"),
+    entry(KeyCode::KEY_102ND, "< > (ISO key)"),
 ];
 
 const NUMPAD: &[KeyEntry] = &[
-    entry("KEY_NUMLOCK", "Num Lock"),
-    entry("KEY_KP0", "Numpad 0"),
-    entry("KEY_KP1", "Numpad 1"),
-    entry("KEY_KP2", "Numpad 2"),
-    entry("KEY_KP3", "Numpad 3"),
-    entry("KEY_KP4", "Numpad 4"),
-    entry("KEY_KP5", "Numpad 5"),
-    entry("KEY_KP6", "Numpad 6"),
-    entry("KEY_KP7", "Numpad 7"),
-    entry("KEY_KP8", "Numpad 8"),
-    entry("KEY_KP9", "Numpad 9"),
-    entry("KEY_KPDOT", "Numpad ."),
-    entry("KEY_KPENTER", "Numpad Enter"),
-    entry("KEY_KPPLUS", "Numpad +"),
-    entry("KEY_KPMINUS", "Numpad -"),
-    entry("KEY_KPASTERISK", "Numpad *"),
-    entry("KEY_KPSLASH", "Numpad /"),
-    entry("KEY_KPEQUAL", "Numpad ="),
-    entry("KEY_KPCOMMA", "Numpad ,"),
+    entry(KeyCode::KEY_NUMLOCK, "Num Lock"),
+    entry(KeyCode::KEY_KP0, "Numpad 0"),
+    entry(KeyCode::KEY_KP1, "Numpad 1"),
+    entry(KeyCode::KEY_KP2, "Numpad 2"),
+    entry(KeyCode::KEY_KP3, "Numpad 3"),
+    entry(KeyCode::KEY_KP4, "Numpad 4"),
+    entry(KeyCode::KEY_KP5, "Numpad 5"),
+    entry(KeyCode::KEY_KP6, "Numpad 6"),
+    entry(KeyCode::KEY_KP7, "Numpad 7"),
+    entry(KeyCode::KEY_KP8, "Numpad 8"),
+    entry(KeyCode::KEY_KP9, "Numpad 9"),
+    entry(KeyCode::KEY_KPDOT, "Numpad ."),
+    entry(KeyCode::KEY_KPENTER, "Numpad Enter"),
+    entry(KeyCode::KEY_KPPLUS, "Numpad +"),
+    entry(KeyCode::KEY_KPMINUS, "Numpad -"),
+    entry(KeyCode::KEY_KPASTERISK, "Numpad *"),
+    entry(KeyCode::KEY_KPSLASH, "Numpad /"),
+    entry(KeyCode::KEY_KPEQUAL, "Numpad ="),
+    entry(KeyCode::KEY_KPCOMMA, "Numpad ,"),
 ];
 
 const MEDIA: &[KeyEntry] = &[
-    entry("KEY_MUTE", "Mute"),
-    entry("KEY_VOLUMEUP", "Volume Up"),
-    entry("KEY_VOLUMEDOWN", "Volume Down"),
-    entry("KEY_PLAYPAUSE", "Play/Pause"),
-    entry("KEY_STOPCD", "Stop"),
-    entry("KEY_NEXTSONG", "Next Track"),
-    entry("KEY_PREVIOUSSONG", "Previous Track"),
-    entry("KEY_PLAYCD", "Play"),
-    entry("KEY_PAUSECD", "Pause (Media)"),
-    entry("KEY_RECORD", "Record"),
-    entry("KEY_REWIND", "Rewind"),
-    entry("KEY_FASTFORWARD", "Fast Forward"),
-    entry("KEY_EJECTCD", "Eject"),
+    entry(KeyCode::KEY_MUTE, "Mute"),
+    entry(KeyCode::KEY_VOLUMEUP, "Volume Up"),
+    entry(KeyCode::KEY_VOLUMEDOWN, "Volume Down"),
+    entry(KeyCode::KEY_PLAYPAUSE, "Play/Pause"),
+    entry(KeyCode::KEY_STOPCD, "Stop"),
+    entry(KeyCode::KEY_NEXTSONG, "Next Track"),
+    entry(KeyCode::KEY_PREVIOUSSONG, "Previous Track"),
+    entry(KeyCode::KEY_PLAYCD, "Play"),
+    entry(KeyCode::KEY_PAUSECD, "Pause (Media)"),
+    entry(KeyCode::KEY_RECORD, "Record"),
+    entry(KeyCode::KEY_REWIND, "Rewind"),
+    entry(KeyCode::KEY_FASTFORWARD, "Fast Forward"),
+    entry(KeyCode::KEY_EJECTCD, "Eject"),
 ];
 
 const SYSTEM: &[KeyEntry] = &[
-    entry("KEY_POWER", "Power"),
-    entry("KEY_SLEEP", "Sleep"),
-    entry("KEY_WAKEUP", "Wake"),
-    entry("KEY_BRIGHTNESSUP", "Brightness Up"),
-    entry("KEY_BRIGHTNESSDOWN", "Brightness Down"),
-    entry("KEY_CALC", "Calculator"),
-    entry("KEY_MAIL", "Mail"),
-    entry("KEY_HOMEPAGE", "Browser Home"),
-    entry("KEY_WWW", "Browser / Web"),
-    entry("KEY_SEARCH", "Search"),
-    entry("KEY_FILE", "File Manager"),
-    entry("KEY_CONFIG", "Settings"),
-    entry("KEY_PRINT", "Print"),
-    entry("KEY_COFFEE", "Lock Screen"),
-    entry("KEY_CUT", "Cut"),
-    entry("KEY_COPY", "Copy"),
-    entry("KEY_PASTE", "Paste"),
-    entry("KEY_UNDO", "Undo"),
-    entry("KEY_REDO", "Redo"),
-    entry("KEY_FIND", "Find"),
-    entry("KEY_AGAIN", "Again / Repeat"),
-    entry("KEY_HELP", "Help"),
+    entry(KeyCode::KEY_POWER, "Power"),
+    entry(KeyCode::KEY_SLEEP, "Sleep"),
+    entry(KeyCode::KEY_WAKEUP, "Wake"),
+    entry(KeyCode::KEY_BRIGHTNESSUP, "Brightness Up"),
+    entry(KeyCode::KEY_BRIGHTNESSDOWN, "Brightness Down"),
+    entry(KeyCode::KEY_CALC, "Calculator"),
+    entry(KeyCode::KEY_MAIL, "Mail"),
+    entry(KeyCode::KEY_HOMEPAGE, "Browser Home"),
+    entry(KeyCode::KEY_WWW, "Browser / Web"),
+    entry(KeyCode::KEY_SEARCH, "Search"),
+    entry(KeyCode::KEY_FILE, "File Manager"),
+    entry(KeyCode::KEY_CONFIG, "Settings"),
+    entry(KeyCode::KEY_PRINT, "Print"),
+    entry(KeyCode::KEY_COFFEE, "Lock Screen"),
+    entry(KeyCode::KEY_CUT, "Cut"),
+    entry(KeyCode::KEY_COPY, "Copy"),
+    entry(KeyCode::KEY_PASTE, "Paste"),
+    entry(KeyCode::KEY_UNDO, "Undo"),
+    entry(KeyCode::KEY_REDO, "Redo"),
+    entry(KeyCode::KEY_FIND, "Find"),
+    entry(KeyCode::KEY_AGAIN, "Again / Repeat"),
+    entry(KeyCode::KEY_HELP, "Help"),
 ];
 
 const MOUSE: &[KeyEntry] = &[
-    entry("BTN_LEFT", "Left Click"),
-    entry("BTN_RIGHT", "Right Click"),
-    entry("BTN_MIDDLE", "Middle Click"),
-    entry("BTN_SIDE", "Mouse Side"),
-    entry("BTN_EXTRA", "Mouse Extra"),
-    entry("BTN_FORWARD", "Mouse Forward"),
-    entry("BTN_BACK", "Mouse Back"),
-    entry("BTN_TASK", "Mouse Task"),
+    entry(KeyCode::BTN_LEFT, "Left Click"),
+    entry(KeyCode::BTN_RIGHT, "Right Click"),
+    entry(KeyCode::BTN_MIDDLE, "Middle Click"),
+    entry(KeyCode::BTN_SIDE, "Mouse Side"),
+    entry(KeyCode::BTN_EXTRA, "Mouse Extra"),
+    entry(KeyCode::BTN_FORWARD, "Mouse Forward"),
+    entry(KeyCode::BTN_BACK, "Mouse Back"),
+    entry(KeyCode::BTN_TASK, "Mouse Task"),
 ];

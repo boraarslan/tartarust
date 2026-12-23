@@ -5,12 +5,14 @@ use gpui::{
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 
+use tartarust_ipc::OutputKey;
+
 use crate::elements::{InstrumentStyle, PopupLayer, ViewCallback, caption, column, floating, row};
 use crate::model::{SearchEntry, key_label, search_index};
 use crate::theme::{palette, scaled};
 
 pub enum KeyPickerEvent {
-    Picked { evdev_name: &'static str },
+    Picked { key: OutputKey },
     Dismissed,
 }
 
@@ -70,7 +72,7 @@ impl KeyPicker {
     fn pick_highlighted(&self, context: &mut Context<Self>) {
         if let Some(entry) = self.matches.get(self.highlighted) {
             context.emit(KeyPickerEvent::Picked {
-                evdev_name: entry.key_entry.evdev_name,
+                key: entry.key_entry.key,
             });
         }
     }
@@ -124,7 +126,7 @@ impl KeyPicker {
             }))
             .on_click(context.callback(move |_, _, context| {
                 context.emit(KeyPickerEvent::Picked {
-                    evdev_name: entry.key_entry.evdev_name,
+                    key: entry.key_entry.key,
                 });
             }))
             .child(entry.key_entry.label)
@@ -133,7 +135,7 @@ impl KeyPicker {
                     .flex_none()
                     .text_scaled(10.5)
                     .text_color(palette::mute())
-                    .child(entry.key_entry.evdev_name),
+                    .child(entry.key_entry.key.to_string()),
             )
     }
 
@@ -237,9 +239,9 @@ pub fn picker_trigger(
 
 pub fn key_trigger(
     element_id: impl Into<ElementId>,
-    evdev_name: Option<&str>,
+    key: Option<OutputKey>,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
-    let label = evdev_name.map_or_else(|| "Choose key…".to_string(), key_label);
+    let label = key.map_or_else(|| "Choose key…".to_string(), key_label);
     picker_trigger(element_id, label, on_click)
 }

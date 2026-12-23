@@ -11,7 +11,7 @@ use evdev::KeyCode;
 
 use tartarust_hid::fake::FakeKeypad;
 use tartarust_ipc::config::Config;
-use tartarust_ipc::{Actuation, BindAction, Edit, Macro, MacroStep, Request};
+use tartarust_ipc::{Actuation, BindAction, Edit, Macro, MacroName, MacroStep, Request};
 use tartarust_protocol::device;
 
 use support::{TestDaemon, ask, state, wait_until};
@@ -121,16 +121,16 @@ fn a_waiting_macro_does_not_delay_keys() {
     let mut config = Config::default_single();
     let steps = vec![
         MacroStep::Press {
-            key_name: "KEY_F1".into(),
+            key: KeyCode::KEY_F1.into(),
         },
         MacroStep::Delay {
             milliseconds: MACRO_DELAY.as_millis() as u64,
         },
         MacroStep::Release {
-            key_name: "KEY_F1".into(),
+            key: KeyCode::KEY_F1.into(),
         },
     ];
-    let name = "wait".to_string();
+    let name = MacroName::from("wait");
     let profile = config.profiles.get_mut("default").unwrap();
     profile
         .base

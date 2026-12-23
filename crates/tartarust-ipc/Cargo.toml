@@ -8,6 +8,7 @@ rust-version.workspace = true
 description = "Shared request/response schema between the daemon and its clients (UI, CLI)."
 
 [dependencies]
+evdev = "0.13.2"
 tartarust-protocol = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

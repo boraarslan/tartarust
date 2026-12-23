@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use tartarust_ipc::config::Config;
-use tartarust_ipc::model::{Layer, Macro, MacroStep};
+use tartarust_ipc::model::Layer;
 use tartarust_ipc::{Edit, Refusal, Settings};
 
 use crate::controls::{key_name, parse_key};
@@ -90,34 +90,16 @@ impl SettingsStore {
     }
 }
 
-/// Unknown keys are refused: playback skips unknown steps, so a mistyped release would leave its key
-/// down. Binds are stored under the name that a pressed key is looked up by, because evdev has aliases.
+/// Binds are stored under the name that a pressed key is looked up by, because evdev has aliases.
 fn check_key_names(mut edit: Edit) -> Result<Edit, Refusal> {
     let canonical_name = |name: &str| match parse_key(name) {
         Some(code) => Ok(key_name(code)),
         None => Err(Refusal::UnknownKey { name: name.into() }),
     };
-    let check_macro = |definition: &Macro| {
-        definition.steps.iter().try_for_each(|step| match step {
-            MacroStep::Press { key_name } | MacroStep::Release { key_name } => {
-                canonical_name(key_name).map(drop)
-            }
-            MacroStep::Delay { .. } => Ok(()),
-        })
-    };
 
     match &mut edit {
         Edit::SetBind { key_name, .. } => *key_name = canonical_name(key_name)?,
-        Edit::SetMacro { r#macro } => check_macro(r#macro)?,
-        Edit::SetActuation { keys } => {
-            for step in keys.iter().filter_map(|key| key.second_step.as_ref()) {
-                canonical_name(&step.key_name)?;
-            }
-        }
-        Edit::ImportProfile {
-            profile, macros, ..
-        } => {
-            macros.iter().try_for_each(check_macro)?;
+        Edit::ImportProfile { profile, .. } => {
             for layer in [Layer::Base, Layer::Hypershift] {
                 // Two spellings of one key would silently drop one of the actions.
                 let mut spellings = BTreeMap::new();

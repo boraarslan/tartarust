@@ -2,6 +2,8 @@ use gpui::prelude::*;
 use gpui::{AnyElement, Context, Div, FontWeight, Rgba, div};
 use gpui_component::input::Input;
 
+use tartarust_ipc::OutputKey;
+
 use super::{Macros, OpenStep, PickTarget};
 use crate::elements::{InstrumentStyle, ViewCallback, remove_button, row};
 use crate::key_picker::key_trigger;
@@ -93,8 +95,8 @@ impl Macros {
                 ))
             }
             MacroStep::Delay { .. } => chip.child(self.delay_field(&style)).child("ms"),
-            MacroStep::Press { key_name } | MacroStep::Release { key_name } => chip
-                .child(self.key_field(index, key_name, context))
+            MacroStep::Press { key } | MacroStep::Release { key } => chip
+                .child(self.key_field(index, *key, context))
                 .children(self.picker_panel(PickTarget::ReplaceStep(index))),
         };
         chip.child(remove).into_any_element()
@@ -110,10 +112,10 @@ impl Macros {
         )
     }
 
-    fn key_field(&self, index: usize, key_name: &str, context: &Context<Self>) -> Div {
+    fn key_field(&self, index: usize, key: OutputKey, context: &Context<Self>) -> Div {
         div().flex_none().w(scaled(150.)).child(key_trigger(
             ("macro-step-key", index),
-            Some(key_name),
+            Some(key),
             context.callback(move |macros: &mut Self, window, context| {
                 macros.open_picker(PickTarget::ReplaceStep(index), window, context);
             }),
@@ -137,7 +139,7 @@ fn step_number(index: usize, style: &ChipStyle) -> Div {
 
 fn step_label(step: &MacroStep) -> String {
     match step {
-        MacroStep::Press { key_name } | MacroStep::Release { key_name } => key_label(key_name),
+        MacroStep::Press { key } | MacroStep::Release { key } => key_label(*key),
         MacroStep::Delay { milliseconds } => format!("{milliseconds} ms"),
     }
 }

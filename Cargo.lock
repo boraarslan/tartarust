@@ -6070,6 +6070,7 @@ dependencies = [
 name = "tartarust-ipc"
 version = "0.3.0"
 dependencies = [
+ "evdev",
  "serde",
  "serde_json",
  "tartarust-protocol",

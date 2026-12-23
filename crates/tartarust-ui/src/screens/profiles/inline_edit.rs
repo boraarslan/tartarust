@@ -2,6 +2,8 @@ use gpui::prelude::*;
 use gpui::{App, Context, Entity, Subscription, Window};
 use gpui_component::input::{InputEvent, InputState};
 
+use tartarust_ipc::ProfileName;
+
 use super::Profiles;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -12,7 +14,7 @@ pub enum EditedField {
 
 pub struct InlineEdit {
     pub field: EditedField,
-    pub profile: String,
+    pub profile: ProfileName,
     pub original: Option<String>,
     pub input: Entity<InputState>,
     /// Ends with the edit, so a field that was already replaced cannot commit.
@@ -22,7 +24,7 @@ pub struct InlineEdit {
 impl InlineEdit {
     pub fn open(
         field: EditedField,
-        profile: String,
+        profile: ProfileName,
         original: Option<String>,
         window: &mut Window,
         context: &mut Context<Profiles>,

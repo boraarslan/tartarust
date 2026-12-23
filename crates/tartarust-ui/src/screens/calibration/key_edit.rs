@@ -1,8 +1,10 @@
 use tartarust_ipc::config::AnalogKey;
-use tartarust_ipc::{Actuation, DEFAULT_ACTUATION_POINT, DEFAULT_RELEASE_POINT, SecondStep};
+use tartarust_ipc::{
+    Actuation, DEFAULT_ACTUATION_POINT, DEFAULT_RELEASE_POINT, KeyCode, OutputKey, SecondStep,
+};
 
 pub const DEFAULT_SECOND_POINT: u8 = 0xC0;
-const DEFAULT_SECOND_KEY: &str = "KEY_LEFTSHIFT";
+const DEFAULT_SECOND_KEY: OutputKey = OutputKey::new(KeyCode::KEY_LEFTSHIFT);
 
 /// Leaves room for a second step, which has to be strictly deeper.
 pub const DEEPEST_FIRST_STEP: u8 = 254;
@@ -15,7 +17,7 @@ pub struct KeyEdit {
     pub release: u8,
     pub second_step: bool,
     pub second_point: u8,
-    pub second_key: String,
+    pub second_key: OutputKey,
 }
 
 impl KeyEdit {
@@ -28,10 +30,7 @@ impl KeyEdit {
             second_point: config
                 .second_actuation_point
                 .unwrap_or(DEFAULT_SECOND_POINT),
-            second_key: config
-                .second_action
-                .clone()
-                .unwrap_or_else(|| DEFAULT_SECOND_KEY.to_string()),
+            second_key: config.second_action.unwrap_or(DEFAULT_SECOND_KEY),
         }
     }
 
@@ -79,7 +78,7 @@ impl KeyEdit {
     pub fn actuation(&self) -> Actuation {
         let second_step = self
             .second_step
-            .then(|| (self.second_point, self.second_key.clone()));
+            .then_some((self.second_point, self.second_key));
         ordered_actuation(self.index, self.actuation, self.release, second_step)
     }
 }
@@ -89,7 +88,7 @@ pub fn ordered_actuation(
     index: u8,
     actuation: u8,
     release: u8,
-    second_step: Option<(u8, String)>,
+    second_step: Option<(u8, OutputKey)>,
 ) -> Actuation {
     let actuation_point = match second_step {
         Some(_) => actuation.min(DEEPEST_FIRST_STEP),
@@ -99,9 +98,9 @@ pub fn ordered_actuation(
         index,
         actuation_point,
         release_point: release.min(actuation_point.saturating_sub(1)),
-        second_step: second_step.map(|(point, key_name)| SecondStep {
+        second_step: second_step.map(|(point, key)| SecondStep {
             actuation_point: point.max(actuation_point.saturating_add(1)),
-            key_name,
+            key,
         }),
     }
 }
@@ -110,13 +109,13 @@ pub fn ordered_actuation(
 mod tests {
     use super::*;
 
-    fn config(second_point: Option<u8>, second_action: Option<&str>) -> AnalogKey {
+    fn config(second_point: Option<u8>, second_action: Option<KeyCode>) -> AnalogKey {
         AnalogKey {
             key_name: "KEY_Q".to_string(),
             actuation_point: DEFAULT_ACTUATION_POINT,
             release_point: DEFAULT_RELEASE_POINT,
             second_actuation_point: second_point,
-            second_action: second_action.map(str::to_string),
+            second_action: second_action.map(Into::into),
         }
     }
 
@@ -124,8 +123,8 @@ mod tests {
     fn a_fresh_edit_never_differs_from_its_config() {
         for config in [
             config(None, None),
-            config(Some(0xD0), Some("KEY_LEFTSHIFT")),
-            config(None, Some("KEY_LEFTCTRL")),
+            config(Some(0xD0), Some(KeyCode::KEY_LEFTSHIFT)),
+            config(None, Some(KeyCode::KEY_LEFTCTRL)),
             config(Some(0xD0), None),
         ] {
             assert!(
@@ -146,17 +145,17 @@ mod tests {
         shallower.release_point = 0x20;
         assert!(edit.differs_from(&shallower));
 
-        let dual_step = config(Some(0xD0), Some("KEY_LEFTSHIFT"));
+        let dual_step = config(Some(0xD0), Some(KeyCode::KEY_LEFTSHIFT));
         assert!(edit.differs_from(&dual_step));
         let dual_edit = KeyEdit::new(3, &dual_step);
-        assert!(dual_edit.differs_from(&config(Some(0xE0), Some("KEY_LEFTSHIFT"))));
-        assert!(dual_edit.differs_from(&config(Some(0xD0), Some("KEY_LEFTALT"))));
+        assert!(dual_edit.differs_from(&config(Some(0xE0), Some(KeyCode::KEY_LEFTSHIFT))));
+        assert!(dual_edit.differs_from(&config(Some(0xD0), Some(KeyCode::KEY_LEFTALT))));
         assert!(dual_edit.differs_from(&plain));
     }
 
     #[test]
     fn moving_the_actuation_point_drags_the_others_along() {
-        let mut edit = KeyEdit::new(3, &config(Some(0xD0), Some("KEY_LEFTSHIFT")));
+        let mut edit = KeyEdit::new(3, &config(Some(0xD0), Some(KeyCode::KEY_LEFTSHIFT)));
         edit.set_actuation(0xE0);
         assert_eq!((edit.release, edit.second_point), (0x50, 0xE1));
         edit.set_actuation(0x30);
@@ -176,14 +175,14 @@ mod tests {
         assert_eq!((edit.actuation, edit.second_point), (254, 255));
 
         assert_eq!(
-            ordered_actuation(7, 255, 255, Some((0x10, "KEY_A".into()))),
+            ordered_actuation(7, 255, 255, Some((0x10, KeyCode::KEY_A.into()))),
             Actuation {
                 index: 7,
                 actuation_point: 254,
                 release_point: 253,
                 second_step: Some(SecondStep {
                     actuation_point: 255,
-                    key_name: "KEY_A".into(),
+                    key: KeyCode::KEY_A.into(),
                 }),
             }
         );

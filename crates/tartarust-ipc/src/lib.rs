@@ -15,16 +15,21 @@ pub mod bundle;
 pub mod client;
 pub mod config;
 pub mod edit;
+mod key;
 pub mod model;
+pub mod names;
 pub mod service;
 
 pub use config::{Config, DEFAULT_ACTUATION_POINT, DEFAULT_RELEASE_POINT};
 pub use edit::{Actuation, Edit, Refusal, SecondStep};
+pub use evdev::KeyCode;
+pub use key::{OutputKey, UnknownKey};
 pub use model::{
     BindAction, Effect, Layer, LightingState, Macro, MacroStep, PROFILE_EXPORT_FORMAT,
     PROFILE_EXPORT_VERSION, Profile, ProfileExport, Rgb, ThumbAxisMode, WaveDirection,
     referenced_macro_names,
 };
+pub use names::{MacroName, ProfileName, WindowClass};
 
 /// The version and the commit it was built from.
 pub const BUILD_VERSION: &str = env!("TARTARUST_BUILD_VERSION");
@@ -82,7 +87,7 @@ pub enum Request {
     GetState,
     GetKeyDelays,
     SelectProfile {
-        profile: String,
+        profile: ProfileName,
     },
     Edit(Edit),
     /// Writes the config file.
@@ -111,7 +116,7 @@ pub struct DaemonState {
     pub settings: Settings,
     /// The settings differ from the config file.
     pub unsaved: bool,
-    pub active_profile: String,
+    pub active_profile: ProfileName,
     pub keypad: KeypadState,
     pub problems: Vec<Problem>,
 }
@@ -216,15 +221,15 @@ mod tests {
     }
 
     fn edits() -> Vec<Edit> {
-        let profile = String::from("game");
-        let name = String::from("hi");
+        let profile = ProfileName::from("game");
+        let name = MacroName::from("hi");
         let steps = vec![
             MacroStep::Press {
-                key_name: "KEY_H".into(),
+                key: KeyCode::KEY_H.into(),
             },
             MacroStep::Delay { milliseconds: 30 },
             MacroStep::Release {
-                key_name: "KEY_H".into(),
+                key: KeyCode::KEY_H.into(),
             },
         ];
         let r#macro = Macro {
@@ -281,7 +286,7 @@ mod tests {
                     release_point: 0x50,
                     second_step: Some(SecondStep {
                         actuation_point: 0xC0,
-                        key_name: "KEY_LEFTSHIFT".into(),
+                        key: KeyCode::KEY_LEFTSHIFT.into(),
                     }),
                 }],
             },
@@ -289,10 +294,10 @@ mod tests {
         let actions = [
             None,
             Some(BindAction::Key {
-                keys: vec!["KEY_LEFTCTRL".into(), "KEY_C".into()],
+                keys: vec![KeyCode::KEY_LEFTCTRL.into(), KeyCode::KEY_C.into()],
             }),
             Some(BindAction::MouseButton {
-                button: "BTN_LEFT".into(),
+                button: KeyCode::BTN_LEFT.into(),
             }),
             Some(BindAction::Macro { name }),
             Some(BindAction::SwitchProfile {
@@ -336,7 +341,8 @@ mod tests {
     }
 
     fn server_messages() -> Vec<ServerMessage> {
-        let name = String::from("x");
+        let name = || ProfileName::from("x");
+        let macro_name = || MacroName::from("x");
         let detail = String::from("why");
         let refusals = [
             Refusal::Malformed {
@@ -344,20 +350,20 @@ mod tests {
             },
             Refusal::SettingsInvalid,
             Refusal::EmptyName,
-            Refusal::NoSuchProfile { name: name.clone() },
-            Refusal::ProfileExists { name: name.clone() },
-            Refusal::ActiveProfile { name: name.clone() },
-            Refusal::StartProfile { name: name.clone() },
-            Refusal::NoSuchMacro { name: name.clone() },
-            Refusal::MacroExists { name: name.clone() },
-            Refusal::MacroDiffers { name: name.clone() },
+            Refusal::NoSuchProfile { name: name() },
+            Refusal::ProfileExists { name: name() },
+            Refusal::ActiveProfile { name: name() },
+            Refusal::StartProfile { name: name() },
+            Refusal::NoSuchMacro { name: macro_name() },
+            Refusal::MacroExists { name: macro_name() },
+            Refusal::MacroDiffers { name: macro_name() },
             Refusal::DelayTooLong {
-                macro_name: name.clone(),
+                macro_name: macro_name(),
             },
-            Refusal::UnknownKey { name: name.clone() },
+            Refusal::UnknownKey { name: "x".into() },
             Refusal::AmbiguousKey {
-                first: name.clone(),
-                second: name.clone(),
+                first: "x".into(),
+                second: "x".into(),
             },
             Refusal::NoSuchActuator { index: 99 },
             Refusal::SaveFailed {
@@ -391,7 +397,7 @@ mod tests {
                         reason: detail.clone(),
                     },
                     Problem::NoPressure,
-                    Problem::ProgramNotFound { name },
+                    Problem::ProgramNotFound { name: "x".into() },
                 ],
             ),
             state(

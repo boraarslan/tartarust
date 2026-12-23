@@ -69,7 +69,7 @@ impl Shell {
                 shell.toggle_menu(ShellMenu::Profiles, context);
             }))
             .child(match chrome.active_profile {
-                Some(_) => chrome.opened_profile.clone(),
+                Some(_) => chrome.opened_profile.to_string(),
                 None => "—".into(),
             })
             .child(div().text_scaled(9.).text_color(palette::dim()).child("▾"));
@@ -108,7 +108,7 @@ impl Shell {
             .map(|(index, name)| {
                 let selected = *name == chrome.opened_profile;
                 let profile_name = name.clone();
-                option_row(("profile-option", index), name.clone(), selected).on_click(
+                option_row(("profile-option", index), name.to_string(), selected).on_click(
                     context.callback(move |shell: &mut Self, window, context| {
                         shell.close_menu(window, context);
                         store::switch_profile(&shell.store, profile_name.clone(), context);

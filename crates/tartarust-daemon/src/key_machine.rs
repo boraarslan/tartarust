@@ -7,6 +7,7 @@ use evdev::{InputEvent, KeyCode, KeyEvent};
 
 use tartarust_ipc::config::Config;
 use tartarust_ipc::model::{BindAction, Profile, ThumbAxisMode};
+use tartarust_ipc::names::ProfileName;
 use tartarust_protocol::control::{ControlId, ThumbDirection};
 
 use crate::controls::{ControlEvent, HoldKey, LinkKind, Stage, key_name, parse_key};
@@ -18,7 +19,7 @@ pub type Frame = Vec<InputEvent>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeyCommand {
-    SwitchProfile(String),
+    SwitchProfile(ProfileName),
     LaunchProgram(Vec<String>),
 }
 
@@ -38,7 +39,7 @@ pub struct Keymap<'config> {
 }
 
 impl<'config> Keymap<'config> {
-    pub fn new(config: &'config Config, active_profile: &str) -> Self {
+    pub fn new(config: &'config Config, active_profile: &ProfileName) -> Self {
         Keymap {
             config,
             profile: &config.profiles[active_profile],
@@ -57,7 +58,7 @@ impl<'config> Keymap<'config> {
         let name = match (key.stage, settings) {
             (Stage::First, Some(settings)) => &settings.key_name,
             (Stage::First, None) => key.control.factory_key(),
-            (Stage::Second, settings) => settings?.second_action.as_deref()?,
+            (Stage::Second, settings) => return Some(settings?.second_action?.code()),
         };
         let code = parse_key(name);
         if code.is_none() {
@@ -237,8 +238,8 @@ impl KeyMachine {
             Some(BindAction::Hypershift) => {
                 self.hypershift_held_by.insert(key);
             }
-            Some(BindAction::Key { keys }) => pressed.extend(keys.iter().filter_map(known_key)),
-            Some(BindAction::MouseButton { button }) => pressed.extend(known_key(button)),
+            Some(BindAction::Key { keys }) => pressed.extend(keys.iter().map(|key| key.code())),
+            Some(BindAction::MouseButton { button }) => pressed.push(button.code()),
             Some(BindAction::Macro { name }) => match keymap.config.macros.get(name) {
                 Some(definition) => {
                     let playback = Playback::new(&definition.steps, key, now);
@@ -302,14 +303,6 @@ fn push_frame(frames: &mut Vec<Frame>, frame: Frame) {
     }
 }
 
-fn known_key(name: &String) -> Option<KeyCode> {
-    let code = parse_key(name);
-    if code.is_none() {
-        tracing::warn!(%name, "bind references unknown key name; skipping");
-    }
-    code
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -330,7 +323,7 @@ mod tests {
     #[test]
     fn links_share_no_holds() {
         let config = Config::default_single();
-        let keymap = Keymap::new(&config, "default");
+        let keymap = Keymap::new(&config, &"default".into());
         let mut keys = KeyMachine::default();
         let now = Instant::now();
         let on_keypad = HoldKey::keypad(ControlId::Grid(GridKey::at(0).unwrap()));

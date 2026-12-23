@@ -10,7 +10,9 @@ use std::rc::Rc;
 use gpui::prelude::*;
 use gpui::{AnyElement, App, Context, Div, Entity, Task, WeakEntity, Window};
 use tartarust_ipc::config::{AnalogKey, InputMode};
-use tartarust_ipc::{DEFAULT_ACTUATION_POINT, DEFAULT_RELEASE_POINT, Edit, KeypadPresence};
+use tartarust_ipc::{
+    DEFAULT_ACTUATION_POINT, DEFAULT_RELEASE_POINT, Edit, KeypadPresence, OutputKey,
+};
 
 use self::key_edit::{DEEPEST_FIRST_STEP, KeyEdit, ordered_actuation};
 use self::pressure::PressureAnimation;
@@ -65,8 +67,8 @@ impl Calibration {
         context
             .subscribe(&picker, |calibration, _, event, context| {
                 calibration.picker_open = false;
-                if let KeyPickerEvent::Picked { evdev_name } = event {
-                    calibration.set_second_key(evdev_name, context);
+                if let KeyPickerEvent::Picked { key } = event {
+                    calibration.set_second_key(*key, context);
                 }
                 context.notify();
             })
@@ -353,9 +355,7 @@ impl Calibration {
         let keys = self
             .multi_selected_settings(app_context)
             .map(|(index, settings)| {
-                let second_step = settings
-                    .second_actuation_point
-                    .zip(settings.second_action.clone());
+                let second_step = settings.second_actuation_point.zip(settings.second_action);
                 ordered_actuation(index, self.bulk_actuation, self.bulk_release, second_step)
             })
             .collect();
@@ -371,9 +371,9 @@ impl Calibration {
         }
     }
 
-    fn set_second_key(&mut self, evdev_name: &str, app_context: &mut App) {
+    fn set_second_key(&mut self, key: OutputKey, app_context: &mut App) {
         if let Some(edit) = self.key_edit.as_mut() {
-            edit.second_key = evdev_name.to_string();
+            edit.second_key = key;
             self.send_key_edit(app_context);
         }
     }

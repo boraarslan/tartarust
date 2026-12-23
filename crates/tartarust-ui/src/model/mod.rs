@@ -12,7 +12,7 @@ pub use tartarust_ipc::model::{
     BindAction, Effect, Layer, LightingState, MAX_MACRO_DELAY_MS, Macro, MacroStep, Profile, Rgb,
     ThumbAxisMode, WaveDirection,
 };
-use tartarust_ipc::{Config, KeypadState, Problem, Refusal, ServerMessage};
+use tartarust_ipc::{Config, KeypadState, MacroName, Problem, ProfileName, Refusal, ServerMessage};
 
 pub use key_catalog::{SearchEntry, key_label, search_index, title_case_key};
 pub use keys::{GRID_KEY_COUNT, GRID_ROWS, KeyId, ThumbDirection, WheelDirection};
@@ -26,11 +26,12 @@ pub fn bind_label(action: Option<&BindAction>) -> String {
         None | Some(BindAction::Passthrough) => "Default".into(),
         Some(BindAction::Key { keys }) => keys
             .iter()
-            .map(|key_name| key_label(key_name))
+            .map(|key| key_label(*key))
             .collect::<Vec<_>>()
             .join(" + "),
-        Some(BindAction::MouseButton { button }) => key_label(button),
-        Some(BindAction::Macro { name } | BindAction::SwitchProfile { name }) => name.clone(),
+        Some(BindAction::MouseButton { button }) => key_label(*button),
+        Some(BindAction::Macro { name }) => name.to_string(),
+        Some(BindAction::SwitchProfile { name }) => name.to_string(),
         Some(BindAction::LaunchProgram { command }) => command.first().cloned().unwrap_or_default(),
         Some(BindAction::Hypershift) => "Hypershift".into(),
         Some(BindAction::Disable) => "Disabled".into(),
@@ -62,15 +63,15 @@ pub struct AppState {
     pub daemon_build: Option<String>,
     pub keypad: KeypadState,
     pub problems: Vec<Problem>,
-    pub active_profile: String,
+    pub active_profile: ProfileName,
     pub config: Config,
     pub unsaved: bool,
 
     /// The profile on the screens. The keypad can use another one.
-    pub opened_profile: String,
+    pub opened_profile: ProfileName,
     pub edit_layer: Layer,
     pub selected_key: Option<KeyId>,
-    pub selected_macro: Option<String>,
+    pub selected_macro: Option<MacroName>,
 }
 
 impl AppState {

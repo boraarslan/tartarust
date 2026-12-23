@@ -7,28 +7,30 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
+use crate::key::OutputKey;
 use crate::model::{BindAction, Effect, Layer, MAX_MACRO_DELAY_MS, Macro, Profile, ThumbAxisMode};
+use crate::names::{MacroName, ProfileName, WindowClass};
 
 /// Applies live, but is only on disk after a save.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "edit", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Edit {
     CreateProfile {
-        name: String,
+        name: ProfileName,
     },
     /// The app link is not copied: two profiles linked to one app would make auto-switch ambiguous.
     DuplicateProfile {
-        source: String,
-        new_name: String,
+        source: ProfileName,
+        new_name: ProfileName,
     },
     /// Binds that switch to the profile follow the new name.
     RenameProfile {
-        name: String,
-        new_name: String,
+        name: ProfileName,
+        new_name: ProfileName,
     },
     /// Also removes the binds that switch to it. The active profile and the one for the start stay.
     DeleteProfile {
-        name: String,
+        name: ProfileName,
     },
     /// Atomic. Without `overwrite` an existing profile or a macro with other steps is refused.
     ImportProfile {
@@ -37,22 +39,22 @@ pub enum Edit {
         overwrite: bool,
     },
     SetLinkedApp {
-        profile: String,
-        linked_app: Option<String>,
+        profile: ProfileName,
+        linked_app: Option<WindowClass>,
     },
     /// The profile that is active after the daemon has started.
     SetStartProfile {
-        profile: String,
+        profile: ProfileName,
     },
     SetAutoSwitch {
         enabled: bool,
     },
     SetThumbAxisMode {
-        profile: String,
+        profile: ProfileName,
         mode: ThumbAxisMode,
     },
     SetBind {
-        profile: String,
+        profile: ProfileName,
         layer: Layer,
         #[serde(rename = "key")]
         key_name: String,
@@ -60,11 +62,11 @@ pub enum Edit {
         action: Option<BindAction>,
     },
     SetEffect {
-        profile: String,
+        profile: ProfileName,
         effect: Effect,
     },
     SetBrightness {
-        profile: String,
+        profile: ProfileName,
         brightness: u8,
     },
     /// Creates the macro or replaces its steps.
@@ -73,12 +75,12 @@ pub enum Edit {
     },
     /// Binds that play the macro follow the new name.
     RenameMacro {
-        name: String,
-        new_name: String,
+        name: MacroName,
+        new_name: MacroName,
     },
     /// Also removes the binds that play it.
     DeleteMacro {
-        name: String,
+        name: MacroName,
     },
     /// All keys or none.
     SetActuation {
@@ -101,9 +103,8 @@ pub struct Actuation {
 #[serde(deny_unknown_fields)]
 pub struct SecondStep {
     pub actuation_point: u8,
-    /// An evdev `KEY_*` name, not an action: whatever is bound to that key runs.
-    #[serde(rename = "key")]
-    pub key_name: String,
+    /// Not an action: whatever is bound to that key runs.
+    pub key: OutputKey,
 }
 
 /// Why the daemon did not do what it was asked for.
@@ -116,28 +117,28 @@ pub enum Refusal {
     SettingsInvalid,
     EmptyName,
     NoSuchProfile {
-        name: String,
+        name: ProfileName,
     },
     ProfileExists {
-        name: String,
+        name: ProfileName,
     },
     ActiveProfile {
-        name: String,
+        name: ProfileName,
     },
     StartProfile {
-        name: String,
+        name: ProfileName,
     },
     NoSuchMacro {
-        name: String,
+        name: MacroName,
     },
     MacroExists {
-        name: String,
+        name: MacroName,
     },
     MacroDiffers {
-        name: String,
+        name: MacroName,
     },
     DelayTooLong {
-        macro_name: String,
+        macro_name: MacroName,
     },
     UnknownKey {
         name: String,
@@ -323,7 +324,7 @@ impl Config {
                     settings.release_point = key.release_point;
                     (settings.second_actuation_point, settings.second_action) = key
                         .second_step
-                        .map(|step| (step.actuation_point, step.key_name))
+                        .map(|step| (step.actuation_point, step.key))
                         .unzip();
                 }
             }
@@ -331,18 +332,18 @@ impl Config {
         Ok(())
     }
 
-    fn profile_mut(&mut self, name: &str) -> Result<&mut Profile, Refusal> {
+    fn profile_mut(&mut self, name: &ProfileName) -> Result<&mut Profile, Refusal> {
         self.profiles
             .get_mut(name)
-            .ok_or_else(|| Refusal::NoSuchProfile { name: name.into() })
+            .ok_or_else(|| Refusal::NoSuchProfile { name: name.clone() })
     }
 
-    fn check_new_profile(&self, name: &str) -> Result<(), Refusal> {
+    fn check_new_profile(&self, name: &ProfileName) -> Result<(), Refusal> {
         if name.is_empty() {
             return Err(Refusal::EmptyName);
         }
         if self.profiles.contains_key(name) {
-            return Err(Refusal::ProfileExists { name: name.into() });
+            return Err(Refusal::ProfileExists { name: name.clone() });
         }
         Ok(())
     }
@@ -369,7 +370,7 @@ impl Config {
             self.check_new_profile(&profile.name)?;
         }
 
-        let mut imported: BTreeMap<String, Macro> = BTreeMap::new();
+        let mut imported: BTreeMap<MacroName, Macro> = BTreeMap::new();
         for bundled in macros {
             bundled.validate()?;
             // Within one bundle this is refused even with `overwrite`, which would keep only the last.
@@ -400,6 +401,7 @@ impl Config {
 mod tests {
     use super::*;
     use crate::model::MacroStep;
+    use evdev::KeyCode;
 
     /// “default” is the start profile. KEY_1 plays “hi” and KEY_2 switches to “game”.
     fn config() -> Config {
@@ -497,38 +499,41 @@ mod tests {
 
     #[test]
     fn names_and_references_are_checked() {
-        let name = String::from;
         assert_eq!(refusal(create("")), Refusal::EmptyName);
         assert_eq!(
             refusal(create("game")),
-            Refusal::ProfileExists { name: name("game") }
+            Refusal::ProfileExists {
+                name: "game".into()
+            }
         );
         assert_eq!(
             refusal(Edit::DeleteProfile {
-                name: name("default")
+                name: "default".into()
             }),
             Refusal::StartProfile {
-                name: name("default")
+                name: "default".into()
             }
         );
         assert_eq!(
             refusal(Edit::SetBrightness {
-                profile: name("gone"),
+                profile: "gone".into(),
                 brightness: 1
             }),
-            Refusal::NoSuchProfile { name: name("gone") }
+            Refusal::NoSuchProfile {
+                name: "gone".into()
+            }
         );
         assert_eq!(
             refusal(Edit::RenameMacro {
-                name: name("hi"),
-                new_name: name("hi")
+                name: "hi".into(),
+                new_name: "hi".into()
             }),
-            Refusal::MacroExists { name: name("hi") }
+            Refusal::MacroExists { name: "hi".into() }
         );
         assert_eq!(
             refusal(set_macro("long", MAX_MACRO_DELAY_MS + 1)),
             Refusal::DelayTooLong {
-                macro_name: name("long")
+                macro_name: "long".into()
             }
         );
     }
@@ -541,7 +546,7 @@ mod tests {
             release_point: 0x30,
             second_step: Some(SecondStep {
                 actuation_point: 0xC0,
-                key_name: "KEY_LEFTSHIFT".into(),
+                key: KeyCode::KEY_LEFTSHIFT.into(),
             }),
         };
         let keys = vec![key(0), key(99)];
@@ -557,7 +562,7 @@ mod tests {
             let settings = &config.analog.keys[index];
             assert_eq!(settings.actuation_point, 0x40);
             assert_eq!(settings.second_actuation_point, Some(0xC0));
-            assert_eq!(settings.second_action.as_deref(), Some("KEY_LEFTSHIFT"));
+            assert_eq!(settings.second_action, Some(KeyCode::KEY_LEFTSHIFT.into()));
         }
     }
 
@@ -592,7 +597,7 @@ mod tests {
             .unwrap();
         assert_eq!(config.macros["hi"], bundled(20));
         config.apply(import("new", vec![], false)).unwrap();
-        assert_eq!(config.profiles["game"].linked_app.as_deref(), Some("app"));
+        assert_eq!(config.profiles["game"].linked_app, Some("app".into()));
         assert_eq!(
             config.profiles["new"].linked_app, None,
             "an app has one profile"

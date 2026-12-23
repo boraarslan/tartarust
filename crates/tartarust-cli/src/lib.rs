@@ -12,7 +12,8 @@ use serde_json::json;
 use tartarust_ipc::bundle::{self, ImportSource};
 use tartarust_ipc::client::Client;
 use tartarust_ipc::{
-    Config, DaemonState, Edit, Effect, Problem, Refusal, Request, Rgb, ServerMessage, Settings,
+    Config, DaemonState, Edit, Effect, MacroName, Problem, ProfileName, Refusal, Request, Rgb,
+    ServerMessage, Settings,
 };
 
 use crate::service::ServiceCommand;
@@ -84,12 +85,12 @@ enum ProfileOperation {
     /// Switch the active profile.
     Switch {
         /// Profile name.
-        name: String,
+        name: ProfileName,
     },
     /// Export a profile (and the macros it references) as portable TOML.
     Export {
         /// Profile name.
-        name: String,
+        name: ProfileName,
         /// Write to this file instead of stdout (`-` also means stdout).
         #[arg(short, long)]
         output: Option<PathBuf>,
@@ -104,7 +105,7 @@ enum ProfileOperation {
         file: PathBuf,
         /// Import under a different profile name (export files only).
         #[arg(long)]
-        rename: Option<String>,
+        rename: Option<ProfileName>,
         /// Overwrite existing same-name profiles/macros instead of failing.
         #[arg(long)]
         force: bool,
@@ -121,7 +122,7 @@ enum MacroOperation {
     /// Show one macro's full body (its steps).
     Get {
         /// Macro name.
-        name: String,
+        name: MacroName,
     },
 }
 
@@ -297,7 +298,7 @@ fn profile_command(operation: ProfileOperation) -> Result<()> {
 }
 
 /// Without `--output`, stdout carries only the TOML so it can be piped.
-fn export_profile(name: &str, output: Option<PathBuf>) -> Result<()> {
+fn export_profile(name: &ProfileName, output: Option<PathBuf>) -> Result<()> {
     let (config, _) = Daemon::connect()?.settings()?;
     let exported = bundle::export(&config, name)?;
     let toml = bundle::to_toml(&exported).map_err(anyhow::Error::msg)?;
@@ -315,7 +316,12 @@ fn export_profile(name: &str, output: Option<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-fn import_profiles(file: &Path, rename: Option<String>, force: bool, no_save: bool) -> Result<()> {
+fn import_profiles(
+    file: &Path,
+    rename: Option<ProfileName>,
+    force: bool,
+    no_save: bool,
+) -> Result<()> {
     let text = if file == Path::new("-") {
         std::io::read_to_string(std::io::stdin()).context("reading stdin")?
     } else {
@@ -388,7 +394,11 @@ fn import_profiles(file: &Path, rename: Option<String>, force: bool, no_save: bo
         bail!(
             "{} of {total} profile(s) failed to import: {}",
             failures.len(),
-            failures.join(", ")
+            failures
+                .iter()
+                .map(ProfileName::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
         );
     }
     Ok(())

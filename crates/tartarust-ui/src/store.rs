@@ -11,7 +11,7 @@ use async_channel::{Receiver, RecvError};
 use gpui::{App, AsyncApp, Context, Entity};
 use tartarust_ipc::client::{Client, ConnectError, REPLY_TIMEOUT};
 use tartarust_ipc::service::{self, ServiceAction};
-use tartarust_ipc::{Edit, Refusal, Request, ServerMessage, socket_path};
+use tartarust_ipc::{Edit, ProfileName, Refusal, Request, ServerMessage, socket_path};
 
 use crate::desktop;
 use crate::model::{AppState, Link, Reply};
@@ -170,7 +170,7 @@ pub async fn edit_and_wait(
 }
 
 /// Opens the profile and makes the keypad use it.
-pub fn switch_profile(store: &Entity<AppState>, name: String, app_context: &mut App) {
+pub fn switch_profile(store: &Entity<AppState>, name: ProfileName, app_context: &mut App) {
     let request = Request::SelectProfile {
         profile: name.clone(),
     };

@@ -2,6 +2,8 @@ use gpui::prelude::*;
 use gpui::{AnyElement, Context, Div, FontWeight, SharedString, Stateful, div};
 use gpui_component::input::Input;
 
+use tartarust_ipc::OutputKey;
+
 use super::{BindKind, Customize, EditTarget, OpenPopup, launch_command};
 use crate::elements::{
     Button, ChoiceGrid, InstrumentStyle, PopupLayer, ViewCallback, caption, card, column, divider,
@@ -76,7 +78,7 @@ impl Customize {
             }
             BindKind::Mouse => {
                 let button = match bind {
-                    Some(BindAction::MouseButton { button }) => Some(button.as_str()),
+                    Some(BindAction::MouseButton { button }) => Some(*button),
                     _ => None,
                 };
                 self.mouse_editor(button, context).into_any_element()
@@ -92,14 +94,14 @@ impl Customize {
                     .config
                     .macros
                     .keys()
-                    .cloned()
+                    .map(ToString::to_string)
                     .collect();
                 NameChoice {
                     names,
                     current,
                     placeholder: "Choose a macro…",
                     nothing_available: "No macros yet — create one on the Macros screen.",
-                    to_action: |name| BindAction::Macro { name },
+                    to_action: |name| BindAction::Macro { name: name.into() },
                 }
                 .render(self, context)
                 .into_any_element()
@@ -115,14 +117,14 @@ impl Customize {
                     .config
                     .profiles
                     .keys()
-                    .cloned()
+                    .map(ToString::to_string)
                     .collect();
                 NameChoice {
                     names,
                     current,
                     placeholder: "Choose a profile…",
                     nothing_available: "No profiles available.",
-                    to_action: |name| BindAction::SwitchProfile { name },
+                    to_action: |name| BindAction::SwitchProfile { name: name.into() },
                 }
                 .render(self, context)
                 .into_any_element()
@@ -150,7 +152,7 @@ impl Customize {
         }
     }
 
-    fn mouse_editor(&self, button: Option<&str>, context: &Context<Self>) -> Div {
+    fn mouse_editor(&self, button: Option<OutputKey>, context: &Context<Self>) -> Div {
         div()
             .relative()
             .child(key_trigger(
@@ -165,7 +167,7 @@ impl Customize {
             })
     }
 
-    fn chord_editor(&self, keys: &[String], context: &Context<Self>) -> Div {
+    fn chord_editor(&self, keys: &[OutputKey], context: &Context<Self>) -> Div {
         let picking = self.open_popup == Some(OpenPopup::ChordKey);
         let add_label = if keys.is_empty() {
             "+ pick a key"
@@ -178,10 +180,10 @@ impl Customize {
             },
         ));
 
-        let pills = keys.iter().enumerate().map(|(index, key_name)| {
+        let pills = keys.iter().enumerate().map(|(index, key)| {
             let mut remaining = keys.to_vec();
             remaining.remove(index);
-            key_pill(key_name).child(remove_button(("chord-remove", index), "×", 16.).on_click(
+            key_pill(*key).child(remove_button(("chord-remove", index), "×", 16.).on_click(
                 context.callback(move |customize: &mut Self, _, context| {
                     customize.commit_chord(remaining.clone(), context);
                 }),
@@ -314,7 +316,7 @@ fn key_plate() -> Div {
         .text_color(palette::ink())
 }
 
-fn key_pill(key_name: &str) -> Div {
+fn key_pill(key: OutputKey) -> Div {
     key_plate()
         .flex()
         .items_center()
@@ -324,7 +326,7 @@ fn key_pill(key_name: &str) -> Div {
         .py(scaled(6.))
         .text_scaled(12.)
         .font_weight(FontWeight::SEMIBOLD)
-        .child(key_label(key_name))
+        .child(key_label(key))
 }
 
 fn add_key_button(label: &'static str, picking: bool) -> Stateful<Div> {

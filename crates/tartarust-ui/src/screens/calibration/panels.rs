@@ -1,6 +1,8 @@
 use gpui::prelude::*;
 use gpui::{Context, Div, FontWeight, MouseButton, Stateful, div};
 
+use tartarust_ipc::OutputKey;
+
 use super::pressure::PressureMeter;
 use super::{Calibration, Threshold};
 use crate::elements::{
@@ -88,7 +90,7 @@ impl Calibration {
                         self.threshold_row(Threshold::SecondActuation)
                             .accent(SliderAccent::Drift),
                     )
-                    .child(self.second_key_field(&edit.second_key, context))
+                    .child(self.second_key_field(edit.second_key, context))
             })
             .child(divider())
             .child(
@@ -102,13 +104,13 @@ impl Calibration {
         self.controls.get(threshold).row(threshold)
     }
 
-    fn second_key_field(&self, key_name: &str, context: &Context<Self>) -> Div {
+    fn second_key_field(&self, key: OutputKey, context: &Context<Self>) -> Div {
         column()
             .gap(scaled(6.))
             .child(field_label("Second action (key)"))
             .child(key_trigger(
                 "second-key",
-                Some(key_name),
+                Some(key),
                 context.callback(Self::toggle_picker),
             ))
             .when(self.picker_open, |field| field.child(self.picker.clone()))

@@ -5,7 +5,7 @@ mod transfer;
 
 use gpui::prelude::*;
 use gpui::{App, Context, Div, Entity, Window, div};
-use tartarust_ipc::Edit;
+use tartarust_ipc::{Edit, ProfileName, WindowClass};
 
 use self::dialog::TransferDialog;
 use self::inline_edit::{EditedField, InlineEdit};
@@ -20,7 +20,7 @@ use crate::theme::scaled;
 pub struct Profiles {
     store: Entity<AppState>,
     /// The profile whose menu is open.
-    open_menu: Option<String>,
+    open_menu: Option<ProfileName>,
     inline_edit: Option<InlineEdit>,
     dialog: Option<Entity<TransferDialog>>,
     transfer_note: Option<String>,
@@ -45,7 +45,7 @@ impl Profiles {
         context.notify();
     }
 
-    fn toggle_menu(&mut self, profile: String, context: &mut Context<Self>) {
+    fn toggle_menu(&mut self, profile: ProfileName, context: &mut Context<Self>) {
         self.commit_inline_edit(context);
         let is_open = self.open_menu.as_ref() == Some(&profile);
         self.open_menu = (!is_open).then_some(profile);
@@ -56,9 +56,9 @@ impl Profiles {
         store::edit(&self.store, Edit::SetAutoSwitch { enabled }, context);
     }
 
-    fn free_name(&self, base_name: &str, app_context: &App) -> String {
+    fn free_name(&self, base_name: &str, app_context: &App) -> ProfileName {
         let existing = &self.store.read(app_context).config.profiles;
-        unique_name(base_name, |name| existing.contains_key(name))
+        unique_name(base_name, |name| existing.contains_key(name)).into()
     }
 
     fn create_profile(&mut self, _window: &mut Window, context: &mut Context<Self>) {
@@ -68,7 +68,7 @@ impl Profiles {
         store::edit(&self.store, Edit::CreateProfile { name }, context);
     }
 
-    fn duplicate_profile(&mut self, source: String, context: &mut Context<Self>) {
+    fn duplicate_profile(&mut self, source: ProfileName, context: &mut Context<Self>) {
         self.commit_inline_edit(context);
         self.close_menu(context);
         let new_name = self.free_name(&format!("{source} (copy)"), context);
@@ -79,26 +79,26 @@ impl Profiles {
         );
     }
 
-    fn delete_profile(&mut self, name: String, context: &mut Context<Self>) {
+    fn delete_profile(&mut self, name: ProfileName, context: &mut Context<Self>) {
         self.close_menu(context);
         store::edit(&self.store, Edit::DeleteProfile { name }, context);
     }
 
-    fn activate_profile(&mut self, name: String, context: &mut Context<Self>) {
+    fn activate_profile(&mut self, name: ProfileName, context: &mut Context<Self>) {
         self.commit_inline_edit(context);
         self.close_menu(context);
         store::switch_profile(&self.store, name, context);
     }
 
-    fn set_default_profile(&mut self, profile: String, context: &mut Context<Self>) {
+    fn set_default_profile(&mut self, profile: ProfileName, context: &mut Context<Self>) {
         self.close_menu(context);
         store::edit(&self.store, Edit::SetStartProfile { profile }, context);
     }
 
     fn link_app(
         &mut self,
-        profile: String,
-        linked_app: Option<String>,
+        profile: ProfileName,
+        linked_app: Option<WindowClass>,
         context: &mut Context<Self>,
     ) {
         let edit = Edit::SetLinkedApp {
@@ -125,13 +125,13 @@ impl Profiles {
             (EditedField::Name, Some(new_name)) => {
                 let rename = Edit::RenameProfile {
                     name: edit.profile,
-                    new_name,
+                    new_name: new_name.into(),
                 };
                 store::edit(&self.store, rename, context);
             }
             (EditedField::Name, None) => {}
             (EditedField::LinkedApp, linked_app) => {
-                self.link_app(edit.profile, linked_app, context);
+                self.link_app(edit.profile, linked_app.map(Into::into), context);
             }
         }
     }
@@ -139,7 +139,7 @@ impl Profiles {
     fn open_inline_edit(
         &mut self,
         field: EditedField,
-        profile_name: String,
+        profile_name: ProfileName,
         window: &mut Window,
         context: &mut Context<Self>,
     ) {
@@ -150,8 +150,8 @@ impl Profiles {
             return;
         };
         let original = match field {
-            EditedField::Name => Some(profile.name.clone()),
-            EditedField::LinkedApp => profile.linked_app.clone(),
+            EditedField::Name => Some(profile.name.to_string()),
+            EditedField::LinkedApp => profile.linked_app.as_ref().map(ToString::to_string),
         };
         self.inline_edit = Some(InlineEdit::open(
             field,
@@ -178,7 +178,7 @@ impl Profiles {
         self.dialog = Some(dialog);
     }
 
-    fn open_export(&mut self, name: String, window: &mut Window, context: &mut Context<Self>) {
+    fn open_export(&mut self, name: ProfileName, window: &mut Window, context: &mut Context<Self>) {
         let store = self.store.clone();
         let dialog =
             context.new(|context| TransferDialog::for_export(store, name, window, context));

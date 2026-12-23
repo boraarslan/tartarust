@@ -2,6 +2,8 @@ use gpui::prelude::*;
 use gpui::{AnyElement, Context, Div, FontWeight, Rgba, Stateful, div, transparent_black};
 use gpui_component::input::Input;
 
+use tartarust_ipc::{ProfileName, WindowClass};
+
 use super::{EditedField, Profiles};
 use crate::elements::{
     InstrumentStyle, MenuItem, PopupLayer, ViewCallback, divider, floating, glyph_button, note,
@@ -66,19 +68,19 @@ impl Profiles {
         }
     }
 
-    fn inline_input(&self, field: EditedField, profile_name: &str) -> Option<Input> {
+    fn inline_input(&self, field: EditedField, profile_name: &ProfileName) -> Option<Input> {
         self.inline_edit
             .as_ref()
-            .filter(|edit| edit.field == field && edit.profile == profile_name)
+            .filter(|edit| edit.field == field && edit.profile == *profile_name)
             .map(|edit| Input::new(&edit.input))
     }
 
-    fn name_cell(&self, index: usize, name: &str, context: &Context<Self>) -> AnyElement {
+    fn name_cell(&self, index: usize, name: &ProfileName, context: &Context<Self>) -> AnyElement {
         if let Some(input) = self.inline_input(EditedField::Name, name) {
             return div().w(scaled(260.)).child(input).into_any_element();
         }
 
-        let edited_name = name.to_string();
+        let edited_name = name.clone();
         div()
             .id(("profile-name", index))
             .max_w(scaled(340.))
@@ -110,7 +112,7 @@ impl Profiles {
         }
 
         let profile_name = profile.name.clone();
-        let linked_app = profile.linked_app.as_deref();
+        let linked_app = profile.linked_app.as_ref();
         let auto_switch = self.store.read(context).config.auto_switch;
         let enable_auto_switch = context.callback(|profiles: &mut Self, _, context| {
             profiles.set_auto_switch(true, context);
@@ -151,12 +153,12 @@ impl Profiles {
     fn menu_cell(
         &self,
         index: usize,
-        name: &str,
+        name: &ProfileName,
         status: ProfileStatus,
         is_default: bool,
         context: &Context<Self>,
     ) -> Div {
-        let profile_name = name.to_string();
+        let profile_name = name.clone();
         div()
             .relative()
             .flex_none()
@@ -169,7 +171,7 @@ impl Profiles {
                         profiles.toggle_menu(profile_name.clone(), context);
                     })),
             )
-            .when(self.open_menu.as_deref() == Some(name), |cell| {
+            .when(self.open_menu.as_ref() == Some(name), |cell| {
                 cell.child(floating(
                     PopupLayer::Menu,
                     self.menu(name, status, is_default, context),
@@ -179,7 +181,7 @@ impl Profiles {
 
     fn menu(
         &self,
-        name: &str,
+        name: &ProfileName,
         status: ProfileStatus,
         is_default: bool,
         context: &Context<Self>,
@@ -192,13 +194,13 @@ impl Profiles {
         } else {
             None
         };
-        let with_name = |action: fn(&mut Self, String, &mut Context<Self>)| {
-            let name = name.to_string();
+        let with_name = |action: fn(&mut Self, ProfileName, &mut Context<Self>)| {
+            let name = name.clone();
             context.callback(move |profiles: &mut Self, _, context| {
                 action(profiles, name.clone(), context);
             })
         };
-        let (export_name, rename_name) = (name.to_string(), name.to_string());
+        let (export_name, rename_name) = (name.clone(), name.clone());
 
         popup_panel()
             .top(scaled(36.))
@@ -282,7 +284,7 @@ fn status_badge(status: ProfileStatus) -> Div {
     }
 }
 
-fn linked_app_chip(index: usize, app_name: &str) -> Stateful<Div> {
+fn linked_app_chip(index: usize, app_name: &WindowClass) -> Stateful<Div> {
     row()
         .id(("profile-link", index))
         .gap(scaled(6.))

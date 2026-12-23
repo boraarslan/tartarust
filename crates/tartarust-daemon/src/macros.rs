@@ -4,7 +4,7 @@ use evdev::KeyCode;
 
 use tartarust_ipc::model::MacroStep;
 
-use crate::controls::{HoldKey, parse_key};
+use crate::controls::HoldKey;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MacroEvent {
@@ -38,7 +38,16 @@ pub struct Playback {
 
 impl Playback {
     pub fn new(steps: &[MacroStep], started_by: HoldKey, now: Instant) -> Self {
-        let steps: Vec<Step> = steps.iter().filter_map(parse_step).collect();
+        let steps: Vec<Step> = steps
+            .iter()
+            .map(|step| match step {
+                MacroStep::Press { key } => Step::Event(MacroEvent::Press(key.code())),
+                MacroStep::Release { key } => Step::Event(MacroEvent::Release(key.code())),
+                MacroStep::Delay { milliseconds } => {
+                    Step::Wait(Duration::from_millis(*milliseconds))
+                }
+            })
+            .collect();
         Playback {
             started_by,
             due: now,
@@ -78,23 +87,6 @@ impl Playback {
     }
 }
 
-/// A name in a hand-written config is only checked here.
-fn parse_step(step: &MacroStep) -> Option<Step> {
-    let (key_name, event): (_, fn(KeyCode) -> MacroEvent) = match step {
-        MacroStep::Press { key_name } => (key_name, MacroEvent::Press),
-        MacroStep::Release { key_name } => (key_name, MacroEvent::Release),
-        MacroStep::Delay { milliseconds } => {
-            return Some(Step::Wait(Duration::from_millis(*milliseconds)));
-        }
-    };
-
-    let code = parse_key(key_name);
-    if code.is_none() {
-        tracing::warn!(%key_name, "macro step references unknown key name; skipping");
-    }
-    code.map(|code| Step::Event(event(code)))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -104,16 +96,12 @@ mod tests {
         HoldKey::keypad(ControlId::ThumbButton)
     }
 
-    fn press(key_name: &str) -> MacroStep {
-        MacroStep::Press {
-            key_name: key_name.into(),
-        }
+    fn press(code: KeyCode) -> MacroStep {
+        MacroStep::Press { key: code.into() }
     }
 
-    fn release(key_name: &str) -> MacroStep {
-        MacroStep::Release {
-            key_name: key_name.into(),
-        }
+    fn release(code: KeyCode) -> MacroStep {
+        MacroStep::Release { key: code.into() }
     }
 
     fn delay(milliseconds: u64) -> MacroStep {
@@ -136,11 +124,11 @@ mod tests {
         let start = Instant::now();
         let at = |milliseconds| start + Duration::from_millis(milliseconds);
         let steps = [
-            press("KEY_H"),
+            press(KeyCode::KEY_H),
             delay(50),
-            release("KEY_H"),
+            release(KeyCode::KEY_H),
             delay(30),
-            press("KEY_I"),
+            press(KeyCode::KEY_I),
         ];
         let mut playback = Playback::new(&steps, thumb_button(), start);
 
@@ -173,7 +161,8 @@ mod tests {
     #[test]
     fn a_trailing_delay_belongs_to_the_macro() {
         let start = Instant::now();
-        let mut playback = Playback::new(&[press("KEY_A"), delay(40)], thumb_button(), start);
+        let mut playback =
+            Playback::new(&[press(KeyCode::KEY_A), delay(40)], thumb_button(), start);
         assert_eq!(play(&mut playback, start).1, Progress::Waiting);
         assert_eq!(playback.due, start + Duration::from_millis(40));
         assert_eq!(
@@ -186,10 +175,10 @@ mod tests {
     fn a_macro_releases_only_what_it_pressed() {
         let start = Instant::now();
         let steps = [
-            release("KEY_A"),
-            press("KEY_A"),
-            press("KEY_A"),
-            release("KEY_A"),
+            release(KeyCode::KEY_A),
+            press(KeyCode::KEY_A),
+            press(KeyCode::KEY_A),
+            release(KeyCode::KEY_A),
         ];
         let mut playback = Playback::new(&steps, thumb_button(), start);
         assert_eq!(
@@ -198,17 +187,6 @@ mod tests {
                 MacroEvent::Press(KeyCode::KEY_A),
                 MacroEvent::Release(KeyCode::KEY_A)
             ]
-        );
-    }
-
-    #[test]
-    fn unknown_key_names_are_skipped() {
-        let start = Instant::now();
-        let steps = [press("KEY_NOPE"), press("KEY_A")];
-        let mut playback = Playback::new(&steps, thumb_button(), start);
-        assert_eq!(
-            play(&mut playback, start).0,
-            [MacroEvent::Press(KeyCode::KEY_A)]
         );
     }
 }

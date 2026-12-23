@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use crate::config::Config;
 use crate::edit::Refusal;
 use crate::model::{Macro, Profile, ProfileExport, referenced_macro_names};
+use crate::names::{MacroName, ProfileName};
 
 #[derive(Debug)]
 pub enum ImportSource {
@@ -15,16 +16,16 @@ pub enum ImportSource {
 #[derive(serde::Deserialize)]
 struct ConfigProfiles {
     #[serde(default)]
-    profiles: BTreeMap<String, Profile>,
+    profiles: BTreeMap<ProfileName, Profile>,
     #[serde(default)]
-    macros: BTreeMap<String, Macro>,
+    macros: BTreeMap<MacroName, Macro>,
 }
 
 /// The profile with the macros that its keys play.
-pub fn export(config: &Config, profile_name: &str) -> Result<ProfileExport, Refusal> {
+pub fn export(config: &Config, profile_name: &ProfileName) -> Result<ProfileExport, Refusal> {
     let Some(profile) = config.profiles.get(profile_name) else {
         return Err(Refusal::NoSuchProfile {
-            name: profile_name.into(),
+            name: profile_name.clone(),
         });
     };
     let macros = referenced_macro_names(profile)
@@ -100,6 +101,7 @@ pub fn parse(text: &str) -> Result<ImportSource, String> {
 mod tests {
     use super::*;
     use crate::model::{BindAction, MacroStep};
+    use evdev::KeyCode;
 
     #[test]
     fn bundle_roundtrips_through_toml() {
@@ -116,7 +118,7 @@ mod tests {
                 name: "burst".into(),
                 steps: vec![
                     MacroStep::Press {
-                        key_name: "KEY_1".into(),
+                        key: KeyCode::KEY_1.into(),
                     },
                     MacroStep::Delay { milliseconds: 30 },
                 ],

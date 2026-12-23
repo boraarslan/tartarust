@@ -15,7 +15,7 @@ use support::{
 
 fn key(name: &str) -> BindAction {
     BindAction::Key {
-        keys: vec![name.into()],
+        keys: vec![name.parse().unwrap()],
     }
 }
 
@@ -37,16 +37,12 @@ fn remapping_config() -> Config {
             .insert("KEY_S".into(), BindAction::Macro { name: "hi".into() });
         profile.hypershift.insert("KEY_A".into(), key("KEY_F1"));
     });
-    let steps = ["KEY_H", "KEY_I"]
+    let steps = [KeyCode::KEY_H, KeyCode::KEY_I]
         .into_iter()
-        .flat_map(|key_name| {
+        .flat_map(|code| {
             [
-                MacroStep::Press {
-                    key_name: key_name.into(),
-                },
-                MacroStep::Release {
-                    key_name: key_name.into(),
-                },
+                MacroStep::Press { key: code.into() },
+                MacroStep::Release { key: code.into() },
             ]
         })
         .collect();
@@ -98,10 +94,10 @@ fn a_click_in_a_macro_arrives_as_two_frames() {
     }
     let click = [
         MacroStep::Press {
-            key_name: "BTN_LEFT".into(),
+            key: KeyCode::BTN_LEFT.into(),
         },
         MacroStep::Release {
-            key_name: "BTN_LEFT".into(),
+            key: KeyCode::BTN_LEFT.into(),
         },
     ];
     let mut config = config_with(|profile| {

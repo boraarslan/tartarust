@@ -3,6 +3,8 @@ use std::os::unix::net::UnixStream;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
+use tartarust_ipc::WindowClass;
+
 use crate::ipc_server::EngineMessage;
 
 const DEBOUNCE: Duration = Duration::from_millis(75);
@@ -10,7 +12,7 @@ const DEBOUNCE: Duration = Duration::from_millis(75);
 pub trait FocusSource {
     /// Blocks until there is a focus state to report. An empty class means no
     /// window is focused; `None` means the source is finished.
-    fn next(&mut self) -> Option<String>;
+    fn next(&mut self) -> Option<WindowClass>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,7 +50,7 @@ pub fn run_loop<Source: FocusSource + Send + 'static>(
     engine_sender: &Sender<EngineMessage>,
 ) {
     let class_receiver = drain_source(source);
-    let mut last_emitted: Option<String> = None;
+    let mut last_emitted: Option<WindowClass> = None;
 
     while let Ok(mut class) = class_receiver.recv() {
         let deadline = Instant::now() + DEBOUNCE;
@@ -60,7 +62,7 @@ pub fn run_loop<Source: FocusSource + Send + 'static>(
             }
         }
 
-        if last_emitted.as_deref() == Some(class.as_str()) {
+        if last_emitted.as_ref() == Some(&class) {
             continue;
         }
         last_emitted = Some(class.clone());
@@ -77,8 +79,8 @@ pub fn run_loop<Source: FocusSource + Send + 'static>(
 /// the debounce window.
 fn drain_source<Source: FocusSource + Send + 'static>(
     mut source: Source,
-) -> std::sync::mpsc::Receiver<String> {
-    let (class_sender, class_receiver) = std::sync::mpsc::channel::<String>();
+) -> std::sync::mpsc::Receiver<WindowClass> {
+    let (class_sender, class_receiver) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name("tartarust-appfocus-src".into())
         .spawn(move || {
@@ -144,7 +146,7 @@ impl Default for HyprlandSource {
 }
 
 impl FocusSource for HyprlandSource {
-    fn next(&mut self) -> Option<String> {
+    fn next(&mut self) -> Option<WindowClass> {
         loop {
             self.ensure_connected();
 
@@ -184,17 +186,17 @@ impl FocusSource for HyprlandSource {
 
 /// Line form is `activewindow>>CLASS,TITLE`, where only the title can contain a
 /// comma. `Some(None)` means focus was cleared; `None` means another event.
-pub fn parse_hyprland_line(line: &str) -> Option<Option<String>> {
+pub fn parse_hyprland_line(line: &str) -> Option<Option<WindowClass>> {
     let rest = line.strip_prefix("activewindow>>")?;
     let class = rest.split(',').next().unwrap_or("");
     if class.is_empty() {
         Some(None)
     } else {
-        Some(Some(class.to_string()))
+        Some(Some(class.into()))
     }
 }
 
-fn hyprctl_current_class() -> Option<String> {
+fn hyprctl_current_class() -> Option<WindowClass> {
     let output = std::process::Command::new("hyprctl")
         .args(["-j", "activewindow"])
         .output()
@@ -203,7 +205,7 @@ fn hyprctl_current_class() -> Option<String> {
 }
 
 /// Takes the whole quoted value, because a window class may contain `:`.
-pub fn parse_hyprctl_class(json: &str) -> Option<String> {
+pub fn parse_hyprctl_class(json: &str) -> Option<WindowClass> {
     let after_key = json.split("\"class\"").nth(1)?;
     let open = after_key.find('"')?;
     let rest = &after_key[open + 1..];
@@ -212,7 +214,7 @@ pub fn parse_hyprctl_class(json: &str) -> Option<String> {
     if value.is_empty() {
         None
     } else {
-        Some(value.to_string())
+        Some(value.into())
     }
 }
 
@@ -232,7 +234,7 @@ impl Default for X11Source {
 }
 
 impl FocusSource for X11Source {
-    fn next(&mut self) -> Option<String> {
+    fn next(&mut self) -> Option<WindowClass> {
         if self.first {
             self.first = false;
         } else {
@@ -242,7 +244,7 @@ impl FocusSource for X11Source {
     }
 }
 
-fn x11_active_class() -> Option<String> {
+fn x11_active_class() -> Option<WindowClass> {
     use std::process::Command;
     let output = Command::new("xprop")
         .args(["-root", "_NET_ACTIVE_WINDOW"])
@@ -262,13 +264,13 @@ fn x11_active_class() -> Option<String> {
 }
 
 /// Returns the instance name, the first of the two `WM_CLASS` strings.
-pub fn parse_xprop_wm_class(xprop_output: &str) -> Option<String> {
+pub fn parse_xprop_wm_class(xprop_output: &str) -> Option<WindowClass> {
     let after = xprop_output.split('=').nth(1)?;
     let first = after.split('"').nth(1)?;
     if first.is_empty() {
         None
     } else {
-        Some(first.to_string())
+        Some(first.into())
     }
 }
 
@@ -281,7 +283,7 @@ mod tests {
     fn parses_hyprland_activewindow_class() {
         assert_eq!(
             parse_hyprland_line("activewindow>>brave-browser,Some Title - Brave"),
-            Some(Some("brave-browser".to_string()))
+            Some(Some("brave-browser".into()))
         );
     }
 
@@ -289,7 +291,7 @@ mod tests {
     fn title_with_commas_does_not_break_class() {
         assert_eq!(
             parse_hyprland_line("activewindow>>code,file.rs, project, branch"),
-            Some(Some("code".to_string()))
+            Some(Some("code".into()))
         );
     }
 
@@ -309,7 +311,7 @@ mod tests {
     fn parses_xprop_wm_class_instance() {
         assert_eq!(
             parse_xprop_wm_class(r#"WM_CLASS(STRING) = "brave-browser", "Brave-browser""#),
-            Some("brave-browser".to_string())
+            Some("brave-browser".into())
         );
         assert_eq!(parse_xprop_wm_class("WM_CLASS:  not found."), None);
     }
@@ -317,7 +319,7 @@ mod tests {
     #[test]
     fn parses_hyprctl_json_class() {
         let json = r#"{"address":"0x1","class":"brave-browser","title":"x, y","focusHistoryID":0}"#;
-        assert_eq!(parse_hyprctl_class(json), Some("brave-browser".to_string()));
+        assert_eq!(parse_hyprctl_class(json), Some("brave-browser".into()));
         assert_eq!(parse_hyprctl_class(r#"{"class":"","title":""}"#), None);
         assert_eq!(parse_hyprctl_class("{}"), None);
     }
@@ -329,13 +331,13 @@ mod tests {
         let from_hyprctl = parse_hyprctl_class(&json);
         let from_socket2 =
             parse_hyprland_line(&format!("activewindow>>{class},Some Title")).flatten();
-        assert_eq!(from_hyprctl.as_deref(), Some(class));
-        assert_eq!(from_socket2.as_deref(), Some(class));
+        assert_eq!(from_hyprctl.as_ref().map(WindowClass::as_str), Some(class));
+        assert_eq!(from_socket2.as_ref().map(WindowClass::as_str), Some(class));
         assert_eq!(from_hyprctl, from_socket2, "parsers must agree");
     }
 
     struct MockSource {
-        items: std::vec::IntoIter<String>,
+        items: std::vec::IntoIter<WindowClass>,
         delay: Duration,
     }
 
@@ -344,7 +346,7 @@ mod tests {
             MockSource {
                 items: items
                     .iter()
-                    .map(|class| class.to_string())
+                    .map(|class| WindowClass::from(*class))
                     .collect::<Vec<_>>()
                     .into_iter(),
                 delay,
@@ -353,17 +355,17 @@ mod tests {
     }
 
     impl FocusSource for MockSource {
-        fn next(&mut self) -> Option<String> {
+        fn next(&mut self) -> Option<WindowClass> {
             std::thread::sleep(self.delay);
             self.items.next()
         }
     }
 
-    fn emitted_settled(script: Vec<&str>) -> Vec<String> {
+    fn emitted_settled(script: Vec<&str>) -> Vec<WindowClass> {
         emitted(script, DEBOUNCE * 3)
     }
 
-    fn emitted(script: Vec<&str>, delay: Duration) -> Vec<String> {
+    fn emitted(script: Vec<&str>, delay: Duration) -> Vec<WindowClass> {
         let (engine_sender, engine_receiver) = mpsc::channel::<EngineMessage>();
         let collector = std::thread::spawn(move || {
             engine_receiver
@@ -382,33 +384,19 @@ mod tests {
     #[test]
     fn loop_dedups_consecutive_same_class() {
         let emitted_classes = emitted_settled(vec!["game", "game", "game", "term"]);
-        assert_eq!(
-            emitted_classes,
-            vec!["game".to_string(), "term".to_string()]
-        );
+        assert_eq!(emitted_classes, vec!["game", "term"]);
     }
 
     #[test]
     fn loop_emits_each_distinct_settled_change() {
         let emitted_classes = emitted_settled(vec!["a", "b", "a", "c"]);
-        assert_eq!(
-            emitted_classes,
-            vec![
-                "a".to_string(),
-                "b".to_string(),
-                "a".to_string(),
-                "c".to_string()
-            ]
-        );
+        assert_eq!(emitted_classes, vec!["a", "b", "a", "c"]);
     }
 
     #[test]
     fn loop_propagates_empty_class_as_no_focus() {
         let emitted_classes = emitted_settled(vec!["game", "", "game"]);
-        assert_eq!(
-            emitted_classes,
-            vec!["game".to_string(), String::new(), "game".to_string()]
-        );
+        assert_eq!(emitted_classes, vec!["game", "", "game"]);
     }
 
     #[test]
@@ -419,6 +407,6 @@ mod tests {
     #[test]
     fn loop_debounces_a_rapid_burst_to_the_last() {
         let emitted_classes = emitted(vec!["a", "b", "c", "final"], Duration::from_millis(1));
-        assert_eq!(emitted_classes, vec!["final".to_string()]);
+        assert_eq!(emitted_classes, vec!["final"]);
     }
 }

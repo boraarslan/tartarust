@@ -2,6 +2,8 @@ use gpui::prelude::*;
 use gpui::{Context, Entity, EventEmitter, Window, div};
 use gpui_component::input::{Input, InputState};
 
+use tartarust_ipc::ProfileName;
+
 use super::transfer::{self, ImportOptions};
 use crate::elements::{Button, InstrumentStyle, ViewCallback, card, dismiss_layer, switch_row};
 use crate::model::AppState;
@@ -9,7 +11,7 @@ use crate::theme::{palette, scaled};
 
 #[derive(Clone)]
 enum Transfer {
-    Export { profile_name: String },
+    Export { profile_name: ProfileName },
     Import { rename: Entity<InputState> },
 }
 
@@ -32,7 +34,7 @@ impl EventEmitter<TransferDialogEvent> for TransferDialog {}
 impl TransferDialog {
     pub fn for_export(
         store: Entity<AppState>,
-        profile_name: String,
+        profile_name: ProfileName,
         window: &mut Window,
         context: &mut Context<Self>,
     ) -> Self {
@@ -123,7 +125,8 @@ impl TransferDialog {
                         let rename = rename
                             .read_with(context, |input, _| input.value().trim().to_string())
                             .ok()
-                            .filter(|name| !name.is_empty());
+                            .filter(|name| !name.is_empty())
+                            .map(ProfileName::from);
                         let options = ImportOptions { rename, overwrite };
                         transfer::import_profiles(&store, &file_path, options, context).await
                     }

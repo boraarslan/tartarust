@@ -5,7 +5,7 @@ use gpui::{
     AnyElement, App, Context, Div, Entity, FontWeight, Stateful, Window, div, transparent_black,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
-use tartarust_ipc::Edit;
+use tartarust_ipc::{Edit, MacroName, OutputKey};
 
 use crate::elements::{
     Button, InstrumentStyle, PopupLayer, ViewCallback, card, column, dismiss_layer, divider,
@@ -43,7 +43,7 @@ pub struct Macros {
     /// the daemon letter by letter.
     name_input: Entity<InputState>,
     /// The macro `name_input` was filled for.
-    draft_name: String,
+    draft_name: MacroName,
 }
 
 impl Macros {
@@ -58,14 +58,14 @@ impl Macros {
         let picker = context.new(|context| KeyPicker::new(window, context));
         context
             .subscribe(&picker, |macros, _, event, context| match event {
-                KeyPickerEvent::Picked { evdev_name } => macros.apply_pick(evdev_name, context),
+                KeyPickerEvent::Picked { key } => macros.apply_pick(*key, context),
                 KeyPickerEvent::Dismissed => macros.close_picker(context),
             })
             .detach();
 
         let draft_name = open_macro_name(&store, context);
         let name_input = context
-            .new(|context| InputState::new(window, context).default_value(draft_name.clone()));
+            .new(|context| InputState::new(window, context).default_value(draft_name.to_string()));
         context
             .subscribe_in(&name_input, window, |macros, _, event, window, context| {
                 if is_commit(event) {
@@ -104,10 +104,15 @@ impl Macros {
         }
     }
 
-    fn reset_name_draft(&mut self, name: String, window: &mut Window, context: &mut Context<Self>) {
+    fn reset_name_draft(
+        &mut self,
+        name: MacroName,
+        window: &mut Window,
+        context: &mut Context<Self>,
+    ) {
         self.draft_name = name.clone();
         self.name_input.update(context, |input, context| {
-            input.set_value(name, window, context)
+            input.set_value(name.to_string(), window, context)
         });
     }
 
@@ -119,7 +124,7 @@ impl Macros {
     }
 
     fn commit_name(&mut self, window: &mut Window, context: &mut Context<Self>) {
-        let new_name = self.name_input.read(context).value().trim().to_string();
+        let new_name = MacroName::from(self.name_input.read(context).value().trim());
         if new_name == self.draft_name {
             return;
         }
@@ -226,16 +231,12 @@ impl Macros {
         context.notify();
     }
 
-    fn apply_pick(&mut self, evdev_name: &str, context: &mut Context<Self>) {
+    fn apply_pick(&mut self, picked: OutputKey, context: &mut Context<Self>) {
         let Some(target) = self.pick_target.take() else {
             return;
         };
-        let press = MacroStep::Press {
-            key_name: evdev_name.to_string(),
-        };
-        let release = MacroStep::Release {
-            key_name: evdev_name.to_string(),
-        };
+        let press = MacroStep::Press { key: picked };
+        let release = MacroStep::Release { key: picked };
 
         match target {
             PickTarget::AddTap => self.append_steps([press, release], context),
@@ -244,8 +245,8 @@ impl Macros {
             PickTarget::ReplaceStep(index) => {
                 self.open_step = None;
                 self.edit_steps(context, |steps| match steps.get_mut(index) {
-                    Some(MacroStep::Press { key_name } | MacroStep::Release { key_name }) => {
-                        *key_name = evdev_name.to_string();
+                    Some(MacroStep::Press { key } | MacroStep::Release { key }) => {
+                        *key = picked;
                         true
                     }
                     _ => false,
@@ -254,7 +255,7 @@ impl Macros {
         }
     }
 
-    fn open_macro(&mut self, name: String, window: &mut Window, context: &mut Context<Self>) {
+    fn open_macro(&mut self, name: MacroName, window: &mut Window, context: &mut Context<Self>) {
         self.commit_drafts(window, context);
         self.store.update(context, |state, context| {
             state.selected_macro = Some(name);
@@ -263,7 +264,7 @@ impl Macros {
     }
 
     /// The last macro stays, so the editor always has one to show.
-    fn delete_macro(&mut self, name: String, window: &mut Window, context: &mut Context<Self>) {
+    fn delete_macro(&mut self, name: MacroName, window: &mut Window, context: &mut Context<Self>) {
         self.commit_drafts(window, context);
         if self.store.read(context).config.macros.len() > 1 {
             store::edit(&self.store, Edit::DeleteMacro { name }, context);
@@ -274,7 +275,7 @@ impl Macros {
         self.commit_drafts(window, context);
         let existing = &self.store.read(context).config.macros;
         let created = Macro {
-            name: unique_name("New Macro", |name| existing.contains_key(name)),
+            name: unique_name("New Macro", |name| existing.contains_key(name)).into(),
             steps: Vec::new(),
         };
         let name = created.name.clone();
@@ -365,7 +366,7 @@ impl Macros {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(palette::ink())
                             .truncate()
-                            .child(listed.name.clone()),
+                            .child(listed.name.to_string()),
                     )
                     .child(mono_note(step_count(listed)).pt(scaled(2.))),
             )
@@ -498,7 +499,7 @@ fn is_commit(event: &InputEvent) -> bool {
     matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur)
 }
 
-fn open_macro_name(store: &Entity<AppState>, app_context: &App) -> String {
+fn open_macro_name(store: &Entity<AppState>, app_context: &App) -> MacroName {
     store
         .read(app_context)
         .open_macro()

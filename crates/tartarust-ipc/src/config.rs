@@ -5,11 +5,13 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use tartarust_protocol::control::{ControlId, GridKey};
 
+use crate::key::OutputKey;
 use crate::model::{Macro, Profile};
+use crate::names::{MacroName, ProfileName};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Config {
-    pub default_profile: String,
+    pub default_profile: ProfileName,
     #[serde(default = "default_auto_switch")]
     pub auto_switch: bool,
     // TOML requires every scalar field to come before the table-valued ones below.
@@ -19,9 +21,9 @@ pub struct Config {
     pub input_mode: InputMode,
     #[serde(default)]
     pub analog: AnalogConfig,
-    pub profiles: BTreeMap<String, Profile>,
+    pub profiles: BTreeMap<ProfileName, Profile>,
     #[serde(default)]
-    pub macros: BTreeMap<String, Macro>,
+    pub macros: BTreeMap<MacroName, Macro>,
 }
 
 fn default_auto_switch() -> bool {
@@ -96,7 +98,7 @@ pub struct AnalogKey {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub second_actuation_point: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub second_action: Option<String>,
+    pub second_action: Option<OutputKey>,
 }
 
 impl AnalogKey {
@@ -125,7 +127,7 @@ struct AnalogKeyRaw {
     #[serde(default)]
     second_actuation_point: Option<u8>,
     #[serde(default)]
-    second_action: Option<String>,
+    second_action: Option<OutputKey>,
 }
 
 impl<'deserializer> Deserialize<'deserializer> for AnalogKey {
@@ -154,9 +156,9 @@ impl<'deserializer> Deserialize<'deserializer> for AnalogKey {
 impl Config {
     pub fn default_single() -> Self {
         let mut profiles = BTreeMap::new();
-        profiles.insert("default".to_string(), Profile::new("default"));
+        profiles.insert("default".into(), Profile::new("default"));
         Config {
-            default_profile: "default".to_string(),
+            default_profile: "default".into(),
             auto_switch: default_auto_switch(),
             tray: default_tray(),
             input_mode: InputMode::Digital,
