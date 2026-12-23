@@ -7,6 +7,10 @@ authors.workspace = true
 rust-version.workspace = true
 description = "hidraw transport for the Tartarus Pro control interface (SET/GET feature reports)."
 
+[features]
+# A keypad in memory, for tests.
+fake = []
+
 [dependencies]
 nix = { version = "0.31.3", features = ["ioctl", "fs", "poll", "signal"] }
 tartarust-protocol = { workspace = true }

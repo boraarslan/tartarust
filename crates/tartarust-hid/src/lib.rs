@@ -4,9 +4,11 @@
 pub mod analog;
 pub mod discover;
 pub mod error;
+#[cfg(feature = "fake")]
+pub mod fake;
 pub mod transport;
 
 pub use analog::{AnalogReader, DriverModeGuard, restore_normal_best_effort};
 pub use discover::{discover_control_node, discover_node_for_interface};
 pub use error::HidError;
-pub use transport::Transport;
+pub use transport::{ControlNode, HidrawNode, Transport};

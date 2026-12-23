@@ -27,18 +27,20 @@ mod ioctl {
     ioctl_readwrite_buf!(hidiocgfeature, b'H', 0x07, u8);
 }
 
-pub struct Transport {
+/// The two halves of an exchange with a device. A trait only so that tests can put a
+/// scripted device under [`Transport`].
+pub trait ControlNode {
+    fn set_feature(&self, report: &RazerReport) -> Result<(), HidError>;
+    fn get_feature(&self) -> Result<RazerReport, HidError>;
+}
+
+pub struct HidrawNode {
     file: File,
     path: PathBuf,
 }
 
-impl Transport {
-    pub fn open() -> Result<Self, HidError> {
-        let path = discover_control_node()?;
-        Self::open_path(&path)
-    }
-
-    pub fn open_path(path: &Path) -> Result<Self, HidError> {
+impl HidrawNode {
+    pub fn open(path: &Path) -> Result<Self, HidError> {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -53,12 +55,10 @@ impl Transport {
             path: path.to_path_buf(),
         })
     }
+}
 
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    pub fn send(&self, report: &RazerReport) -> Result<(), HidError> {
+impl ControlNode for HidrawNode {
+    fn set_feature(&self, report: &RazerReport) -> Result<(), HidError> {
         let bytes = report.to_bytes()?;
         let mut buffer = [0u8; FEATURE_BUFFER_LENGTH];
         buffer[0] = 0x00; // report id
@@ -75,11 +75,11 @@ impl Transport {
         Ok(())
     }
 
-    pub fn receive(&self) -> Result<RazerReport, HidError> {
+    fn get_feature(&self) -> Result<RazerReport, HidError> {
         let mut buffer = [0u8; FEATURE_BUFFER_LENGTH];
         buffer[0] = 0x00; // report id
 
-        // SAFETY: as in `send`: valid buffer, open hidraw fd.
+        // SAFETY: as in `set_feature`: valid buffer, open hidraw fd.
         #[allow(unsafe_code)]
         let ioctl_result = unsafe { ioctl::hidiocgfeature(self.file.as_raw_fd(), &mut buffer) };
         let count = ioctl_result.map_err(|source| HidError::Ioctl {
@@ -93,6 +93,31 @@ impl Transport {
         report_bytes.copy_from_slice(&buffer[1..FEATURE_BUFFER_LENGTH]);
         Ok(RazerReport::from_bytes(&report_bytes)?)
     }
+}
+
+pub struct Transport<Node: ControlNode = HidrawNode> {
+    node: Node,
+}
+
+impl Transport {
+    pub fn open() -> Result<Self, HidError> {
+        let path = discover_control_node()?;
+        Self::open_path(&path)
+    }
+
+    pub fn open_path(path: &Path) -> Result<Self, HidError> {
+        HidrawNode::open(path).map(Self::over)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.node.path
+    }
+}
+
+impl<Node: ControlNode> Transport<Node> {
+    pub fn over(node: Node) -> Self {
+        Self { node }
+    }
 
     pub fn command(&self, request: &RazerReport) -> Result<RazerReport, HidError> {
         let mut last_status: Option<u8> = None;
@@ -102,9 +127,9 @@ impl Transport {
                 std::thread::sleep(RETRY_DELAY);
             }
 
-            self.send(request)?;
+            self.node.set_feature(request)?;
             std::thread::sleep(SET_GET_DELAY);
-            let response = self.receive()?;
+            let response = self.node.get_feature()?;
 
             if response.command_class != request.command_class
                 || response.command_id != request.command_id
