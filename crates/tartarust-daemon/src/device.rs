@@ -121,13 +121,15 @@ impl LightingWriter {
                     DeviceCommand::Stop => return ControlFlow::Break(()),
                 }
             }
-            let Some(report) = wanted.as_ref().and_then(|wanted| self.next_report(wanted)) else {
+            let Some(reports) = wanted.as_ref().and_then(|wanted| self.next_reports(wanted)) else {
                 break;
             };
 
-            if let Err(error) = control.transport.command(&report) {
-                tracing::warn!(%error, "the keypad did not confirm a lighting command");
-                is_uncertain |= !error.is_rejection();
+            for report in reports {
+                if let Err(error) = control.transport.command(&report) {
+                    tracing::warn!(%error, "the keypad did not confirm a lighting command");
+                    is_uncertain |= !error.is_rejection();
+                }
             }
         }
 
@@ -139,14 +141,14 @@ impl LightingWriter {
 
     /// Counts a setting as written before the outcome is known, so that a value the keypad refuses
     /// is not sent again and again.
-    fn next_report(&mut self, wanted: &LightingState) -> Option<RazerReport> {
+    fn next_reports(&mut self, wanted: &LightingState) -> Option<Vec<RazerReport>> {
         if self.written_effect.as_ref() != Some(&wanted.effect) {
             self.written_effect = Some(wanted.effect.clone());
-            return Some(effect_report(&wanted.effect));
+            return Some(effect_reports(&wanted.effect));
         }
         if self.written_brightness != Some(wanted.brightness) {
             self.written_brightness = Some(wanted.brightness);
-            return Some(device::set_brightness(wanted.brightness));
+            return Some(vec![device::set_brightness(wanted.brightness)]);
         }
         None
     }
@@ -172,8 +174,8 @@ fn read_info<Node: ControlNode>(transport: &Transport<Node>) -> DeviceInfo {
     }
 }
 
-fn effect_report(effect: &Effect) -> RazerReport {
-    match effect {
+fn effect_reports(effect: &Effect) -> Vec<RazerReport> {
+    let report = match effect {
         Effect::None => lighting::effect_none(),
         Effect::Spectrum => lighting::effect_spectrum(),
         Effect::Static { color } => lighting::effect_static(to_protocol_color(*color)),
@@ -198,9 +200,18 @@ fn effect_report(effect: &Effect) -> RazerReport {
                 to_protocol_color(*second),
             ),
         },
-        // Per-key colors are not painted yet; only the custom-frame effect is set.
-        Effect::Custom { .. } => lighting::effect_custom_frame(),
-    }
+        Effect::Custom { frame } => {
+            let mut colors = [lighting::Rgb::new(0, 0, 0); lighting::MATRIX_COLUMNS];
+            for (column, color) in colors.iter_mut().zip(frame) {
+                *column = to_protocol_color(*color);
+            }
+            let last_column = lighting::MATRIX_COLUMNS as u8 - 1;
+            let upload = lighting::set_custom_frame(0, 0, last_column, &colors)
+                .expect("one color for every column");
+            return vec![upload, lighting::effect_custom_frame()];
+        }
+    };
+    vec![report]
 }
 
 fn to_protocol_color(color: Rgb) -> lighting::Rgb {
@@ -255,11 +266,12 @@ mod tests {
             },
         ];
         for effect in &effects {
-            let report = effect_report(effect);
-            assert!(
-                report.verify_crc(),
-                "effect {effect:?} produced an invalid report"
-            );
+            for report in effect_reports(effect) {
+                assert!(
+                    report.verify_crc(),
+                    "effect {effect:?} produced an invalid report"
+                );
+            }
         }
     }
 
@@ -299,7 +311,7 @@ mod tests {
             ),
         ];
         for (effect, expected_id, expected_color) in cases {
-            let report = effect_report(effect);
+            let report = &effect_reports(effect)[0];
             assert_eq!(report.command_class, 0x0F, "effect {effect:?}: wrong class");
             assert_eq!(report.command_id, 0x02, "effect {effect:?}: wrong id");
             assert_eq!(
@@ -327,12 +339,18 @@ mod tests {
     }
 
     #[test]
-    fn custom_effect_maps_to_custom_frame_command() {
-        let report = effect_report(&Effect::Custom {
-            frame: vec![Rgb::new(0, 0, 0); 21],
-        });
-        assert!(report.verify_crc());
-        assert_eq!(report.arguments[2], 0x08, "custom effect_id byte");
+    fn painted_colors_are_uploaded_and_then_shown() {
+        let frame = vec![Rgb::new(1, 2, 3), Rgb::new(4, 5, 6)];
+        let mut colors = [lighting::Rgb::new(0, 0, 0); lighting::MATRIX_COLUMNS];
+        colors[0] = lighting::Rgb::new(1, 2, 3);
+        colors[1] = lighting::Rgb::new(4, 5, 6);
+        assert_eq!(
+            effect_reports(&Effect::Custom { frame }),
+            [
+                lighting::set_custom_frame(0, 0, 20, &colors).unwrap(),
+                lighting::effect_custom_frame()
+            ]
+        );
     }
 
     #[test]

@@ -27,6 +27,8 @@ const EXTENDED_MATRIX_EFFECT_COMMAND_ID: u8 = 0x02;
 const EXTENDED_MATRIX_FRAME_COMMAND_ID: u8 = 0x03;
 
 pub const MATRIX_ROWS: usize = 1;
+/// Columns 0 to 18 light the keys 01 to 19, column 19 the wheel and column 20 the key 20 (recorded with
+/// firmware v1.02).
 pub const MATRIX_COLUMNS: usize = 21;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

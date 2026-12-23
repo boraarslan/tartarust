@@ -71,7 +71,7 @@ pub enum Effect {
         colors: Vec<Rgb>,
     },
     Custom {
-        /// Indexed by column (0..21). Missing entries are off.
+        /// The keys 01 to 19, the wheel and the key 20. Missing entries are off.
         frame: Vec<Rgb>,
     },
 }
