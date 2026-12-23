@@ -4,7 +4,7 @@ use evdev::KeyCode;
 
 use tartarust_ipc::model::MacroStep;
 
-use crate::engine::parse_key;
+use crate::controls::{HoldKey, parse_key};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MacroEvent {
@@ -28,7 +28,7 @@ enum Step {
 /// the macro does not disturb it.
 pub struct Playback {
     /// Pressing this key again stops the macro.
-    pub started_by: KeyCode,
+    pub started_by: HoldKey,
     /// When the next step is due. Counted from the step before and not from the time it
     /// ran, so that small delays do not add up.
     pub due: Instant,
@@ -37,7 +37,7 @@ pub struct Playback {
 }
 
 impl Playback {
-    pub fn new(steps: &[MacroStep], started_by: KeyCode, now: Instant) -> Self {
+    pub fn new(steps: &[MacroStep], started_by: HoldKey, now: Instant) -> Self {
         let steps: Vec<Step> = steps.iter().filter_map(parse_step).collect();
         Playback {
             started_by,
@@ -98,6 +98,11 @@ fn parse_step(step: &MacroStep) -> Option<Step> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tartarust_protocol::control::ControlId;
+
+    fn thumb_button() -> HoldKey {
+        HoldKey::keypad(ControlId::ThumbButton)
+    }
 
     fn press(key_name: &str) -> MacroStep {
         MacroStep::Press {
@@ -137,7 +142,7 @@ mod tests {
             delay(30),
             press("KEY_I"),
         ];
-        let mut playback = Playback::new(&steps, KeyCode::KEY_1, start);
+        let mut playback = Playback::new(&steps, thumb_button(), start);
 
         assert_eq!(
             play(&mut playback, start),
@@ -168,7 +173,7 @@ mod tests {
     #[test]
     fn a_trailing_delay_belongs_to_the_macro() {
         let start = Instant::now();
-        let mut playback = Playback::new(&[press("KEY_A"), delay(40)], KeyCode::KEY_1, start);
+        let mut playback = Playback::new(&[press("KEY_A"), delay(40)], thumb_button(), start);
         assert_eq!(play(&mut playback, start).1, Progress::Waiting);
         assert_eq!(playback.due, start + Duration::from_millis(40));
         assert_eq!(
@@ -186,7 +191,7 @@ mod tests {
             press("KEY_A"),
             release("KEY_A"),
         ];
-        let mut playback = Playback::new(&steps, KeyCode::KEY_1, start);
+        let mut playback = Playback::new(&steps, thumb_button(), start);
         assert_eq!(
             play(&mut playback, start).0,
             [
@@ -200,7 +205,7 @@ mod tests {
     fn unknown_key_names_are_skipped() {
         let start = Instant::now();
         let steps = [press("KEY_NOPE"), press("KEY_A")];
-        let mut playback = Playback::new(&steps, KeyCode::KEY_1, start);
+        let mut playback = Playback::new(&steps, thumb_button(), start);
         assert_eq!(
             play(&mut playback, start).0,
             [MacroEvent::Press(KeyCode::KEY_A)]

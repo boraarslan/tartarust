@@ -11,6 +11,7 @@ use evdev::uinput::VirtualDevice;
 use evdev::{AttributeSet, Device, EventType, InputEvent, KeyCode, KeyEvent};
 use tokio::sync::watch;
 
+use tartarust_daemon::controls::{ControlEvent, HoldKey, keypad_control};
 use tartarust_daemon::engine::Engine;
 use tartarust_daemon::input::{self, DeviceNode};
 use tartarust_daemon::ipc_server::{self, EngineMessage, Pressures, Sources};
@@ -325,20 +326,25 @@ impl TestDaemon {
     /// Presses and releases a key, and returns how long the press took to come out.
     pub fn key_delay(&self, code: KeyCode) -> Duration {
         let pressed_at = Instant::now();
-        for value in [1, 0] {
-            self.engine_sender
-                .send(EngineMessage::Input {
-                    code,
-                    value,
-                    read_at: pressed_at,
-                })
-                .expect("the engine runs");
+        for is_down in [true, false] {
+            self.send_key(code, is_down, pressed_at);
         }
 
         let press = self.next_key();
         let delay = pressed_at.elapsed();
         assert_eq!([press, self.next_key()], [(code, 1), (code, 0)]);
         delay
+    }
+
+    pub fn send_key(&self, code: KeyCode, is_down: bool, read_at: Instant) {
+        let control = keypad_control(code).expect("a key of the keypad");
+        let event = ControlEvent {
+            key: HoldKey::keypad(control),
+            is_down,
+        };
+        self.engine_sender
+            .send(EngineMessage::Input { event, read_at })
+            .expect("the engine runs");
     }
 
     pub fn next_key(&self) -> (KeyCode, i32) {

@@ -120,7 +120,7 @@ tartarust discover            # list the Tartarus input nodes
 tartarust info                # daemon version, keypad, problems, key delays (JSON)
 
 # Map your physical keys -> evdev names (for building binds)
-tartarust discover-keys       # grabs the keypad; prints KEY_* per press; Ctrl-C
+tartarust discover-keys       # grabs the keypad; prints each key and its place; Ctrl-C
 
 # Make the keypad type again after the daemon was killed in analog mode
 tartarust restore-normal

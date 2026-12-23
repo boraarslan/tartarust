@@ -7,6 +7,7 @@ pub const REPORT_SIZE: usize = 90;
 
 pub mod analog;
 pub mod command;
+pub mod control;
 pub mod device;
 pub mod error;
 pub mod lighting;

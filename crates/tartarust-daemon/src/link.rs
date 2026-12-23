@@ -11,7 +11,7 @@ use tokio::sync::{oneshot, watch};
 use tartarust_hid::{AnalogReader, ControlNode, KeypadControl, Transport};
 use tartarust_protocol::device::DeviceMode;
 
-use crate::analog_source::Actuator;
+use crate::actuator::Actuator;
 use crate::device::{self, DeviceCommand, Owner};
 use crate::input::DeviceNode;
 use crate::input_thread::{InputSender, InputThread, KeypadInput, PressureInput, input_channel};

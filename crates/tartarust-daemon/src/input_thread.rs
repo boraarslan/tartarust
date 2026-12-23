@@ -26,7 +26,8 @@ use tokio::sync::watch;
 use tartarust_hid::{AnalogReader, InputReport};
 use tartarust_protocol::device::DeviceMode;
 
-use crate::analog_source::{ActuationUpdate, Actuator};
+use crate::actuator::{ActuationUpdate, Actuator};
+use crate::controls::{ControlEvent, HoldKey, keypad_control};
 use crate::device::DeviceCommand;
 use crate::input::{DeviceNode, NKRO_INTERFACE};
 use crate::ipc_server::{EngineMessage, Pressures};
@@ -153,6 +154,7 @@ struct InputLoop {
     nodes: Vec<DeviceNode>,
     /// The keys that were sent to the engine as pressed, per node.
     held_keys: Vec<HashSet<KeyCode>>,
+    unknown_keys: HashSet<KeyCode>,
     pressure: Option<PressureInput>,
     grab: fn(&mut DeviceNode) -> Result<()>,
     messages: InputReceiver,
@@ -186,6 +188,7 @@ impl InputLoop {
 
         Ok(InputLoop {
             held_keys: vec![HashSet::new(); input.nodes.len()],
+            unknown_keys: HashSet::new(),
             nodes: input.nodes,
             pressure: input.pressure,
             grab: input.grab,
@@ -367,14 +370,24 @@ impl InputLoop {
             return;
         }
 
+        let Some(control) = keypad_control(code) else {
+            if self.unknown_keys.insert(code) {
+                tracing::warn!(?code, "ignoring a key that the keypad is not known to have");
+            }
+            return;
+        };
         let held = &mut self.held_keys[index];
-        let is_wanted = match value {
+        let has_changed = match value {
             1 => held.insert(code),
             0 => held.remove(&code),
-            _ => held.contains(&code),
+            _ => false,
         };
-        if is_wanted {
-            send_keys(&self.engine_sender, [(code, value)], read_at);
+        if has_changed {
+            let event = ControlEvent {
+                key: HoldKey::keypad(control),
+                is_down: value == 1,
+            };
+            send_events(&self.engine_sender, [event], read_at);
         }
     }
 
@@ -410,7 +423,7 @@ impl InputLoop {
             report_count += 1;
             if let InputReport::Pressure(frame) = report {
                 pressure.pressures.send_replace(frame.pressures);
-                send_keys(
+                send_events(
                     &self.engine_sender,
                     pressure.actuator.on_frame(&frame),
                     read_at,
@@ -428,10 +441,8 @@ impl InputLoop {
             match message {
                 InputMessage::Actuation(update) => {
                     if let Some(pressure) = &mut self.pressure {
-                        let releases = pressure
-                            .actuator
-                            .apply_update(update.index, &update.settings);
-                        send_keys(&self.engine_sender, releases, read_at);
+                        let release = pressure.actuator.update(&update);
+                        send_events(&self.engine_sender, release, read_at);
                     }
                 }
                 InputMessage::Stop => return ControlFlow::Break(()),
@@ -452,7 +463,7 @@ impl InputLoop {
     fn release_pressure_keys(&mut self, read_at: Instant) {
         self.pressure_doubt = None;
         if let Some(pressure) = &mut self.pressure {
-            send_keys(
+            send_events(
                 &self.engine_sender,
                 pressure.actuator.release_all(),
                 read_at,
@@ -469,8 +480,14 @@ impl InputLoop {
         tracing::info!("back from sleep; checking the keypad");
 
         for held in &mut self.held_keys {
-            let releases = held.drain().map(|code| (code, 0));
-            send_keys(&self.engine_sender, releases, read_at);
+            let releases = held
+                .drain()
+                .filter_map(keypad_control)
+                .map(|control| ControlEvent {
+                    key: HoldKey::keypad(control),
+                    is_down: false,
+                });
+            send_events(&self.engine_sender, releases, read_at);
         }
         if self.pressure.is_some() {
             self.release_pressure_keys(read_at);
@@ -482,17 +499,13 @@ impl InputLoop {
     }
 }
 
-fn send_keys(
+fn send_events(
     engine_sender: &Sender<EngineMessage>,
-    keys: impl IntoIterator<Item = (KeyCode, i32)>,
+    events: impl IntoIterator<Item = ControlEvent>,
     read_at: Instant,
 ) {
-    for (code, value) in keys {
-        let _ = engine_sender.send(EngineMessage::Input {
-            code,
-            value,
-            read_at,
-        });
+    for event in events {
+        let _ = engine_sender.send(EngineMessage::Input { event, read_at });
     }
 }
 
@@ -540,7 +553,11 @@ mod tests {
     use evdev::{AttributeSet, KeyEvent};
     use tartarust_hid::fake::FakePressure;
 
-    use tartarust_ipc::config::AnalogConfig;
+    use tartarust_ipc::config::default_analog_keys;
+    use tartarust_protocol::control::{ControlId, GridKey};
+
+    const KEY_01: usize = 0;
+    const KEY_12: usize = 11;
 
     struct Harness {
         input_loop: InputLoop,
@@ -550,11 +567,16 @@ mod tests {
 
     impl Harness {
         fn new(nodes: Vec<DeviceNode>, reader: Option<AnalogReader>) -> Self {
+            let mut actuator = Actuator::default();
+            for key in GridKey::all() {
+                let settings = default_analog_keys()[&key.index().to_string()].clone();
+                actuator.update(&ActuationUpdate { key, settings });
+            }
             let input = KeypadInput {
                 nodes,
                 pressure: reader.map(|reader| PressureInput {
                     reader,
-                    actuator: Actuator::from_config(&AnalogConfig::default()),
+                    actuator,
                     pressures: watch::channel([0; _]).0,
                 }),
                 grab: |_| Ok(()),
@@ -574,11 +596,15 @@ mod tests {
             }
         }
 
-        fn sent_keys(&self) -> Vec<(KeyCode, i32)> {
+        /// The index of the grid key and whether it went down.
+        fn sent_keys(&self) -> Vec<(usize, bool)> {
             self.engine_receiver
                 .try_iter()
                 .filter_map(|message| match message {
-                    EngineMessage::Input { code, value, .. } => Some((code, value)),
+                    EngineMessage::Input { event, .. } => match event.key.control {
+                        ControlId::Grid(key) => Some((key.index(), event.is_down)),
+                        other => panic!("no test presses {other}"),
+                    },
                     _ => None,
                 })
                 .collect()
@@ -595,18 +621,18 @@ mod tests {
         let mut harness = Harness::new(Vec::new(), Some(reader));
         pressure.send(0, 0xFF);
         harness.input_loop.read_pressure(Instant::now()).unwrap();
-        assert_eq!(harness.sent_keys(), [(KeyCode::KEY_1, 1)]);
+        assert_eq!(harness.sent_keys(), [(KEY_01, true)]);
 
         harness.input_loop.on_resume(Instant::now());
         assert_eq!(
             harness.sent_commands(),
             [DeviceCommand::SetMode(DeviceMode::Driver)]
         );
-        assert_eq!(harness.sent_keys(), [(KeyCode::KEY_1, 0)]);
+        assert_eq!(harness.sent_keys(), [(KEY_01, false)]);
 
         pressure.send(0, 0xFF);
         harness.input_loop.read_pressure(Instant::now()).unwrap();
-        assert_eq!(harness.sent_keys(), [(KeyCode::KEY_1, 1)]);
+        assert_eq!(harness.sent_keys(), [(KEY_01, true)]);
     }
 
     #[test]
@@ -623,11 +649,11 @@ mod tests {
         };
 
         fill_queue(&mut harness);
-        assert_eq!(harness.sent_keys(), [(KeyCode::KEY_1, 1)]);
+        assert_eq!(harness.sent_keys(), [(KEY_01, true)]);
         harness.input_loop.release_doubtful_keys(at(49));
         assert!(harness.sent_keys().is_empty());
         harness.input_loop.release_doubtful_keys(at(50));
-        assert_eq!(harness.sent_keys(), [(KeyCode::KEY_1, 0)]);
+        assert_eq!(harness.sent_keys(), [(KEY_01, false)]);
 
         fill_queue(&mut harness);
         pressure.send(0, 0xFF);
@@ -635,7 +661,7 @@ mod tests {
         harness.input_loop.release_doubtful_keys(at(500));
         assert_eq!(
             harness.sent_keys(),
-            [(KeyCode::KEY_1, 1)],
+            [(KEY_01, true)],
             "a later report shows that it is still held"
         );
     }
@@ -684,8 +710,8 @@ mod tests {
         assert!(matches!(
             messages[..],
             [
-                EngineMessage::Input { value: 1, .. },
-                EngineMessage::Input { value: 0, .. },
+                EngineMessage::Input { .. },
+                EngineMessage::Input { .. },
                 EngineMessage::PressureLost
             ]
         ));
@@ -694,7 +720,7 @@ mod tests {
 
     #[test]
     fn events_dropped_by_the_kernel_leave_no_key_down() {
-        let keys: AttributeSet<KeyCode> = [KeyCode::KEY_A, KeyCode::KEY_B].into_iter().collect();
+        let keys: AttributeSet<KeyCode> = [KeyCode::KEY_A, KeyCode::KEY_S].into_iter().collect();
         let built = VirtualDevice::builder()
             .and_then(|builder| builder.name("tartarust-test-overflow").with_keys(&keys))
             .and_then(|builder| builder.build());
@@ -728,16 +754,21 @@ mod tests {
         node.device.grab().unwrap();
 
         let mut harness = Harness::new(vec![node], None);
-        keyboard.emit(&[*KeyEvent::new(KeyCode::KEY_A, 1)]).unwrap();
+        // The second one is the repeat of a held key.
+        for value in [1, 2] {
+            keyboard
+                .emit(&[*KeyEvent::new(KeyCode::KEY_A, value)])
+                .unwrap();
+        }
         harness.input_loop.read_node(0, Instant::now()).unwrap();
-        assert_eq!(harness.sent_keys(), [(KeyCode::KEY_A, 1)]);
+        assert_eq!(harness.sent_keys(), [(KEY_12, true)]);
 
         // The kernel keeps 64 events, so the release of KEY_A is gone when they are read.
         keyboard.emit(&[*KeyEvent::new(KeyCode::KEY_A, 0)]).unwrap();
         for _ in 0..200 {
             for value in [1, 0] {
                 keyboard
-                    .emit(&[*KeyEvent::new(KeyCode::KEY_B, value)])
+                    .emit(&[*KeyEvent::new(KeyCode::KEY_S, value)])
                     .unwrap();
             }
         }
@@ -749,7 +780,7 @@ mod tests {
         {
             harness.input_loop.read_node(0, Instant::now()).unwrap();
         }
-        assert!(harness.sent_keys().contains(&(KeyCode::KEY_A, 0)));
+        assert!(harness.sent_keys().contains(&(KEY_12, false)));
         assert!(harness.input_loop.held_keys[0].is_empty());
     }
 }

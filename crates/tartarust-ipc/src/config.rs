@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
+use tartarust_protocol::control::{ControlId, GridKey};
 
 use crate::model::{Macro, Profile};
 
@@ -43,30 +44,17 @@ pub const DEFAULT_ACTUATION_POINT: u8 = 0x60;
 pub const DEFAULT_RELEASE_POINT: u8 = DEFAULT_ACTUATION_POINT - DEFAULT_HYSTERESIS;
 pub const DEFAULT_HYSTERESIS: u8 = 0x10;
 
-/// Analog frame byte index to grid key, identical across units (hardware
-/// confirmed). The thumb button, thumbpad and wheel have no pressure byte.
-#[rustfmt::skip]
-const DEFAULT_ANALOG_MAP: [&str; 20] = [
-    "KEY_1", "KEY_2", "KEY_3", "KEY_4", "KEY_5",
-    "KEY_TAB", "KEY_Q", "KEY_W", "KEY_E", "KEY_R",
-    "KEY_CAPSLOCK", "KEY_A", "KEY_S", "KEY_D", "KEY_F",
-    "KEY_LEFTSHIFT", "KEY_Z", "KEY_X", "KEY_C",
-    "KEY_SPACE",
-];
-
 pub fn default_analog_keys() -> BTreeMap<String, AnalogKey> {
-    DEFAULT_ANALOG_MAP
-        .iter()
-        .enumerate()
-        .map(|(index, key_name)| {
+    GridKey::all()
+        .map(|key| {
             let entry = AnalogKey {
-                key_name: (*key_name).to_string(),
+                key_name: ControlId::Grid(key).factory_key().to_string(),
                 actuation_point: DEFAULT_ACTUATION_POINT,
                 release_point: DEFAULT_RELEASE_POINT,
                 second_actuation_point: None,
                 second_action: None,
             };
-            (index.to_string(), entry)
+            (key.index().to_string(), entry)
         })
         .collect()
 }

@@ -107,9 +107,9 @@ impl Plug {
 /// Taps until the engine answers, because nothing else tells when the keypad was taken over.
 fn wait_for_keys(loopback: &mut Loopback, keyboard: &mut evdev::uinput::VirtualDevice) {
     let has_answered = (0..100).any(|_| {
-        tap(keyboard, KeyCode::KEY_F1);
+        tap(keyboard, KeyCode::KEY_5);
         loopback.read_keys(2, Duration::from_millis(40))
-            == [(KeyCode::KEY_F1, 1), (KeyCode::KEY_F1, 0)]
+            == [(KeyCode::KEY_5, 1), (KeyCode::KEY_5, 0)]
     });
     assert!(has_answered, "the keypad was not taken over");
 }
@@ -228,7 +228,7 @@ fn stopping_does_not_wait_for_a_held_key() {
     let supervisor = plug.supervise(&loopback, InputMode::Digital);
     let mut keyboard = build_keyboard("tartarust-test-stop");
     let node = source_node(&node_path(&mut keyboard), None);
-    press(&mut keyboard, KeyCode::KEY_F1);
+    press(&mut keyboard, KeyCode::KEY_5);
     plug.insert(&loopback, vec![node], None, input::grab_unchecked);
     wait_until("the start of the link", || {
         plug.found.lock().unwrap().is_none()
@@ -241,7 +241,7 @@ fn stopping_does_not_wait_for_a_held_key() {
         stop_duration < Duration::from_millis(500),
         "{stop_duration:?}"
     );
-    release(&mut keyboard, KeyCode::KEY_F1);
+    release(&mut keyboard, KeyCode::KEY_5);
 }
 
 #[tokio::test]

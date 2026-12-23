@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use tartarust_ipc::config::Config;
 
-use crate::engine::InvalidSettings;
+use crate::settings::InvalidSettings;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StateError {

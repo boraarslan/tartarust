@@ -25,7 +25,7 @@ fn config_with(edit: impl FnOnce(&mut Profile)) -> Config {
     config
 }
 
-/// KEY_A types B, and F1 with Hypershift. KEY_LEFTALT is Hypershift. KEY_B types "hi".
+/// KEY_A types B, and F1 with Hypershift. KEY_LEFTALT is Hypershift. KEY_S types "hi".
 fn remapping_config() -> Config {
     let mut config = config_with(|profile| {
         profile.base.insert("KEY_A".into(), key("KEY_B"));
@@ -34,7 +34,7 @@ fn remapping_config() -> Config {
             .insert("KEY_LEFTALT".into(), BindAction::Hypershift);
         profile
             .base
-            .insert("KEY_B".into(), BindAction::Macro { name: "hi".into() });
+            .insert("KEY_S".into(), BindAction::Macro { name: "hi".into() });
         profile.hypershift.insert("KEY_A".into(), key("KEY_F1"));
     });
     let steps = ["KEY_H", "KEY_I"]
@@ -86,8 +86,8 @@ fn keys_hypershift_and_macros_are_remapped() {
         "KEY_A types F1 while Hypershift is held",
     );
 
-    tap(&mut keyboard, KeyCode::KEY_B);
-    loopback.expect_keys(&TYPED_HI, "KEY_B plays the macro");
+    tap(&mut keyboard, KeyCode::KEY_S);
+    loopback.expect_keys(&TYPED_HI, "KEY_S plays the macro");
 }
 
 /// libinput compares mouse buttons only at the end of a frame.
@@ -175,15 +175,15 @@ fn losing_a_node_releases_its_held_keys() {
 
 #[test]
 fn eight_keys_can_be_held_at_once() {
-    const NUMBER_KEYS: [KeyCode; 8] = [
+    const KEYS: [KeyCode; 8] = [
         KeyCode::KEY_1,
         KeyCode::KEY_2,
         KeyCode::KEY_3,
         KeyCode::KEY_4,
         KeyCode::KEY_5,
-        KeyCode::KEY_6,
-        KeyCode::KEY_7,
-        KeyCode::KEY_8,
+        KeyCode::KEY_Q,
+        KeyCode::KEY_W,
+        KeyCode::KEY_E,
     ];
     if !uinput_available() {
         return;
@@ -191,14 +191,14 @@ fn eight_keys_can_be_held_at_once() {
     let mut loopback = Loopback::start(Config::default_single());
     let mut keyboard = loopback.attach_keyboard();
 
-    for code in NUMBER_KEYS {
+    for code in KEYS {
         press(&mut keyboard, code);
     }
-    loopback.expect_keys(&NUMBER_KEYS.map(|code| (code, 1)), "all eight go down");
-    for code in NUMBER_KEYS {
+    loopback.expect_keys(&KEYS.map(|code| (code, 1)), "all eight go down");
+    for code in KEYS {
         release(&mut keyboard, code);
     }
-    loopback.expect_keys(&NUMBER_KEYS.map(|code| (code, 0)), "all eight go up");
+    loopback.expect_keys(&KEYS.map(|code| (code, 0)), "all eight go up");
 }
 
 #[test]

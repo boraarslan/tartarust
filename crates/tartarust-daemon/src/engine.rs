@@ -1,19 +1,20 @@
-use std::collections::{BTreeMap, HashMap};
+//! Decides what the keypad does: which profile is active, what its keys type and how it lights up.
+
 use std::time::Instant;
 
-use evdev::{InputEvent, KeyCode, KeyEvent};
-
 use tartarust_ipc::config::{AnalogConfig, Config, InputMode};
-use tartarust_ipc::model::{BindAction, Layer, LightingState, Macro, MacroStep, ThumbAxisMode};
-use tartarust_ipc::{DaemonState, Edit, KeypadPresence, KeypadState, Problem, Refusal, Settings};
+use tartarust_ipc::model::LightingState;
+use tartarust_ipc::{DaemonState, Edit, KeypadPresence, KeypadState, Problem, Refusal};
+use tartarust_protocol::control::GridKey;
 
-use crate::analog_source::ActuationUpdate;
+use crate::actuator::ActuationUpdate;
+use crate::controls::{ControlEvent, LinkKind};
 use crate::device::DeviceCommand;
 use crate::input_thread::InputMessage;
 use crate::key_delay::KeyDelayHistogram;
+use crate::key_machine::{Frame, KeyCommand, KeyMachine, KeyOutcome, Keymap};
 use crate::link::AnalogLink;
-use crate::macros::{MacroEvent, Playback, Progress};
-use crate::thumb_pad::{self, DirectionChange, ThumbPad};
+use crate::settings::SettingsStore;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
@@ -21,84 +22,34 @@ pub enum Command {
     LaunchProgram(Vec<String>),
 }
 
-/// Events that the desktop sees as one. uinput appends the closing `SYN_REPORT`.
-pub type Frame = Vec<InputEvent>;
-
 #[derive(Debug, Default, PartialEq)]
 pub struct Outcome {
-    /// A bind is one frame, and so is every step of a macro. libinput compares mouse
-    /// buttons only at the end of a frame, so a click within one would be lost.
     pub frames: Vec<Frame>,
     pub commands: Vec<Command>,
 }
 
-fn key_event(code: KeyCode, down: bool) -> InputEvent {
-    *KeyEvent::new(code, i32::from(down))
-}
-
-type HeldOutput = Vec<KeyCode>;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InvalidSettings {
-    pub line: Option<usize>,
-    pub reason: String,
-}
-
 pub struct Engine {
-    config: Config,
+    pub settings: SettingsStore,
+    keys: KeyMachine,
     /// Not `default_profile`, which is the profile at the start and is saved.
     active_profile: String,
-    /// Unsaved state is a diff against this rather than a sticky flag, so
-    /// manually reverting an edit reads as clean again.
-    saved: Config,
-
-    /// A set, not a bool, so that releasing one of two Hypershift keys leaves the
-    /// layer active.
-    hypershift_held_by: std::collections::HashSet<KeyCode>,
-    /// A press resolves its action once and the release replays these outputs
-    /// without re-resolving, so a profile or layer change mid-hold cannot strand a key.
-    held: HashMap<KeyCode, HeldOutput>,
-    /// An output held by several physical keys or macros is released only by the last one.
-    output_refcount: HashMap<KeyCode, u32>,
-    playbacks: Vec<Playback>,
-    thumb_pad: ThumbPad,
 
     keypad: KeypadState,
-    problems: Vec<Problem>,
-    /// The config file is broken, and `config` is a stand-in.
-    pub invalid_settings: Option<InvalidSettings>,
-    pub key_delays: KeyDelayHistogram,
-
     analog_link: Option<AnalogLink>,
+    problems: Vec<Problem>,
+    pub key_delays: KeyDelayHistogram,
 }
 
 impl Engine {
-    /// The map keys are the authoritative profile and macro names, since a
-    /// hand-written config may omit or mistype the inline `name`. They are stamped
-    /// before `saved` is cloned so that a fresh engine reads clean.
-    pub fn new(mut config: Config) -> Self {
-        for (profile_name, profile) in config.profiles.iter_mut() {
-            profile.name = profile_name.clone();
-        }
-        for (macro_name, definition) in config.macros.iter_mut() {
-            definition.name = macro_name.clone();
-        }
-
-        let saved = config.clone();
+    pub fn new(config: Config) -> Self {
         Engine {
             active_profile: config.default_profile.clone(),
-            config,
-            saved,
-            hypershift_held_by: std::collections::HashSet::new(),
-            held: HashMap::new(),
-            output_refcount: HashMap::new(),
-            playbacks: Vec::new(),
-            thumb_pad: ThumbPad::default(),
+            settings: SettingsStore::new(config),
+            keys: KeyMachine::default(),
             keypad: KeypadState::default(),
-            problems: Vec::new(),
-            invalid_settings: None,
-            key_delays: KeyDelayHistogram::default(),
             analog_link: None,
+            problems: Vec::new(),
+            key_delays: KeyDelayHistogram::default(),
         }
     }
 
@@ -128,11 +79,11 @@ impl Engine {
         self.analog_link = None;
     }
 
-    /// No key-up will arrive any more, so all keys go up.
+    /// No key-up will arrive from the keypad any more, so its keys go up.
     pub fn detach(&mut self) -> Frame {
         self.keypad = KeypadState::default();
         self.analog_link = None;
-        self.release_all()
+        self.keys.release_link(LinkKind::Keypad)
     }
 
     /// Sends those that differ from `previous`.
@@ -140,16 +91,18 @@ impl Engine {
         let Some(link) = &self.analog_link else {
             return;
         };
-        for (index_text, analog_key) in &self.config.analog.keys {
-            if previous.is_some_and(|previous| previous.keys.get(index_text) == Some(analog_key)) {
+        for (index_text, settings) in &self.settings.live().analog.keys {
+            if previous.is_some_and(|previous| previous.keys.get(index_text) == Some(settings)) {
                 continue;
             }
-            if let Ok(index) = index_text.parse::<usize>() {
-                link.input.send(InputMessage::Actuation(ActuationUpdate {
-                    index,
-                    settings: analog_key.clone(),
-                }));
-            }
+            let Some(key) = index_text.parse().ok().and_then(GridKey::at) else {
+                tracing::warn!(index = %index_text, "no key has this pressure byte; skipping");
+                continue;
+            };
+            link.input.send(InputMessage::Actuation(ActuationUpdate {
+                key,
+                settings: settings.clone(),
+            }));
         }
     }
 
@@ -157,275 +110,68 @@ impl Engine {
         &self.active_profile
     }
 
-    pub fn active_profile_thumb_axis_mode(&self) -> ThumbAxisMode {
-        self.config
-            .profiles
-            .get(&self.active_profile)
-            .map(|profile| profile.thumb_axis_mode)
-            .unwrap_or_default()
-    }
-
-    pub fn hypershift_active(&self) -> bool {
-        !self.hypershift_held_by.is_empty()
-    }
-
-    pub fn config_snapshot(&self) -> Config {
-        self.config.clone()
-    }
-
-    /// Takes what was written, because edits can arrive while a save runs.
-    pub fn mark_saved(&mut self, written: Config) {
-        self.saved = written;
-    }
-
     fn active_lighting(&self) -> LightingState {
-        self.config
-            .profiles
-            .get(&self.active_profile)
-            .map(|profile| profile.lighting.clone())
-            .unwrap_or_default()
+        self.settings.live().profiles[&self.active_profile]
+            .lighting
+            .clone()
     }
 
     pub fn active_lighting_command(&self) -> DeviceCommand {
         DeviceCommand::ApplyLighting(self.active_lighting())
     }
 
-    /// `now` is an argument so that tests can play macros without waiting.
-    pub fn handle_key(&mut self, code: KeyCode, value: i32, now: Instant) -> Outcome {
-        let is_down = match value {
-            1 => true,
-            0 => false,
-            // Autorepeat must not re-press a chord or re-fire a macro.
-            _ => return Outcome::default(),
-        };
-
-        let mut outcome = Outcome::default();
-        if thumb_pad::is_switch(code) {
-            let diagonals = self.bound_diagonals();
-            let changes = self.thumb_pad.on_switch(code, is_down, now, &diagonals);
-            self.follow_thumb_pad(changes, now, &mut outcome);
-        } else if is_down {
-            self.on_press(code, now, &mut outcome);
-        } else {
-            self.on_release(code, &mut outcome);
-        }
-        outcome
+    pub fn on_control(&mut self, event: ControlEvent, now: Instant) -> Outcome {
+        let keymap = Keymap::new(self.settings.live(), &self.active_profile);
+        let outcome = self.keys.on_control(event, now, keymap);
+        self.run_key_commands(outcome)
     }
 
-    /// When a macro step or a decision about the thumb pad is due. [`Engine::run_due`] has to be
-    /// called then.
+    /// [`Engine::run_due`] has to be called then.
     pub fn next_deadline(&self) -> Option<Instant> {
-        self.playbacks
-            .iter()
-            .map(|playback| playback.due)
-            .chain(self.thumb_pad.next_deadline())
-            .min()
+        self.keys.next_deadline()
     }
 
     pub fn run_due(&mut self, now: Instant) -> Outcome {
-        let mut outcome = Outcome::default();
-        for playback in std::mem::take(&mut self.playbacks) {
-            self.play(playback, now, &mut outcome.frames);
-        }
-
-        let diagonals = self.bound_diagonals();
-        let changes = self.thumb_pad.run_due(now, &diagonals);
-        self.follow_thumb_pad(changes, now, &mut outcome);
-        outcome
+        let keymap = Keymap::new(self.settings.live(), &self.active_profile);
+        let outcome = self.keys.run_due(now, keymap);
+        self.run_key_commands(outcome)
     }
 
-    fn bound_diagonals(&self) -> Vec<KeyCode> {
-        if self.active_profile_thumb_axis_mode() == ThumbAxisMode::Four {
-            return Vec::new();
-        }
-        thumb_pad::DIAGONALS
-            .iter()
-            .map(|(diagonal, _)| *diagonal)
-            .filter(|diagonal| {
-                !matches!(
-                    self.resolve(*diagonal),
-                    None | Some(BindAction::Passthrough)
-                )
-            })
-            .collect()
-    }
-
-    fn follow_thumb_pad(
-        &mut self,
-        changes: Vec<DirectionChange>,
-        now: Instant,
-        outcome: &mut Outcome,
-    ) {
-        for change in changes {
-            match change {
-                DirectionChange::Press(direction) => self.on_press(direction, now, outcome),
-                DirectionChange::Release(direction) => self.on_release(direction, outcome),
-            }
-        }
-    }
-
-    /// Plays the due steps and keeps the macro if it is not over.
-    fn play(&mut self, mut playback: Playback, now: Instant, frames: &mut Vec<Frame>) {
-        loop {
-            let mut frame = Frame::new();
-            match playback.advance(now) {
-                Progress::Event(MacroEvent::Press(code)) => self.press_output(code, &mut frame),
-                Progress::Event(MacroEvent::Release(code)) => self.release_output(code, &mut frame),
-                Progress::Waiting => return self.playbacks.push(playback),
-                Progress::Over => return self.end(playback, frames),
-            }
-            push_frame(frames, frame);
-        }
-    }
-
-    fn end(&mut self, playback: Playback, frames: &mut Vec<Frame>) {
-        let mut frame = Frame::new();
-        for code in playback.into_held_keys() {
-            self.release_output(code, &mut frame);
-        }
-        push_frame(frames, frame);
-    }
-
-    fn on_press(&mut self, code: KeyCode, now: Instant, outcome: &mut Outcome) {
-        if self.held.contains_key(&code) {
-            return;
-        }
-
-        // Before any bind is looked up, so that it also works after a profile switch.
-        let (stopped, playing): (Vec<_>, Vec<_>) = std::mem::take(&mut self.playbacks)
-            .into_iter()
-            .partition(|playback| playback.started_by == code);
-        self.playbacks = playing;
-        if !stopped.is_empty() {
-            for playback in stopped {
-                self.end(playback, &mut outcome.frames);
-            }
-            self.held.insert(code, HeldOutput::new());
-            return;
-        }
-
-        let mut frame = Frame::new();
-        let mut pressed = HeldOutput::new();
-        match self.resolve(code) {
-            Some(BindAction::Hypershift) => {
-                self.hypershift_held_by.insert(code);
-            }
-            Some(BindAction::Key { keys }) => {
-                for name in &keys {
-                    if let Some(output_code) = parse_key(name) {
-                        self.press_output(output_code, &mut frame);
-                        pressed.push(output_code);
-                    } else {
-                        tracing::warn!(%name, "bind references unknown key name; skipping");
-                    }
+    fn run_key_commands(&mut self, outcome: KeyOutcome) -> Outcome {
+        let mut commands = Vec::new();
+        for command in outcome.commands {
+            match command {
+                KeyCommand::SwitchProfile(name) => {
+                    let device_commands = self.activate_profile(&name);
+                    commands.extend(device_commands.into_iter().map(Command::DeviceCommand));
+                }
+                KeyCommand::LaunchProgram(command_line) => {
+                    commands.push(Command::LaunchProgram(command_line));
                 }
             }
-            Some(BindAction::MouseButton { button }) => {
-                if let Some(button_code) = parse_key(&button) {
-                    self.press_output(button_code, &mut frame);
-                    pressed.push(button_code);
-                } else {
-                    tracing::warn!(%button, "bind references unknown button; skipping");
-                }
-            }
-            Some(BindAction::Macro { name }) => match self.config.macros.get(&name) {
-                Some(definition) => {
-                    let playback = Playback::new(&definition.steps, code, now);
-                    self.play(playback, now, &mut outcome.frames);
-                }
-                None => tracing::warn!(%name, "bind references undefined macro"),
-            },
-            Some(BindAction::SwitchProfile { name }) => {
-                for device_command in self.activate_profile(&name) {
-                    outcome
-                        .commands
-                        .push(Command::DeviceCommand(device_command));
-                }
-            }
-            Some(BindAction::LaunchProgram { command }) => {
-                outcome.commands.push(Command::LaunchProgram(command));
-            }
-            Some(BindAction::Disable) => {}
-            Some(BindAction::Passthrough) | None => {
-                self.press_output(code, &mut frame);
-                pressed.push(code);
-            }
         }
-
-        push_frame(&mut outcome.frames, frame);
-        self.held.insert(code, pressed);
-    }
-
-    fn on_release(&mut self, code: KeyCode, outcome: &mut Outcome) {
-        self.hypershift_held_by.remove(&code);
-
-        let mut frame = Frame::new();
-        for output_code in self.held.remove(&code).into_iter().flatten().rev() {
-            self.release_output(output_code, &mut frame);
-        }
-        push_frame(&mut outcome.frames, frame);
-    }
-
-    /// Also stops every macro.
-    pub fn release_all(&mut self) -> Frame {
-        self.playbacks.clear();
-        self.thumb_pad = ThumbPad::default();
-        self.held.clear();
-        self.hypershift_held_by.clear();
-        self.output_refcount
-            .drain()
-            .map(|(code, _)| key_event(code, false))
-            .collect()
-    }
-
-    fn resolve(&self, code: KeyCode) -> Option<BindAction> {
-        let profile = self.config.profiles.get(&self.active_profile)?;
-        let name = key_name(code);
-        if self.hypershift_active()
-            && let Some(action) = profile.hypershift.get(&name)
-        {
-            return Some(action.clone());
-        }
-        profile.base.get(&name).cloned()
-    }
-
-    fn press_output(&mut self, code: KeyCode, events: &mut Vec<InputEvent>) {
-        let count = self.output_refcount.entry(code).or_insert(0);
-        if *count == 0 {
-            events.push(key_event(code, true));
-        }
-        *count += 1;
-    }
-
-    fn release_output(&mut self, code: KeyCode, events: &mut Vec<InputEvent>) {
-        if let Some(count) = self.output_refcount.get_mut(&code) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                events.push(key_event(code, false));
-                self.output_refcount.remove(&code);
-            }
+        Outcome {
+            frames: outcome.frames,
+            commands,
         }
     }
 
     /// Re-activating the current profile returns nothing, because auto-switch calls
     /// this on every window change and would flood the device with lighting writes.
     fn activate_profile(&mut self, name: &str) -> Vec<DeviceCommand> {
-        if !self.config.profiles.contains_key(name) || name == self.active_profile {
+        if !self.settings.live().profiles.contains_key(name) || name == self.active_profile {
             return Vec::new();
         }
         self.active_profile = name.to_string();
         vec![self.active_lighting_command()]
     }
 
-    pub fn auto_switch_enabled(&self) -> bool {
-        self.config.auto_switch
-    }
-
-    pub fn profile_for_app(&self, window_class: &str) -> Option<String> {
+    fn profile_for_app(&self, window_class: &str) -> Option<String> {
         if window_class.is_empty() {
             return None;
         }
-        self.config
+        self.settings
+            .live()
             .profiles
             .values()
             .find(|profile| profile.linked_app.as_deref() == Some(window_class))
@@ -433,7 +179,7 @@ impl Engine {
     }
 
     pub fn on_focused_app(&mut self, window_class: &str) -> Vec<DeviceCommand> {
-        if !self.config.auto_switch {
+        if !self.settings.live().auto_switch {
             return Vec::new();
         }
         match self.profile_for_app(window_class) {
@@ -451,10 +197,7 @@ impl Engine {
 
     /// A refused edit changes nothing.
     pub fn edit(&mut self, edit: Edit) -> Result<Vec<DeviceCommand>, Refusal> {
-        if self.invalid_settings.is_some() {
-            return Err(Refusal::SettingsInvalid);
-        }
-        let edit = check_key_names(edit)?;
+        self.settings.check()?;
         let active = self.active_profile.as_str();
         let mut new_active_name = None;
         let sets_light = match &edit {
@@ -472,8 +215,7 @@ impl Engine {
             _ => false,
         };
 
-        let previous = self.config.clone();
-        self.config.apply(edit)?;
+        let previous = self.settings.edit(edit)?;
         if let Some(name) = new_active_name {
             self.active_profile = name;
         }
@@ -492,10 +234,8 @@ impl Engine {
     }
 
     pub fn select_profile(&mut self, name: &str) -> Result<Vec<DeviceCommand>, Refusal> {
-        if self.invalid_settings.is_some() {
-            return Err(Refusal::SettingsInvalid);
-        }
-        if !self.config.profiles.contains_key(name) {
+        self.settings.check()?;
+        if !self.settings.live().profiles.contains_key(name) {
             return Err(Refusal::NoSuchProfile { name: name.into() });
         }
         Ok(self.activate_profile(name))
@@ -503,13 +243,11 @@ impl Engine {
 
     /// Back to the last saved config.
     pub fn discard(&mut self) -> Result<Vec<DeviceCommand>, Refusal> {
-        if self.invalid_settings.is_some() {
-            return Err(Refusal::SettingsInvalid);
-        }
-        let previous = std::mem::replace(&mut self.config, self.saved.clone());
+        let previous = self.settings.discard()?;
         self.send_actuation_points(Some(&previous.analog));
-        if !self.config.profiles.contains_key(&self.active_profile) {
-            self.active_profile = self.config.default_profile.clone();
+        let config = self.settings.live();
+        if !config.profiles.contains_key(&self.active_profile) {
+            self.active_profile = config.default_profile.clone();
         }
         // The keypad may still show a discarded colour.
         Ok(vec![self.active_lighting_command()])
@@ -518,20 +256,15 @@ impl Engine {
     pub fn state(&self) -> DaemonState {
         let has_pressure = self.analog_link.is_some();
         let is_attached = self.keypad.presence == KeypadPresence::Attached;
+        let is_analog = self.settings.live().input_mode == InputMode::Analog;
         let mut problems = self.problems.clone();
-        if self.config.input_mode == InputMode::Analog && is_attached && !has_pressure {
+        if is_analog && is_attached && !has_pressure {
             problems.push(Problem::NoPressure);
         }
 
         DaemonState {
-            settings: match &self.invalid_settings {
-                Some(InvalidSettings { line, reason }) => Settings::Invalid {
-                    line: *line,
-                    reason: reason.clone(),
-                },
-                None => Settings::Loaded(Box::new(self.config.clone())),
-            },
-            unsaved: self.config != self.saved,
+            settings: self.settings.state(),
+            unsaved: self.settings.is_unsaved(),
             active_profile: self.active_profile.clone(),
             keypad: KeypadState {
                 has_pressure,
@@ -552,81 +285,41 @@ impl Engine {
     }
 }
 
-fn key_name(code: KeyCode) -> String {
-    format!("{code:?}")
-}
-
-/// Pressing or releasing a key that something else still holds changes nothing.
-fn push_frame(frames: &mut Vec<Frame>, frame: Frame) {
-    if !frame.is_empty() {
-        frames.push(frame);
-    }
-}
-
-pub(crate) fn parse_key(name: &str) -> Option<KeyCode> {
-    name.parse::<KeyCode>().ok()
-}
-
-/// Unknown keys are refused: playback skips unknown steps, so a mistyped release would leave its key
-/// down. Binds are stored under the name that a pressed key is looked up by, because evdev has aliases.
-fn check_key_names(mut edit: Edit) -> Result<Edit, Refusal> {
-    let canonical_name = |name: &str| match parse_key(name) {
-        Some(code) => Ok(key_name(code)),
-        None => Err(Refusal::UnknownKey { name: name.into() }),
-    };
-    let check_macro = |definition: &Macro| {
-        definition.steps.iter().try_for_each(|step| match step {
-            MacroStep::Press { key_name } | MacroStep::Release { key_name } => {
-                canonical_name(key_name).map(drop)
-            }
-            MacroStep::Delay { .. } => Ok(()),
-        })
-    };
-
-    match &mut edit {
-        Edit::SetBind { key_name, .. } => *key_name = canonical_name(key_name)?,
-        Edit::SetMacro { r#macro } => check_macro(r#macro)?,
-        Edit::SetActuation { keys } => {
-            for step in keys.iter().filter_map(|key| key.second_step.as_ref()) {
-                canonical_name(&step.key_name)?;
-            }
-        }
-        Edit::ImportProfile {
-            profile, macros, ..
-        } => {
-            macros.iter().try_for_each(check_macro)?;
-            for layer in [Layer::Base, Layer::Hypershift] {
-                // Two spellings of one key would silently drop one of the actions.
-                let mut spellings = BTreeMap::new();
-                for (spelling, action) in std::mem::take(profile.layer_mut(layer)) {
-                    let name = canonical_name(&spelling)?;
-                    if let Some(first) = spellings.insert(name.clone(), spelling.clone()) {
-                        return Err(Refusal::AmbiguousKey {
-                            first,
-                            second: spelling,
-                        });
-                    }
-                    profile.layer_mut(layer).insert(name, action);
-                }
-            }
-        }
-        _ => {}
-    }
-    Ok(edit)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::controls::{HoldKey, Stage, key_name, keypad_control};
     use crate::input_thread::input_channel;
-    use evdev::EventType;
+    use crate::settings::InvalidSettings;
+    use evdev::{EventType, KeyCode};
     use std::collections::BTreeMap;
-    use tartarust_ipc::{Actuation, Effect, Profile, Rgb, SecondStep};
+    use tartarust_ipc::{
+        Actuation, BindAction, Effect, Layer, Macro, MacroStep, Profile, Rgb, SecondStep, Settings,
+        ThumbAxisMode,
+    };
 
     impl Engine {
         fn key(&mut self, code: KeyCode, value: i32) -> Outcome {
-            self.handle_key(code, value, Instant::now())
+            self.key_at(code, value, Instant::now())
         }
+
+        fn key_at(&mut self, code: KeyCode, value: i32, now: Instant) -> Outcome {
+            let control = keypad_control(code).expect("a key of the keypad");
+            let event = ControlEvent {
+                key: HoldKey::keypad(control),
+                is_down: value == 1,
+            };
+            self.on_control(event, now)
+        }
+    }
+
+    fn deep_press(code: KeyCode, is_down: bool) -> ControlEvent {
+        let control = keypad_control(code).expect("a key of the keypad");
+        let key = HoldKey {
+            stage: Stage::Second,
+            ..HoldKey::keypad(control)
+        };
+        ControlEvent { key, is_down }
     }
 
     fn config_with(default: &str, profiles: Vec<Profile>) -> Config {
@@ -726,13 +419,6 @@ mod tests {
     }
 
     #[test]
-    fn autorepeat_swallowed() {
-        let mut engine = Engine::new(layered_config(vec![], vec![]));
-        engine.key(KeyCode::KEY_A, 1);
-        assert!(engine.key(KeyCode::KEY_A, 2).frames.is_empty());
-    }
-
-    #[test]
     fn hypershift_bound_key_selects_secondary_layer() {
         let mut engine = Engine::new(layered_config(
             vec![
@@ -742,13 +428,13 @@ mod tests {
             vec![("KEY_A", key_action(&["KEY_F1"]))],
         ));
         assert!(emitted_keys(&engine.key(KeyCode::KEY_LEFTALT, 1)).is_empty());
-        assert!(engine.hypershift_active());
+        assert!(engine.keys.is_hypershift_held());
         assert_eq!(
             emitted_keys(&engine.key(KeyCode::KEY_A, 1)),
             vec![(KeyCode::KEY_F1.0, 1)]
         );
         engine.key(KeyCode::KEY_LEFTALT, 0);
-        assert!(!engine.hypershift_active());
+        assert!(!engine.keys.is_hypershift_held());
     }
 
     #[test]
@@ -786,13 +472,13 @@ mod tests {
         let mut engine = Engine::new(config_with("p1", vec![first_profile, second_profile]));
 
         engine.key(KeyCode::KEY_LEFTALT, 1);
-        assert!(engine.hypershift_active());
+        assert!(engine.keys.is_hypershift_held());
         engine.key(KeyCode::KEY_S, 1);
         assert_eq!(engine.active_profile(), "p2");
         engine.key(KeyCode::KEY_S, 0);
         engine.key(KeyCode::KEY_LEFTALT, 0);
         assert!(
-            !engine.hypershift_active(),
+            !engine.keys.is_hypershift_held(),
             "trigger release must deactivate even after a mid-hold profile switch"
         );
     }
@@ -816,50 +502,6 @@ mod tests {
             emitted_keys(&second_release),
             vec![(KeyCode::KEY_B.0, 0), (KeyCode::KEY_LEFTCTRL.0, 0)]
         );
-    }
-
-    #[test]
-    fn release_all_emits_key_up_for_every_held_output() {
-        let mut engine = Engine::new(layered_config(
-            vec![("KEY_A", key_action(&["KEY_LEFTCTRL", "KEY_C"]))],
-            vec![],
-        ));
-        let down = engine.key(KeyCode::KEY_A, 1);
-        assert_eq!(
-            emitted_keys(&down),
-            vec![(KeyCode::KEY_LEFTCTRL.0, 1), (KeyCode::KEY_C.0, 1)]
-        );
-
-        let released = engine.release_all();
-        let mut emitted = frame_keys(&released);
-        emitted.sort();
-        assert_eq!(
-            emitted,
-            vec![(KeyCode::KEY_LEFTCTRL.0, 0), (KeyCode::KEY_C.0, 0)]
-        );
-        assert!(frame_keys(&engine.release_all()).is_empty());
-    }
-
-    #[test]
-    fn release_all_emits_one_key_up_per_refcounted_output() {
-        let mut engine = Engine::new(layered_config(
-            vec![
-                ("KEY_Q", key_action(&["KEY_LEFTCTRL", "KEY_A"])),
-                ("KEY_W", key_action(&["KEY_LEFTCTRL", "KEY_B"])),
-            ],
-            vec![],
-        ));
-        engine.key(KeyCode::KEY_Q, 1);
-        engine.key(KeyCode::KEY_W, 1);
-        let mut emitted = frame_keys(&engine.release_all());
-        emitted.sort();
-        let mut expected = vec![
-            (KeyCode::KEY_LEFTCTRL.0, 0),
-            (KeyCode::KEY_A.0, 0),
-            (KeyCode::KEY_B.0, 0),
-        ];
-        expected.sort();
-        assert_eq!(emitted, expected);
     }
 
     #[test]
@@ -895,13 +537,9 @@ mod tests {
     }
 
     fn press_up_and_left(engine: &mut Engine, start: Instant) -> Vec<(u16, i32)> {
-        let mut keys = emitted_keys(&engine.handle_key(KeyCode::KEY_UP, 1, start));
+        let mut keys = emitted_keys(&engine.key_at(KeyCode::KEY_UP, 1, start));
         let second = start + milliseconds(12);
-        keys.extend(emitted_keys(&engine.handle_key(
-            KeyCode::KEY_LEFT,
-            1,
-            second,
-        )));
+        keys.extend(emitted_keys(&engine.key_at(KeyCode::KEY_LEFT, 1, second)));
         keys
     }
 
@@ -922,11 +560,11 @@ mod tests {
         let released_at = start + milliseconds(200);
         assert!(
             engine
-                .handle_key(KeyCode::KEY_UP, 0, released_at)
+                .key_at(KeyCode::KEY_UP, 0, released_at)
                 .frames
                 .is_empty()
         );
-        let release = engine.handle_key(KeyCode::KEY_LEFT, 0, released_at + milliseconds(5));
+        let release = engine.key_at(KeyCode::KEY_LEFT, 0, released_at + milliseconds(5));
         assert_eq!(emitted_keys(&release), vec![(KeyCode::KEY_F5.0, 0)]);
 
         let mut engine = thumb_engine(ThumbAxisMode::Four, binds);
@@ -952,7 +590,7 @@ mod tests {
         );
         engine.edit(create("other")).unwrap();
         let start = Instant::now();
-        engine.handle_key(KeyCode::KEY_UP, 1, start);
+        engine.key_at(KeyCode::KEY_UP, 1, start);
         assert_eq!(engine.active_profile(), "default");
 
         let deadline = engine.next_deadline().unwrap();
@@ -1045,8 +683,11 @@ mod tests {
         );
         let engine = Engine::new(config);
         assert_eq!(engine.profile_for_app("game"), Some("default".to_string()));
-        assert_eq!(engine.config.profiles["default"].name, "default");
-        assert_eq!(engine.config.macros.get("burst").unwrap().name, "burst");
+        assert_eq!(engine.settings.live().profiles["default"].name, "default");
+        assert_eq!(
+            engine.settings.live().macros.get("burst").unwrap().name,
+            "burst"
+        );
         assert!(!engine.state().unsaved);
     }
 
@@ -1102,16 +743,69 @@ mod tests {
         );
     }
 
+    /// Key 06, whose place the config calls KEY_ZOOM, has its bind under another name of that key.
     #[test]
-    fn a_new_bind_works_at_once_under_any_name_of_its_key() {
-        let mut engine = single_profile_engine();
-        // Both names are evdev code 372.
-        let bind = set_bind("KEY_ZOOM", Some(key_action(&["KEY_F1"])));
+    fn a_renamed_grid_key_keeps_its_bind() {
+        let mut config = layered_config(vec![], vec![]);
+        let tab = config.analog.keys.get_mut("5").unwrap();
+        tab.key_name = "KEY_ZOOM".into();
+        let mut engine = Engine::new(config);
+        let unbound = engine.key(KeyCode::KEY_TAB, 1);
+        assert_eq!(emitted_keys(&unbound), vec![(KeyCode::KEY_ZOOM.0, 1)]);
+        engine.key(KeyCode::KEY_TAB, 0);
+
+        let bind = set_bind("KEY_FULL_SCREEN", Some(key_action(&["KEY_F1"])));
         engine.edit(bind).unwrap();
-        assert_eq!(
-            emitted_keys(&engine.key(KeyCode::KEY_FULL_SCREEN, 1)),
-            vec![(KeyCode::KEY_F1.0, 1)]
-        );
+        let bound = engine.key(KeyCode::KEY_TAB, 1);
+        assert_eq!(emitted_keys(&bound), vec![(KeyCode::KEY_F1.0, 1)]);
+    }
+
+    #[test]
+    fn easing_a_deep_press_does_not_lift_a_held_shift() {
+        let mut config = layered_config(vec![], vec![]);
+        let tab = config.analog.keys.get_mut("5").unwrap();
+        tab.second_action = Some("KEY_LEFTSHIFT".into());
+        let mut engine = Engine::new(config);
+
+        let shift = engine.key(KeyCode::KEY_LEFTSHIFT, 1);
+        assert_eq!(emitted_keys(&shift), vec![(KeyCode::KEY_LEFTSHIFT.0, 1)]);
+        engine.key(KeyCode::KEY_TAB, 1);
+        for is_down in [true, false] {
+            let event = deep_press(KeyCode::KEY_TAB, is_down);
+            let outcome = engine.on_control(event, Instant::now());
+            assert!(outcome.frames.is_empty(), "Shift stays down");
+        }
+        let released = engine.key(KeyCode::KEY_LEFTSHIFT, 0);
+        assert_eq!(emitted_keys(&released), vec![(KeyCode::KEY_LEFTSHIFT.0, 0)]);
+
+        for (is_down, value) in [(true, 1), (false, 0)] {
+            let event = deep_press(KeyCode::KEY_TAB, is_down);
+            let alone = engine.on_control(event, Instant::now());
+            assert_eq!(
+                emitted_keys(&alone),
+                vec![(KeyCode::KEY_LEFTSHIFT.0, value)]
+            );
+        }
+    }
+
+    #[test]
+    fn losing_the_keypad_releases_a_shared_output_once() {
+        let mut engine = Engine::new(layered_config(
+            vec![
+                ("KEY_Q", key_action(&["KEY_LEFTCTRL", "KEY_A"])),
+                ("KEY_W", key_action(&["KEY_LEFTCTRL", "KEY_B"])),
+            ],
+            vec![],
+        ));
+        engine.key(KeyCode::KEY_Q, 1);
+        engine.key(KeyCode::KEY_W, 1);
+        let mut released = frame_keys(&engine.detach());
+        released.sort();
+        let mut expected =
+            [KeyCode::KEY_LEFTCTRL, KeyCode::KEY_A, KeyCode::KEY_B].map(|code| (code.0, 0));
+        expected.sort();
+        assert_eq!(released, expected);
+        assert!(engine.detach().is_empty());
     }
 
     #[test]
@@ -1263,7 +957,7 @@ mod tests {
             let [InputMessage::Actuation(update)] = &sent[..] else {
                 panic!("expected one update");
             };
-            assert_eq!(update.index, 5);
+            assert_eq!(update.key.index(), 5);
             assert_eq!(update.settings.actuation_point, expected_point);
             engine.discard().unwrap();
         }
@@ -1301,16 +995,16 @@ mod tests {
         engine
             .edit(set_bind("KEY_A", Some(BindAction::Disable)))
             .unwrap();
-        let written = engine.config_snapshot();
+        let written = engine.settings.to_save().unwrap();
         engine.edit(set_bind("KEY_A", None)).unwrap();
-        engine.mark_saved(written);
+        engine.settings.mark_saved(written);
         assert!(engine.state().unsaved, "edited while the save ran");
     }
 
     #[test]
     fn a_broken_config_file_is_left_alone() {
         let mut engine = single_profile_engine();
-        engine.invalid_settings = Some(InvalidSettings {
+        engine.settings.invalid = Some(InvalidSettings {
             line: Some(3),
             reason: "expected `=`".into(),
         });
@@ -1371,6 +1065,7 @@ mod tests {
 
     /// KEY_1 plays Ctrl+C with a delay before each step but the first. KEY_2 plays Ctrl+V
     /// the same way. KEY_3 presses Shift and forgets to release it. KEY_4 types a click.
+    /// KEY_5 is Ctrl, and a deep press of KEY_A adds Shift.
     fn macro_engine() -> Engine {
         let press = |key_name: &str| MacroStep::Press {
             key_name: key_name.into(),
@@ -1420,6 +1115,12 @@ mod tests {
                 .insert(key_name.into(), action);
             config.macros.insert(name.clone(), Macro { name, steps });
         }
+        let profile = config.profiles.get_mut("default").unwrap();
+        profile
+            .base
+            .insert("KEY_5".into(), key_action(&["KEY_LEFTCTRL"]));
+        let deep_key = config.analog.keys.get_mut("11").unwrap();
+        deep_key.second_action = Some("KEY_LEFTSHIFT".into());
         Engine::new(config)
     }
 
@@ -1431,11 +1132,11 @@ mod tests {
     fn other_keys_work_while_a_macro_waits() {
         let mut engine = macro_engine();
         let start = Instant::now();
-        let started = engine.handle_key(KeyCode::KEY_1, 1, start);
+        let started = engine.key_at(KeyCode::KEY_1, 1, start);
         assert_eq!(emitted_keys(&started), vec![(KeyCode::KEY_LEFTCTRL.0, 1)]);
         assert_eq!(engine.next_deadline(), Some(start + milliseconds(100)));
 
-        let press = engine.handle_key(KeyCode::KEY_W, 1, start + milliseconds(20));
+        let press = engine.key_at(KeyCode::KEY_W, 1, start + milliseconds(20));
         assert_eq!(emitted_keys(&press), vec![(KeyCode::KEY_W.0, 1)]);
         assert!(due_keys(&mut engine, start + milliseconds(99)).is_empty());
         assert_eq!(
@@ -1443,7 +1144,7 @@ mod tests {
             vec![(KeyCode::KEY_C.0, 1)]
         );
 
-        let release = engine.handle_key(KeyCode::KEY_W, 0, start + milliseconds(150));
+        let release = engine.key_at(KeyCode::KEY_W, 0, start + milliseconds(150));
         assert_eq!(emitted_keys(&release), vec![(KeyCode::KEY_W.0, 0)]);
         assert_eq!(
             due_keys(&mut engine, start + milliseconds(300)),
@@ -1456,21 +1157,21 @@ mod tests {
     fn pressing_the_key_again_stops_its_macro_even_in_another_profile() {
         let mut engine = macro_engine();
         let start = Instant::now();
-        engine.handle_key(KeyCode::KEY_1, 1, start);
-        engine.handle_key(KeyCode::KEY_1, 0, start);
+        engine.key_at(KeyCode::KEY_1, 1, start);
+        engine.key_at(KeyCode::KEY_1, 0, start);
         engine.run_due(start + milliseconds(100));
         engine.select_profile("other").unwrap();
 
-        let stopped = engine.handle_key(KeyCode::KEY_1, 1, start + milliseconds(150));
+        let stopped = engine.key_at(KeyCode::KEY_1, 1, start + milliseconds(150));
         assert_eq!(
             emitted_keys(&stopped),
             vec![(KeyCode::KEY_C.0, 0), (KeyCode::KEY_LEFTCTRL.0, 0)]
         );
         assert_eq!(engine.next_deadline(), None);
 
-        let released = engine.handle_key(KeyCode::KEY_1, 0, start + milliseconds(160));
+        let released = engine.key_at(KeyCode::KEY_1, 0, start + milliseconds(160));
         assert!(released.frames.is_empty());
-        let pressed = engine.handle_key(KeyCode::KEY_1, 1, start + milliseconds(170));
+        let pressed = engine.key_at(KeyCode::KEY_1, 1, start + milliseconds(170));
         assert_eq!(
             emitted_keys(&pressed),
             vec![(KeyCode::KEY_1.0, 1)],
@@ -1482,17 +1183,17 @@ mod tests {
     fn two_macros_and_a_finger_share_a_key() {
         let mut engine = macro_engine();
         let start = Instant::now();
-        engine.handle_key(KeyCode::KEY_1, 1, start);
-        let second = engine.handle_key(KeyCode::KEY_2, 1, start + milliseconds(50));
+        engine.key_at(KeyCode::KEY_1, 1, start);
+        let second = engine.key_at(KeyCode::KEY_2, 1, start + milliseconds(50));
         assert!(second.frames.is_empty(), "Ctrl is already down");
-        let finger = engine.handle_key(KeyCode::KEY_LEFTCTRL, 1, start + milliseconds(60));
+        let finger = engine.key_at(KeyCode::KEY_5, 1, start + milliseconds(60));
         assert!(finger.frames.is_empty());
 
         let first_macro_over = due_keys(&mut engine, start + milliseconds(300));
         assert!(!first_macro_over.contains(&(KeyCode::KEY_LEFTCTRL.0, 0)));
         let second_macro_over = due_keys(&mut engine, start + milliseconds(350));
         assert!(second_macro_over.is_empty(), "the finger still holds Ctrl");
-        let released = engine.handle_key(KeyCode::KEY_LEFTCTRL, 0, start + milliseconds(400));
+        let released = engine.key_at(KeyCode::KEY_5, 0, start + milliseconds(400));
         assert_eq!(emitted_keys(&released), vec![(KeyCode::KEY_LEFTCTRL.0, 0)]);
     }
 
@@ -1500,7 +1201,7 @@ mod tests {
     fn a_macro_that_forgets_a_release_leaves_nothing_down() {
         let mut engine = macro_engine();
         let start = Instant::now();
-        engine.handle_key(KeyCode::KEY_3, 1, start);
+        engine.key_at(KeyCode::KEY_3, 1, start);
         assert_eq!(
             due_keys(&mut engine, start + milliseconds(100)),
             vec![(KeyCode::KEY_LEFTSHIFT.0, 0)]
@@ -1559,13 +1260,13 @@ mod tests {
             KeyCode::KEY_4,
             KeyCode::KEY_A,
             KeyCode::KEY_C,
-            KeyCode::KEY_LEFTCTRL,
+            KeyCode::KEY_5,
             KeyCode::KEY_LEFTALT,
             KeyCode::KEY_UP,
             KeyCode::KEY_LEFT,
             KeyCode::KEY_RIGHT,
         ];
-        let diagonals = thumb_pad::DIAGONALS.map(|(diagonal, _)| diagonal);
+        let diagonals = ["KEY_HOME", "KEY_END", "KEY_PAGEUP", "KEY_PAGEDOWN"];
         let binds = [
             None,
             Some(BindAction::Disable),
@@ -1606,7 +1307,7 @@ mod tests {
                         let bind = Edit::SetBind {
                             profile,
                             layer: [Layer::Base, Layer::Hypershift][pick(2)],
-                            key_name: key_name([key, diagonals[pick(4)]][pick(2)]),
+                            key_name: [key_name(key), diagonals[pick(4)].into()][pick(2)].clone(),
                             action: binds[pick(binds.len())].clone(),
                         };
                         engine.edit(bind).unwrap();
@@ -1617,26 +1318,33 @@ mod tests {
                             .edit(Edit::SetThumbAxisMode { profile, mode })
                             .unwrap();
                     }
+                    4 | 5 => {
+                        let event = deep_press(KeyCode::KEY_A, pick(2) == 1);
+                        keyboard.write(&engine.on_control(event, now).frames, &history);
+                    }
                     3 if pick(5) == 0 => {
                         keyboard.write(&[engine.detach()], &history);
                         assert!(keyboard.down.is_empty(), "{history}");
                     }
                     _ => {
-                        let outcome = engine.handle_key(key, pick(2) as i32, now);
+                        let outcome = engine.key_at(key, pick(2) as i32, now);
                         keyboard.write(&outcome.frames, &history);
                     }
                 }
             }
 
             for key in keys {
-                keyboard.write(&engine.handle_key(key, 0, now).frames, "the last releases");
+                keyboard.write(&engine.key_at(key, 0, now).frames, "the last releases");
             }
+            let deep_release = deep_press(KeyCode::KEY_A, false);
+            let released = engine.on_control(deep_release, now);
+            keyboard.write(&released.frames, "the last releases");
             keyboard.write(
                 &engine.run_due(now + milliseconds(10_000)).frames,
                 "the last macros",
             );
             assert!(keyboard.down.is_empty(), "seed {seed}: {:?}", keyboard.down);
-            assert!(!engine.hypershift_active(), "seed {seed}");
+            assert!(!engine.keys.is_hypershift_held(), "seed {seed}");
         }
     }
 }

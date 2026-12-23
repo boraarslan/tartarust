@@ -129,10 +129,10 @@ fn a_key_held_at_the_start_does_not_stay_down_on_the_desktop() {
     let node = source_node(&path, None);
     let mut desktop = evdev::Device::open(&path).expect("open the source as the desktop does");
     desktop.set_nonblocking(true).expect("non-blocking source");
-    press(&mut keyboard, KeyCode::KEY_F1);
+    press(&mut keyboard, KeyCode::KEY_5);
     loopback.start_attaching(vec![node], None);
 
-    release(&mut keyboard, KeyCode::KEY_F1);
+    release(&mut keyboard, KeyCode::KEY_5);
     let mut seen = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(2);
     while seen.len() < 2 && Instant::now() < deadline {
@@ -142,7 +142,7 @@ fn a_key_held_at_the_start_does_not_stay_down_on_the_desktop() {
         };
         seen.extend(
             events
-                .filter(|event| event.code() == KeyCode::KEY_F1.0)
+                .filter(|event| event.code() == KeyCode::KEY_5.0)
                 .map(|event| event.value()),
         );
     }
@@ -150,9 +150,9 @@ fn a_key_held_at_the_start_does_not_stay_down_on_the_desktop() {
 
     // The grab follows the release, and nothing tells when.
     let is_taken_over = (0..50).any(|_| {
-        tap(&mut keyboard, KeyCode::KEY_F1);
+        tap(&mut keyboard, KeyCode::KEY_5);
         let keys = loopback.read_keys(2, Duration::from_millis(40));
-        keys == [(KeyCode::KEY_F1, 1), (KeyCode::KEY_F1, 0)]
+        keys == [(KeyCode::KEY_5, 1), (KeyCode::KEY_5, 0)]
     });
     assert!(is_taken_over, "the keypad is taken over after the release");
 }

@@ -6,7 +6,6 @@ use std::sync::mpsc::Sender as StdSender;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use evdev::KeyCode;
 use serde::Serialize;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
@@ -20,6 +19,7 @@ use tartarust_ipc::{
 };
 use tartarust_protocol::ANALOG_KEY_COUNT;
 
+use crate::controls::ControlEvent;
 use crate::link::Attachment;
 use crate::pipeline::WriteFrame;
 
@@ -35,9 +35,7 @@ pub type Pressures = [u8; ANALOG_KEY_COUNT];
 
 pub enum EngineMessage {
     Input {
-        code: KeyCode,
-        /// As in evdev: 1 is a press, 0 a release and 2 a repeat.
-        value: i32,
+        event: ControlEvent,
         read_at: Instant,
     },
     Edit(Edit, Reply),

@@ -16,6 +16,7 @@ use tartarust_ipc::config::Config;
 use tartarust_protocol::device::DeviceMode;
 
 use crate::appfocus;
+use crate::controls::keypad_control;
 use crate::engine::Engine;
 use crate::input::{self, DeviceNode};
 use crate::ipc_server::{self, EngineMessage, Sources};
@@ -132,7 +133,7 @@ fn run(config_path: Option<PathBuf>) -> Result<()> {
     let input_mode = config.input_mode;
     let tray_enabled = config.tray;
     let mut engine = Engine::new(config);
-    engine.invalid_settings = invalid_settings;
+    engine.settings.invalid = invalid_settings;
     let (state_sender, state) = watch::channel(Arc::new(engine.state()));
     let outputs = EngineOutputs {
         write_frame: None,
@@ -265,7 +266,7 @@ fn discover_keys() -> Result<()> {
         "Grabbing {} Tartarus node(s). Press keys on the keypad.",
         nodes.len()
     );
-    println!("Each line is: <down|up|repeat>  <KEY_NAME>  (code <n>)");
+    println!("Each line is: <down|up|repeat>  <KEY_NAME>  (code <n>, <control>)");
     println!("Ctrl-C in this terminal to stop.\n");
 
     let mut handles = Vec::new();
@@ -294,7 +295,11 @@ fn print_keys(mut device: RawDevice) {
                                 continue;
                             }
                         };
-                        println!("{edge:<6} {key_code:?}  (code {})", key_code.0);
+                        let control = match keypad_control(key_code) {
+                            Some(control) => control.to_string(),
+                            None => "not a known control".into(),
+                        };
+                        println!("{edge:<6} {key_code:?}  (code {}, {control})", key_code.0);
                     }
                 }
             }

@@ -9,7 +9,6 @@ use std::time::{Duration, Instant};
 
 use evdev::KeyCode;
 
-use tartarust_daemon::ipc_server::EngineMessage;
 use tartarust_hid::fake::FakeKeypad;
 use tartarust_ipc::config::Config;
 use tartarust_ipc::{Actuation, BindAction, Edit, Macro, MacroStep, Request};
@@ -140,14 +139,7 @@ fn a_waiting_macro_does_not_delay_keys() {
     let daemon = TestDaemon::start("macro", config, FakeKeypad::new(COMMAND_DURATION));
 
     let started_at = Instant::now();
-    daemon
-        .engine_sender
-        .send(EngineMessage::Input {
-            code: KeyCode::KEY_5,
-            value: 1,
-            read_at: started_at,
-        })
-        .unwrap();
+    daemon.send_key(KeyCode::KEY_5, true, started_at);
     assert_eq!(daemon.next_key(), (KeyCode::KEY_F1, 1));
 
     let mut delays: Vec<Duration> = (0..15)

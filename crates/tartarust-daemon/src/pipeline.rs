@@ -12,8 +12,9 @@ use tokio::sync::{oneshot, watch};
 use tartarust_ipc::{DaemonState, Problem, Refusal};
 
 use crate::device::DeviceCommand;
-use crate::engine::{Command, Engine, Frame};
+use crate::engine::{Command, Engine};
 use crate::ipc_server::{EngineMessage, Reply};
+use crate::key_machine::Frame;
 use crate::services::ServiceRequest;
 
 /// Writes to the virtual keyboard.
@@ -64,12 +65,8 @@ pub fn spawn_engine(
                     Err(RecvTimeoutError::Disconnected) => break,
                 };
                 match message {
-                    EngineMessage::Input {
-                        code,
-                        value,
-                        read_at,
-                    } => {
-                        let outcome = engine.handle_key(code, value, now);
+                    EngineMessage::Input { event, read_at } => {
+                        let outcome = engine.on_control(event, now);
                         if !outcome.frames.is_empty() {
                             outputs.write_frames(outcome.frames);
                             engine.key_delays.record(read_at.elapsed());
@@ -80,15 +77,17 @@ pub fn spawn_engine(
                     EngineMessage::GetKeyDelays(reply_sender) => {
                         let _ = reply_sender.send(engine.key_delays.summary());
                     }
-                    EngineMessage::Save(reply_sender) if engine.invalid_settings.is_some() => {
-                        let _ = reply_sender.send(Err(Refusal::SettingsInvalid));
-                    }
-                    EngineMessage::Save(reply_sender) => {
-                        let _ = outputs.services.send(ServiceRequest::Save {
-                            config: Box::new(engine.config_snapshot()),
-                            reply_sender,
-                        });
-                    }
+                    EngineMessage::Save(reply_sender) => match engine.settings.to_save() {
+                        Ok(config) => {
+                            let _ = outputs.services.send(ServiceRequest::Save {
+                                config: Box::new(config),
+                                reply_sender,
+                            });
+                        }
+                        Err(refusal) => {
+                            let _ = reply_sender.send(Err(refusal));
+                        }
+                    },
                     EngineMessage::Edit(edit, reply_sender) => {
                         let outcome = engine.edit(edit);
                         outputs.finish_change(&engine, outcome, reply_sender);
@@ -106,7 +105,7 @@ pub fn spawn_engine(
                         reply_sender,
                     } => {
                         let outcome = outcome
-                            .map(|written| engine.mark_saved(*written))
+                            .map(|written| engine.settings.mark_saved(*written))
                             .map_err(|detail| Refusal::SaveFailed { detail });
                         outputs.publish(&engine);
                         let _ = reply_sender.send(outcome);
@@ -215,8 +214,9 @@ impl EngineOutputs {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use evdev::KeyCode;
+    use crate::controls::{ControlEvent, HoldKey};
     use tartarust_ipc::config::Config;
+    use tartarust_protocol::control::ControlId;
 
     #[test]
     fn a_panic_of_the_engine_is_noticed() {
@@ -235,8 +235,10 @@ mod tests {
         ));
 
         let key = EngineMessage::Input {
-            code: KeyCode::KEY_A,
-            value: 1,
+            event: ControlEvent {
+                key: HoldKey::keypad(ControlId::ThumbButton),
+                is_down: true,
+            },
             read_at: Instant::now(),
         };
         engine_sender.send(key).unwrap();
