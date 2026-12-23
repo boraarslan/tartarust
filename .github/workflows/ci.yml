@@ -1,5 +1,3 @@
-# Hosted runners have no writable /dev/uinput, so the daemon's remap tests skip
-# themselves here and still pass.
 name: CI
 
 on:
@@ -52,3 +50,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace
+        env:
+          # The daemon's tests create virtual keyboards, which only root may do here.
+          # Cargo builds as the normal user and starts just the test binaries with this.
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
+          # Without it, a missing /dev/uinput would skip those tests.
+          TARTARUST_REQUIRE_UINPUT: 1
