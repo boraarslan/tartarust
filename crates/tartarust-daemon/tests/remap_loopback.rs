@@ -94,6 +94,40 @@ fn keys_hypershift_and_macros_are_remapped() {
     loopback.expect_keys(&TYPED_HI, "KEY_B plays the macro");
 }
 
+/// libinput compares mouse buttons only at the end of a frame.
+#[test]
+fn a_click_in_a_macro_arrives_as_two_frames() {
+    if !uinput_available() {
+        return;
+    }
+    let click = [
+        MacroStep::Press {
+            key_name: "BTN_LEFT".into(),
+        },
+        MacroStep::Release {
+            key_name: "BTN_LEFT".into(),
+        },
+    ];
+    let mut config = config_with(|profile| {
+        let action = BindAction::Macro {
+            name: "click".into(),
+        };
+        profile.base.insert("KEY_A".into(), action);
+    });
+    config.macros.insert(
+        "click".into(),
+        Macro {
+            name: "click".into(),
+            steps: click.into(),
+        },
+    );
+    let mut loopback = Loopback::start(config);
+    let mut keyboard = loopback.attach_keyboard(&no_claimed_keys());
+
+    tap(&mut keyboard, KeyCode::KEY_A);
+    loopback.expect_frames(&[vec![(KeyCode::BTN_LEFT, 1)], vec![(KeyCode::BTN_LEFT, 0)]]);
+}
+
 /// Uses `EVIOCREVOKE` because destroying the source would make the kernel send the
 /// key-up itself, hiding a missing release.
 #[test]

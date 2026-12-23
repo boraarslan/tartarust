@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use evdev::KeyCode;
 use tartarust_hid::AnalogReader;
@@ -448,9 +448,14 @@ fn run_loop(
     while !stop.load(Ordering::SeqCst) {
         let mut applied_any = false;
         while let Ok(update) = updates.try_recv() {
+            let read_at = Instant::now();
             for (code, value) in actuator.apply_update(update.index, &update.settings) {
                 if engine_sender
-                    .send(EngineMessage::Input(code.0, value))
+                    .send(EngineMessage::Input {
+                        code,
+                        value,
+                        read_at,
+                    })
                     .is_err()
                 {
                     return;
@@ -464,10 +469,15 @@ fn run_loop(
 
         match reader.poll(poll_timeout) {
             Ok(Some(frame)) => {
+                let read_at = Instant::now();
                 snapshot.store_frame(&frame);
                 for (code, value) in actuator.on_frame(&frame) {
                     if engine_sender
-                        .send(EngineMessage::Input(code.0, value))
+                        .send(EngineMessage::Input {
+                            code,
+                            value,
+                            read_at,
+                        })
                         .is_err()
                     {
                         return;
@@ -477,9 +487,13 @@ fn run_loop(
             Ok(None) => {}
             Err(error) => {
                 tracing::error!(?error, "analog read error; source stopping");
-                let releases = actuator.release_all();
-                for (code, value) in releases {
-                    let _ = engine_sender.send(EngineMessage::Input(code.0, value));
+                let read_at = Instant::now();
+                for (code, value) in actuator.release_all() {
+                    let _ = engine_sender.send(EngineMessage::Input {
+                        code,
+                        value,
+                        read_at,
+                    });
                 }
                 let _ = engine_sender.send(EngineMessage::InputLost);
                 return;

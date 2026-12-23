@@ -5,13 +5,14 @@ mod support;
 
 use std::sync::Mutex;
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use evdev::KeyCode;
 
+use tartarust_daemon::ipc_server::EngineMessage;
 use tartarust_daemon::state::Config;
 use tartarust_hid::fake::FakeKeypad;
-use tartarust_ipc::{BindAction, Request};
+use tartarust_ipc::{BindAction, Macro, MacroStep, Request};
 use tartarust_protocol::device;
 
 use support::{TestDaemon, wait_until};
@@ -111,4 +112,52 @@ fn saving_does_not_delay_keys() {
     let (_, median) =
         median_delay_while_dragging("saving", |_| vec![Request::SaveProfile { name: None }]);
     assert!(median < MEDIAN_LIMIT, "median {median:?}");
+}
+
+#[test]
+fn a_waiting_macro_does_not_delay_keys() {
+    const MACRO_DELAY: Duration = Duration::from_millis(300);
+    let mut config = Config::default_single();
+    let steps = vec![
+        MacroStep::Press {
+            key_name: "KEY_F1".into(),
+        },
+        MacroStep::Delay {
+            milliseconds: MACRO_DELAY.as_millis() as u64,
+        },
+        MacroStep::Release {
+            key_name: "KEY_F1".into(),
+        },
+    ];
+    let name = "wait".to_string();
+    let profile = config.profiles.get_mut("default").unwrap();
+    profile
+        .base
+        .insert("KEY_5".into(), BindAction::Macro { name: name.clone() });
+    config.macros.insert(name.clone(), Macro { name, steps });
+    let daemon = TestDaemon::start("macro", config, FakeKeypad::new(COMMAND_DURATION));
+
+    let started_at = Instant::now();
+    daemon
+        .engine_sender
+        .send(EngineMessage::Input {
+            code: KeyCode::KEY_5,
+            value: 1,
+            read_at: started_at,
+        })
+        .unwrap();
+    assert_eq!(daemon.next_key(), (KeyCode::KEY_F1, 1));
+
+    let mut delays: Vec<Duration> = (0..15)
+        .map(|_| {
+            std::thread::sleep(Duration::from_millis(5));
+            daemon.key_delay(KeyCode::KEY_X)
+        })
+        .collect();
+    assert!(started_at.elapsed() < MACRO_DELAY, "the macro still waits");
+    delays.sort();
+    assert!(delays[7] < MEDIAN_LIMIT, "median {:?}", delays[7]);
+
+    assert_eq!(daemon.next_key(), (KeyCode::KEY_F1, 0));
+    assert!(started_at.elapsed() >= MACRO_DELAY);
 }

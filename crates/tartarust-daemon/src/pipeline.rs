@@ -1,18 +1,19 @@
 use std::collections::HashSet;
-use std::sync::mpsc::{Receiver, Sender};
+use std::io;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
+use std::time::Instant;
 
-use evdev::{EventSummary, KeyCode};
+use evdev::{EventSummary, InputEvent};
 use tokio::sync::mpsc::UnboundedSender;
 
 use tartarust_ipc::{Request, Response};
 
 use crate::analog_source::ClaimedKeys;
 use crate::device::DeviceCommand;
-use crate::engine::{Command, Engine, Outcome};
+use crate::engine::{Command, Engine, Frame};
 use crate::input::DeviceNode;
 use crate::ipc_server::EngineMessage;
-use crate::output::{self, OutputCommand};
 use crate::services::ServiceRequest;
 
 /// `drop_keys` holds the codes the analog source synthesizes, whose digital
@@ -31,6 +32,7 @@ pub fn spawn_reader(
             loop {
                 match node.device.fetch_events() {
                     Ok(events) => {
+                        let read_at = Instant::now();
                         for event in events {
                             let EventSummary::Key(_, key_code, value) = event.destructure() else {
                                 continue;
@@ -51,7 +53,11 @@ pub fn spawn_reader(
                             };
                             if forward
                                 && engine_sender
-                                    .send(EngineMessage::Input(key_code.0, value))
+                                    .send(EngineMessage::Input {
+                                        code: key_code,
+                                        value,
+                                        read_at,
+                                    })
                                     .is_err()
                             {
                                 return;
@@ -70,31 +76,52 @@ pub fn spawn_reader(
         .expect("spawning reader thread")
 }
 
-/// Where the engine sends its results. Sending never waits. That is the rule for the
+/// Where the engine sends its results. None of this waits. That is the rule for the
 /// whole engine thread: others may wait for it, but it waits for no device, disk or
 /// client, because every key press would wait with it.
-pub struct EngineOutputs {
-    pub keys: Sender<OutputCommand>,
+pub struct EngineOutputs<WriteFrame: FnMut(&[InputEvent]) -> io::Result<()>> {
+    /// Writes to the virtual keyboard.
+    pub write_frame: WriteFrame,
     pub device: Sender<DeviceCommand>,
     pub services: UnboundedSender<ServiceRequest>,
 }
 
-pub fn spawn_engine(
+pub fn spawn_engine<WriteFrame>(
     mut engine: Engine,
     message_receiver: Receiver<EngineMessage>,
-    outputs: EngineOutputs,
+    mut outputs: EngineOutputs<WriteFrame>,
     daemon_version: &'static str,
-) -> JoinHandle<()> {
+) -> JoinHandle<()>
+where
+    WriteFrame: FnMut(&[InputEvent]) -> io::Result<()> + Send + 'static,
+{
     thread::Builder::new()
         .name("tartarust-engine".into())
         .spawn(move || {
             outputs.send_to_device([engine.active_lighting_command()]);
 
-            for message in message_receiver {
+            loop {
+                let received = match engine.next_deadline() {
+                    Some(deadline) => message_receiver
+                        .recv_timeout(deadline.saturating_duration_since(Instant::now())),
+                    None => message_receiver
+                        .recv()
+                        .map_err(|_| RecvTimeoutError::Disconnected),
+                };
+                let now = Instant::now();
+                // On every pass, so that a flood of messages cannot hold up a macro.
+                outputs.write_frames(engine.run_due(now));
+
+                let message = match received {
+                    Ok(message) => message,
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                };
                 match message {
-                    EngineMessage::Input(code, value) => {
-                        let outcome = engine.handle_key(KeyCode(code), value);
-                        outputs.dispatch(&engine, outcome);
+                    EngineMessage::Input { code, value, .. } => {
+                        let outcome = engine.handle_key(code, value, now);
+                        outputs.write_frames(outcome.frames);
+                        outputs.run_commands(outcome.commands);
                     }
                     EngineMessage::Ipc(Request::SaveProfile { .. }, reply_sender) => {
                         let _ = outputs.services.send(ServiceRequest::Save {
@@ -125,8 +152,7 @@ pub fn spawn_engine(
                         outputs.send_to_device(engine.on_focused_app(&window_class));
                     }
                     EngineMessage::InputLost => {
-                        let outcome = engine.on_input_lost();
-                        outputs.dispatch(&engine, outcome);
+                        outputs.write_frames([engine.on_input_lost()]);
                     }
                 }
             }
@@ -135,23 +161,24 @@ pub fn spawn_engine(
         .expect("spawning engine thread")
 }
 
-impl EngineOutputs {
+impl<WriteFrame: FnMut(&[InputEvent]) -> io::Result<()>> EngineOutputs<WriteFrame> {
+    fn write_frames(&mut self, frames: impl IntoIterator<Item = Frame>) {
+        for frame in frames {
+            if let Err(error) = (self.write_frame)(&frame) {
+                tracing::warn!(?error, "failed to write to the virtual keyboard");
+            }
+        }
+    }
+
     fn send_to_device(&self, commands: impl IntoIterator<Item = DeviceCommand>) {
         for command in commands {
             let _ = self.device.send(command);
         }
     }
 
-    fn dispatch(&self, engine: &Engine, outcome: Outcome) {
-        if !outcome.events.is_empty() {
-            let _ = self.keys.send(OutputCommand::Emit(outcome.events));
-        }
-        for command in outcome.commands {
+    fn run_commands(&self, commands: Vec<Command>) {
+        for command in commands {
             match command {
-                Command::RunMacro(name) => match engine.macro_steps(&name) {
-                    Some(definition) => output::run_macro(&self.keys, &definition.steps),
-                    None => tracing::warn!(%name, "macro not found at dispatch"),
-                },
                 Command::DeviceCommand(device_command) => self.send_to_device([device_command]),
                 Command::LaunchProgram(command_line) => {
                     let _ = self

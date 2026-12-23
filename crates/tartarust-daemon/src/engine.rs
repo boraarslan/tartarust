@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
+use std::time::Instant;
 
 use evdev::{InputEvent, KeyCode, KeyEvent};
 
@@ -10,19 +11,23 @@ use tartarust_ipc::{
 };
 
 use crate::device::DeviceCommand;
+use crate::macros::{MacroEvent, Playback, Progress};
 use crate::state::{AnalogConfig, AnalogKey, Config, InputMode};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
-    RunMacro(String),
     DeviceCommand(DeviceCommand),
     LaunchProgram(Vec<String>),
 }
 
+/// Events that the desktop sees as one. uinput appends the closing `SYN_REPORT`.
+pub type Frame = Vec<InputEvent>;
+
 #[derive(Debug, Default, PartialEq)]
 pub struct Outcome {
-    /// uinput appends the trailing `SYN_REPORT`, so callers must not add one.
-    pub events: Vec<InputEvent>,
+    /// A bind is one frame, and so is every step of a macro. libinput compares mouse
+    /// buttons only at the end of a frame, so a click within one would be lost.
+    pub frames: Vec<Frame>,
     pub commands: Vec<Command>,
 }
 
@@ -53,8 +58,9 @@ pub struct Engine {
     /// A press resolves its action once and the release replays these outputs
     /// without re-resolving, so a profile or layer change mid-hold cannot strand a key.
     held: HashMap<KeyCode, HeldOutput>,
-    /// An output held by several physical keys is released only by the last one.
+    /// An output held by several physical keys or macros is released only by the last one.
     output_refcount: HashMap<KeyCode, u32>,
+    playbacks: Vec<Playback>,
 
     device_info: DeviceInfo,
 
@@ -88,6 +94,7 @@ impl Engine {
             hypershift_held_by: std::collections::HashSet::new(),
             held: HashMap::new(),
             output_refcount: HashMap::new(),
+            playbacks: Vec::new(),
             device_info: DeviceInfo {
                 firmware: None,
                 serial: None,
@@ -121,10 +128,6 @@ impl Engine {
 
     pub fn hypershift_active(&self) -> bool {
         !self.hypershift_held_by.is_empty()
-    }
-
-    pub fn macro_steps(&self, name: &str) -> Option<&Macro> {
-        self.macros.get(name)
     }
 
     pub fn set_device_info(&mut self, device_info: DeviceInfo) {
@@ -167,66 +170,109 @@ impl Engine {
         DeviceCommand::ApplyLighting(lighting)
     }
 
-    pub fn handle_key(&mut self, code: KeyCode, value: i32) -> Outcome {
+    /// `now` is an argument so that tests can play macros without waiting.
+    pub fn handle_key(&mut self, code: KeyCode, value: i32, now: Instant) -> Outcome {
         match value {
-            1 => self.on_press(code),
+            1 => self.on_press(code, now),
             0 => self.on_release(code),
             // Autorepeat must not re-press a chord or re-fire a macro.
             _ => Outcome::default(),
         }
     }
 
-    fn on_press(&mut self, code: KeyCode) -> Outcome {
+    /// When the next macro step is due. [`Engine::run_due`] has to be called then.
+    pub fn next_deadline(&self) -> Option<Instant> {
+        self.playbacks.iter().map(|playback| playback.due).min()
+    }
+
+    pub fn run_due(&mut self, now: Instant) -> Vec<Frame> {
+        let mut frames = Vec::new();
+        for playback in std::mem::take(&mut self.playbacks) {
+            self.play(playback, now, &mut frames);
+        }
+        frames
+    }
+
+    /// Plays the due steps and keeps the macro if it is not over.
+    fn play(&mut self, mut playback: Playback, now: Instant, frames: &mut Vec<Frame>) {
+        loop {
+            let mut frame = Frame::new();
+            match playback.advance(now) {
+                Progress::Event(MacroEvent::Press(code)) => self.press_output(code, &mut frame),
+                Progress::Event(MacroEvent::Release(code)) => self.release_output(code, &mut frame),
+                Progress::Waiting => return self.playbacks.push(playback),
+                Progress::Over => return self.end(playback, frames),
+            }
+            push_frame(frames, frame);
+        }
+    }
+
+    fn end(&mut self, playback: Playback, frames: &mut Vec<Frame>) {
+        let mut frame = Frame::new();
+        for code in playback.into_held_keys() {
+            self.release_output(code, &mut frame);
+        }
+        push_frame(frames, frame);
+    }
+
+    fn on_press(&mut self, code: KeyCode, now: Instant) -> Outcome {
         if self.held.contains_key(&code) {
             return Outcome::default();
         }
 
         let mut outcome = Outcome::default();
 
+        // Before any bind is looked up, so that it also works after a profile switch.
+        let (stopped, playing): (Vec<_>, Vec<_>) = std::mem::take(&mut self.playbacks)
+            .into_iter()
+            .partition(|playback| playback.started_by == code);
+        self.playbacks = playing;
+        if !stopped.is_empty() {
+            for playback in stopped {
+                self.end(playback, &mut outcome.frames);
+            }
+            self.held.insert(code, HeldOutput::new());
+            return outcome;
+        }
+
         // In four-way mode a diagonal acts as its two adjacent cardinals.
-        //
-        // Known limitation: the release is keyed by the diagonal's code, so a
-        // cardinal bound to Hypershift stays active when reached through a diagonal.
         if self.active_profile_thumb_axis_mode() == ThumbAxisMode::Four {
             let name = key_name(code);
             if let Some([first_cardinal, second_cardinal]) =
                 tartarust_ipc::model::thumb_diagonal_cardinals(&name)
             {
-                let mut pressed = HeldOutput::new();
                 for cardinal in [first_cardinal, second_cardinal] {
                     if let Some(cardinal_code) = parse_key(cardinal) {
-                        let action = self.resolve(cardinal_code);
-                        self.apply_press_action(action, cardinal_code, &mut outcome, &mut pressed);
+                        self.act(cardinal_code, code, now, &mut outcome);
                     }
                 }
-                self.held.insert(code, pressed);
                 return outcome;
             }
         }
 
-        let action = self.resolve(code);
-        let mut pressed: HeldOutput = Vec::new();
-        self.apply_press_action(action, code, &mut outcome, &mut pressed);
-
-        self.held.insert(code, pressed);
+        self.act(code, code, now, &mut outcome);
         outcome
     }
 
-    fn apply_press_action(
+    /// Does what `bound_code` is bound to. `held_code` is the key under the finger, whose
+    /// release ends it.
+    fn act(
         &mut self,
-        action: Option<BindAction>,
-        original_code: KeyCode,
+        bound_code: KeyCode,
+        held_code: KeyCode,
+        now: Instant,
         outcome: &mut Outcome,
-        pressed: &mut HeldOutput,
     ) {
-        match action {
+        let mut frame = Frame::new();
+        let mut pressed = HeldOutput::new();
+        match self.resolve(bound_code) {
             Some(BindAction::Hypershift) => {
-                self.hypershift_held_by.insert(original_code);
+                self.hypershift_held_by.insert(held_code);
             }
             Some(BindAction::Key { keys }) => {
                 for name in &keys {
                     if let Some(output_code) = parse_key(name) {
-                        self.press_output(output_code, &mut outcome.events);
+                        self.press_output(output_code, &mut frame);
                         pressed.push(output_code);
                     } else {
                         tracing::warn!(%name, "bind references unknown key name; skipping");
@@ -235,15 +281,19 @@ impl Engine {
             }
             Some(BindAction::MouseButton { button }) => {
                 if let Some(button_code) = parse_key(&button) {
-                    self.press_output(button_code, &mut outcome.events);
+                    self.press_output(button_code, &mut frame);
                     pressed.push(button_code);
                 } else {
                     tracing::warn!(%button, "bind references unknown button; skipping");
                 }
             }
-            Some(BindAction::Macro { name }) => {
-                outcome.commands.push(Command::RunMacro(name));
-            }
+            Some(BindAction::Macro { name }) => match self.macros.get(&name) {
+                Some(definition) => {
+                    let playback = Playback::new(&definition.steps, held_code, now);
+                    self.play(playback, now, &mut outcome.frames);
+                }
+                None => tracing::warn!(%name, "bind references undefined macro"),
+            },
             Some(BindAction::SwitchProfile { name }) => {
                 for device_command in self.activate_profile(&name) {
                     outcome
@@ -256,41 +306,42 @@ impl Engine {
             }
             Some(BindAction::Disable) => {}
             Some(BindAction::Passthrough) | None => {
-                self.press_output(original_code, &mut outcome.events);
-                pressed.push(original_code);
+                self.press_output(bound_code, &mut frame);
+                pressed.push(bound_code);
             }
         }
+
+        push_frame(&mut outcome.frames, frame);
+        self.held.entry(held_code).or_default().extend(pressed);
     }
 
     fn on_release(&mut self, code: KeyCode) -> Outcome {
         self.hypershift_held_by.remove(&code);
 
-        let mut outcome = Outcome::default();
-        if let Some(pressed) = self.held.remove(&code) {
-            for output_code in pressed.into_iter().rev() {
-                self.release_output(output_code, &mut outcome.events);
-            }
+        let mut frame = Frame::new();
+        for output_code in self.held.remove(&code).into_iter().flatten().rev() {
+            self.release_output(output_code, &mut frame);
         }
+        let mut outcome = Outcome::default();
+        push_frame(&mut outcome.frames, frame);
         outcome
     }
 
     /// The keypad is gone or its nodes were revoked, so no key-up will arrive.
-    pub fn on_input_lost(&mut self) -> Outcome {
+    pub fn on_input_lost(&mut self) -> Frame {
         self.device_info.connected = false;
         self.release_all()
     }
 
-    pub fn release_all(&mut self) -> Outcome {
-        let mut outcome = Outcome::default();
-        let held_outputs: Vec<KeyCode> = self.output_refcount.keys().copied().collect();
-        for code in held_outputs {
-            outcome.events.push(key_event(code, false));
-        }
-
-        self.output_refcount.clear();
+    /// Also stops every macro.
+    pub fn release_all(&mut self) -> Frame {
+        self.playbacks.clear();
         self.held.clear();
         self.hypershift_held_by.clear();
-        outcome
+        self.output_refcount
+            .drain()
+            .map(|(code, _)| key_event(code, false))
+            .collect()
     }
 
     fn resolve(&self, code: KeyCode) -> Option<BindAction> {
@@ -382,7 +433,6 @@ impl Engine {
                 }),
                 vec![],
             ),
-            // The daemon loop re-probes the device into this cache before calling `apply`.
             Request::GetDeviceInfo => (Response::DeviceInfo(self.device_info.clone()), vec![]),
             Request::ListProfiles => {
                 let profiles = self
@@ -982,6 +1032,13 @@ fn key_name(code: KeyCode) -> String {
     format!("{code:?}")
 }
 
+/// Pressing or releasing a key that something else still holds changes nothing.
+fn push_frame(frames: &mut Vec<Frame>, frame: Frame) {
+    if !frame.is_empty() {
+        frames.push(frame);
+    }
+}
+
 pub(crate) fn parse_key(name: &str) -> Option<KeyCode> {
     name.parse::<KeyCode>().ok()
 }
@@ -1018,6 +1075,12 @@ mod tests {
     use evdev::EventType;
     use std::collections::BTreeMap;
     use tartarust_ipc::model::{Effect, LightingState, MacroStep, Rgb};
+
+    impl Engine {
+        fn key(&mut self, code: KeyCode, value: i32) -> Outcome {
+            self.handle_key(code, value, Instant::now())
+        }
+    }
 
     fn config_with(default: &str, profiles: Vec<Profile>) -> Config {
         let profiles = profiles
@@ -1056,8 +1119,11 @@ mod tests {
     }
 
     fn emitted_keys(outcome: &Outcome) -> Vec<(u16, i32)> {
-        outcome
-            .events
+        frame_keys(&outcome.frames.concat())
+    }
+
+    fn frame_keys(frame: &Frame) -> Vec<(u16, i32)> {
+        frame
             .iter()
             .filter(|event| event.event_type() == EventType::KEY)
             .map(|event| (event.code(), event.value()))
@@ -1070,7 +1136,7 @@ mod tests {
             vec![("KEY_A", key_action(&["KEY_F1"]))],
             vec![],
         ));
-        let down = engine.handle_key(KeyCode::KEY_A, 1);
+        let down = engine.key(KeyCode::KEY_A, 1);
         assert_eq!(emitted_keys(&down), vec![(KeyCode::KEY_F1.0, 1)]);
     }
 
@@ -1078,11 +1144,11 @@ mod tests {
     fn passthrough_for_unbound_key() {
         let mut engine = Engine::new(layered_config(vec![], vec![]));
         assert_eq!(
-            emitted_keys(&engine.handle_key(KeyCode::KEY_A, 1)),
+            emitted_keys(&engine.key(KeyCode::KEY_A, 1)),
             vec![(KeyCode::KEY_A.0, 1)]
         );
         assert_eq!(
-            emitted_keys(&engine.handle_key(KeyCode::KEY_A, 0)),
+            emitted_keys(&engine.key(KeyCode::KEY_A, 0)),
             vec![(KeyCode::KEY_A.0, 0)]
         );
     }
@@ -1093,12 +1159,12 @@ mod tests {
             vec![("KEY_A", key_action(&["KEY_LEFTCTRL", "KEY_C"]))],
             vec![],
         ));
-        let down = engine.handle_key(KeyCode::KEY_A, 1);
+        let down = engine.key(KeyCode::KEY_A, 1);
         assert_eq!(
             emitted_keys(&down),
             vec![(KeyCode::KEY_LEFTCTRL.0, 1), (KeyCode::KEY_C.0, 1)]
         );
-        let release = engine.handle_key(KeyCode::KEY_A, 0);
+        let release = engine.key(KeyCode::KEY_A, 0);
         assert_eq!(
             emitted_keys(&release),
             vec![(KeyCode::KEY_C.0, 0), (KeyCode::KEY_LEFTCTRL.0, 0)]
@@ -1108,15 +1174,15 @@ mod tests {
     #[test]
     fn disable_consumes_key() {
         let mut engine = Engine::new(layered_config(vec![("KEY_A", BindAction::Disable)], vec![]));
-        assert!(emitted_keys(&engine.handle_key(KeyCode::KEY_A, 1)).is_empty());
-        assert!(emitted_keys(&engine.handle_key(KeyCode::KEY_A, 0)).is_empty());
+        assert!(emitted_keys(&engine.key(KeyCode::KEY_A, 1)).is_empty());
+        assert!(emitted_keys(&engine.key(KeyCode::KEY_A, 0)).is_empty());
     }
 
     #[test]
     fn autorepeat_swallowed() {
         let mut engine = Engine::new(layered_config(vec![], vec![]));
-        engine.handle_key(KeyCode::KEY_A, 1);
-        assert!(engine.handle_key(KeyCode::KEY_A, 2).events.is_empty());
+        engine.key(KeyCode::KEY_A, 1);
+        assert!(engine.key(KeyCode::KEY_A, 2).frames.is_empty());
     }
 
     #[test]
@@ -1128,13 +1194,13 @@ mod tests {
             ],
             vec![("KEY_A", key_action(&["KEY_F1"]))],
         ));
-        assert!(emitted_keys(&engine.handle_key(KeyCode::KEY_LEFTALT, 1)).is_empty());
+        assert!(emitted_keys(&engine.key(KeyCode::KEY_LEFTALT, 1)).is_empty());
         assert!(engine.hypershift_active());
         assert_eq!(
-            emitted_keys(&engine.handle_key(KeyCode::KEY_A, 1)),
+            emitted_keys(&engine.key(KeyCode::KEY_A, 1)),
             vec![(KeyCode::KEY_F1.0, 1)]
         );
-        engine.handle_key(KeyCode::KEY_LEFTALT, 0);
+        engine.key(KeyCode::KEY_LEFTALT, 0);
         assert!(!engine.hypershift_active());
     }
 
@@ -1147,14 +1213,14 @@ mod tests {
             ],
             vec![("KEY_A", key_action(&["KEY_F1"]))],
         ));
-        engine.handle_key(KeyCode::KEY_LEFTALT, 1);
+        engine.key(KeyCode::KEY_LEFTALT, 1);
         assert_eq!(
-            emitted_keys(&engine.handle_key(KeyCode::KEY_A, 1)),
+            emitted_keys(&engine.key(KeyCode::KEY_A, 1)),
             vec![(KeyCode::KEY_F1.0, 1)]
         );
-        engine.handle_key(KeyCode::KEY_LEFTALT, 0);
+        engine.key(KeyCode::KEY_LEFTALT, 0);
         assert_eq!(
-            emitted_keys(&engine.handle_key(KeyCode::KEY_A, 0)),
+            emitted_keys(&engine.key(KeyCode::KEY_A, 0)),
             vec![(KeyCode::KEY_F1.0, 0)]
         );
     }
@@ -1172,12 +1238,12 @@ mod tests {
         let second_profile = Profile::new("p2");
         let mut engine = Engine::new(config_with("p1", vec![first_profile, second_profile]));
 
-        engine.handle_key(KeyCode::KEY_LEFTALT, 1);
+        engine.key(KeyCode::KEY_LEFTALT, 1);
         assert!(engine.hypershift_active());
-        engine.handle_key(KeyCode::KEY_S, 1);
+        engine.key(KeyCode::KEY_S, 1);
         assert_eq!(engine.active_profile(), "p2");
-        engine.handle_key(KeyCode::KEY_S, 0);
-        engine.handle_key(KeyCode::KEY_LEFTALT, 0);
+        engine.key(KeyCode::KEY_S, 0);
+        engine.key(KeyCode::KEY_LEFTALT, 0);
         assert!(
             !engine.hypershift_active(),
             "trigger release must deactivate even after a mid-hold profile switch"
@@ -1193,12 +1259,12 @@ mod tests {
             ],
             vec![],
         ));
-        engine.handle_key(KeyCode::KEY_Q, 1);
-        let second_press = engine.handle_key(KeyCode::KEY_W, 1);
+        engine.key(KeyCode::KEY_Q, 1);
+        let second_press = engine.key(KeyCode::KEY_W, 1);
         assert_eq!(emitted_keys(&second_press), vec![(KeyCode::KEY_B.0, 1)]);
-        let first_release = engine.handle_key(KeyCode::KEY_Q, 0);
+        let first_release = engine.key(KeyCode::KEY_Q, 0);
         assert_eq!(emitted_keys(&first_release), vec![(KeyCode::KEY_A.0, 0)]);
-        let second_release = engine.handle_key(KeyCode::KEY_W, 0);
+        let second_release = engine.key(KeyCode::KEY_W, 0);
         assert_eq!(
             emitted_keys(&second_release),
             vec![(KeyCode::KEY_B.0, 0), (KeyCode::KEY_LEFTCTRL.0, 0)]
@@ -1211,20 +1277,20 @@ mod tests {
             vec![("KEY_A", key_action(&["KEY_LEFTCTRL", "KEY_C"]))],
             vec![],
         ));
-        let down = engine.handle_key(KeyCode::KEY_A, 1);
+        let down = engine.key(KeyCode::KEY_A, 1);
         assert_eq!(
             emitted_keys(&down),
             vec![(KeyCode::KEY_LEFTCTRL.0, 1), (KeyCode::KEY_C.0, 1)]
         );
 
         let released = engine.release_all();
-        let mut emitted = emitted_keys(&released);
+        let mut emitted = frame_keys(&released);
         emitted.sort();
         assert_eq!(
             emitted,
             vec![(KeyCode::KEY_LEFTCTRL.0, 0), (KeyCode::KEY_C.0, 0)]
         );
-        assert!(emitted_keys(&engine.release_all()).is_empty());
+        assert!(frame_keys(&engine.release_all()).is_empty());
     }
 
     #[test]
@@ -1236,9 +1302,9 @@ mod tests {
             ],
             vec![],
         ));
-        engine.handle_key(KeyCode::KEY_Q, 1);
-        engine.handle_key(KeyCode::KEY_W, 1);
-        let mut emitted = emitted_keys(&engine.release_all());
+        engine.key(KeyCode::KEY_Q, 1);
+        engine.key(KeyCode::KEY_W, 1);
+        let mut emitted = frame_keys(&engine.release_all());
         emitted.sort();
         let mut expected = vec![
             (KeyCode::KEY_LEFTCTRL.0, 0),
@@ -1262,14 +1328,14 @@ mod tests {
         let mut engine = Engine::new(config_with("p1", vec![first_profile, second_profile]));
 
         assert_eq!(
-            emitted_keys(&engine.handle_key(KeyCode::KEY_A, 1)),
+            emitted_keys(&engine.key(KeyCode::KEY_A, 1)),
             vec![(KeyCode::KEY_1.0, 1)]
         );
         let (response, _) = engine.apply(Request::SwitchProfile { name: "p2".into() }, "test");
         assert_eq!(response, Response::Ack);
         assert_eq!(engine.active_profile(), "p2");
         assert_eq!(
-            emitted_keys(&engine.handle_key(KeyCode::KEY_A, 0)),
+            emitted_keys(&engine.key(KeyCode::KEY_A, 0)),
             vec![(KeyCode::KEY_1.0, 0)]
         );
     }
@@ -1289,7 +1355,7 @@ mod tests {
             brightness: 100,
         };
         let mut engine = Engine::new(config_with("p1", vec![first_profile, second_profile]));
-        let outcome = engine.handle_key(KeyCode::KEY_A, 1);
+        let outcome = engine.key(KeyCode::KEY_A, 1);
         assert_eq!(engine.active_profile(), "p2");
         assert!(outcome.commands.iter().any(|command| matches!(
             command,
@@ -1316,7 +1382,7 @@ mod tests {
                 ("KEY_LEFT", key_action(&["KEY_A"])),
             ],
         );
-        let down = engine.handle_key(KeyCode::KEY_HOME, 1);
+        let down = engine.key(KeyCode::KEY_HOME, 1);
         assert_eq!(
             emitted_keys(&down),
             vec![(KeyCode::KEY_W.0, 1), (KeyCode::KEY_A.0, 1)]
@@ -1332,8 +1398,8 @@ mod tests {
                 ("KEY_LEFT", key_action(&["KEY_A"])),
             ],
         );
-        engine.handle_key(KeyCode::KEY_HOME, 1);
-        let release = engine.handle_key(KeyCode::KEY_HOME, 0);
+        engine.key(KeyCode::KEY_HOME, 1);
+        let release = engine.key(KeyCode::KEY_HOME, 0);
         assert_eq!(
             emitted_keys(&release),
             vec![(KeyCode::KEY_A.0, 0), (KeyCode::KEY_W.0, 0)]
@@ -1343,22 +1409,22 @@ mod tests {
     #[test]
     fn four_mode_diagonal_and_real_cardinal_refcount_shared_output() {
         let mut engine = thumb_engine(ThumbAxisMode::Four, vec![]);
-        let diagonal_press = engine.handle_key(KeyCode::KEY_HOME, 1);
+        let diagonal_press = engine.key(KeyCode::KEY_HOME, 1);
         assert_eq!(
             emitted_keys(&diagonal_press),
             vec![(KeyCode::KEY_UP.0, 1), (KeyCode::KEY_LEFT.0, 1)]
         );
-        let cardinal_press = engine.handle_key(KeyCode::KEY_UP, 1);
+        let cardinal_press = engine.key(KeyCode::KEY_UP, 1);
         assert!(
             emitted_keys(&cardinal_press).is_empty(),
             "KEY_UP already held by diagonal"
         );
-        let diagonal_release = engine.handle_key(KeyCode::KEY_HOME, 0);
+        let diagonal_release = engine.key(KeyCode::KEY_HOME, 0);
         assert_eq!(
             emitted_keys(&diagonal_release),
             vec![(KeyCode::KEY_LEFT.0, 0)]
         );
-        let cardinal_release = engine.handle_key(KeyCode::KEY_UP, 0);
+        let cardinal_release = engine.key(KeyCode::KEY_UP, 0);
         assert_eq!(
             emitted_keys(&cardinal_release),
             vec![(KeyCode::KEY_UP.0, 0)]
@@ -1375,9 +1441,9 @@ mod tests {
                 ("KEY_LEFT", key_action(&["KEY_A"])),
             ],
         );
-        let down = engine.handle_key(KeyCode::KEY_HOME, 1);
+        let down = engine.key(KeyCode::KEY_HOME, 1);
         assert_eq!(emitted_keys(&down), vec![(KeyCode::KEY_F5.0, 1)]);
-        let release = engine.handle_key(KeyCode::KEY_HOME, 0);
+        let release = engine.key(KeyCode::KEY_HOME, 0);
         assert_eq!(emitted_keys(&release), vec![(KeyCode::KEY_F5.0, 0)]);
     }
 
@@ -1388,12 +1454,12 @@ mod tests {
             engine.active_profile_thumb_axis_mode(),
             ThumbAxisMode::Eight
         );
-        let passthrough_press = engine.handle_key(KeyCode::KEY_HOME, 1);
+        let passthrough_press = engine.key(KeyCode::KEY_HOME, 1);
         assert_eq!(
             emitted_keys(&passthrough_press),
             vec![(KeyCode::KEY_HOME.0, 1)]
         );
-        engine.handle_key(KeyCode::KEY_HOME, 0);
+        engine.key(KeyCode::KEY_HOME, 0);
 
         let (response, _) = engine.apply(
             Request::SetThumbAxisMode {
@@ -1408,7 +1474,7 @@ mod tests {
             engine.config_snapshot().profiles["default"].thumb_axis_mode,
             ThumbAxisMode::Four
         );
-        let expanded_press = engine.handle_key(KeyCode::KEY_HOME, 1);
+        let expanded_press = engine.key(KeyCode::KEY_HOME, 1);
         assert_eq!(
             emitted_keys(&expanded_press),
             vec![(KeyCode::KEY_UP.0, 1), (KeyCode::KEY_LEFT.0, 1)]
@@ -1588,7 +1654,7 @@ mod tests {
         );
         assert_eq!(set_reply.0, Response::Ack);
         assert_eq!(
-            emitted_keys(&engine.handle_key(KeyCode::KEY_A, 1)),
+            emitted_keys(&engine.key(KeyCode::KEY_A, 1)),
             vec![(KeyCode::KEY_F1.0, 1)]
         );
         assert!(matches!(
@@ -1627,7 +1693,7 @@ mod tests {
             "bind must be stored under the canonical key name `{canonical_name}`"
         );
         assert_eq!(
-            emitted_keys(&engine.handle_key(KeyCode::KEY_A, 1)),
+            emitted_keys(&engine.key(KeyCode::KEY_A, 1)),
             vec![(KeyCode::KEY_F1.0, 1)]
         );
     }
@@ -1778,7 +1844,7 @@ mod tests {
         };
         assert!(message.contains("KEY_TPYO"));
         assert!(
-            engine.macro_steps("burst").is_none(),
+            !engine.macros.contains_key("burst"),
             "nothing must be stored"
         );
 
@@ -1800,7 +1866,7 @@ mod tests {
             Response::Error { .. }
         ));
         assert!(
-            engine.macro_steps("stall").is_none(),
+            !engine.macros.contains_key("stall"),
             "nothing must be stored"
         );
 
@@ -2235,10 +2301,10 @@ mod tests {
             serial: None,
             connected: true,
         });
-        engine.handle_key(KeyCode::KEY_X, 1);
+        engine.key(KeyCode::KEY_X, 1);
 
-        let outcome = engine.on_input_lost();
-        assert_eq!(emitted_keys(&outcome), vec![(KeyCode::KEY_X.0, 0)]);
+        let released = engine.on_input_lost();
+        assert_eq!(frame_keys(&released), vec![(KeyCode::KEY_X.0, 0)]);
         let (Response::Status(status), _) = engine.apply(Request::GetStatus, "t") else {
             panic!("expected status");
         };
@@ -2614,7 +2680,7 @@ mod tests {
             "overwriting the ACTIVE profile must re-apply its lighting"
         );
 
-        let down = engine.handle_key(KeyCode::KEY_A, 1);
+        let down = engine.key(KeyCode::KEY_A, 1);
         assert_eq!(emitted_keys(&down), vec![(KeyCode::KEY_F5.0, 1)]);
     }
 
@@ -2792,7 +2858,7 @@ mod tests {
             panic!("expected profile list");
         };
         assert_eq!(list.profiles[0].name, "default");
-        assert_eq!(engine.macro_steps("burst").unwrap().name, "burst");
+        assert_eq!(engine.macros.get("burst").unwrap().name, "burst");
         assert!(!engine.is_dirty());
     }
 
@@ -2881,7 +2947,7 @@ mod tests {
             panic!("a typo'd macro step must reject the import");
         };
         assert!(message.contains("KEY_TPYO"));
-        assert!(engine.macro_steps("bad").is_none());
+        assert!(!engine.macros.contains_key("bad"));
         assert!(matches!(
             engine
                 .apply(
@@ -2894,5 +2960,293 @@ mod tests {
             Response::Error { .. }
         ));
         assert!(!engine.is_dirty());
+    }
+
+    fn milliseconds(count: u64) -> std::time::Duration {
+        std::time::Duration::from_millis(count)
+    }
+
+    /// KEY_1 plays Ctrl+C with a delay before each step but the first. KEY_2 plays Ctrl+V
+    /// the same way. KEY_3 presses Shift and forgets to release it. KEY_4 types a click.
+    fn macro_engine() -> Engine {
+        let press = |key_name: &str| MacroStep::Press {
+            key_name: key_name.into(),
+        };
+        let release = |key_name: &str| MacroStep::Release {
+            key_name: key_name.into(),
+        };
+        let delay = MacroStep::Delay { milliseconds: 100 };
+        let chord = |key_name: &str| {
+            vec![
+                press("KEY_LEFTCTRL"),
+                delay.clone(),
+                press(key_name),
+                delay.clone(),
+                release(key_name),
+                delay.clone(),
+                release("KEY_LEFTCTRL"),
+            ]
+        };
+        let macros = [
+            ("KEY_1", "copy", chord("KEY_C")),
+            ("KEY_2", "paste", chord("KEY_V")),
+            (
+                "KEY_3",
+                "stuck",
+                vec![press("KEY_LEFTSHIFT"), delay.clone()],
+            ),
+            (
+                "KEY_4",
+                "click",
+                vec![press("BTN_LEFT"), release("BTN_LEFT")],
+            ),
+        ];
+
+        let mut config = layered_config(vec![], vec![]);
+        config
+            .profiles
+            .insert("other".into(), Profile::new("other"));
+        for (key_name, macro_name, steps) in macros {
+            let name = macro_name.to_string();
+            let action = BindAction::Macro { name: name.clone() };
+            config
+                .profiles
+                .get_mut("default")
+                .unwrap()
+                .base
+                .insert(key_name.into(), action);
+            config.macros.insert(name.clone(), Macro { name, steps });
+        }
+        Engine::new(config)
+    }
+
+    fn due_keys(engine: &mut Engine, now: Instant) -> Vec<(u16, i32)> {
+        frame_keys(&engine.run_due(now).concat())
+    }
+
+    #[test]
+    fn other_keys_work_while_a_macro_waits() {
+        let mut engine = macro_engine();
+        let start = Instant::now();
+        let started = engine.handle_key(KeyCode::KEY_1, 1, start);
+        assert_eq!(emitted_keys(&started), vec![(KeyCode::KEY_LEFTCTRL.0, 1)]);
+        assert_eq!(engine.next_deadline(), Some(start + milliseconds(100)));
+
+        let press = engine.handle_key(KeyCode::KEY_W, 1, start + milliseconds(20));
+        assert_eq!(emitted_keys(&press), vec![(KeyCode::KEY_W.0, 1)]);
+        assert!(due_keys(&mut engine, start + milliseconds(99)).is_empty());
+        assert_eq!(
+            due_keys(&mut engine, start + milliseconds(100)),
+            vec![(KeyCode::KEY_C.0, 1)]
+        );
+
+        let release = engine.handle_key(KeyCode::KEY_W, 0, start + milliseconds(150));
+        assert_eq!(emitted_keys(&release), vec![(KeyCode::KEY_W.0, 0)]);
+        assert_eq!(
+            due_keys(&mut engine, start + milliseconds(300)),
+            vec![(KeyCode::KEY_C.0, 0), (KeyCode::KEY_LEFTCTRL.0, 0)]
+        );
+        assert_eq!(engine.next_deadline(), None);
+    }
+
+    #[test]
+    fn pressing_the_key_again_stops_its_macro_even_in_another_profile() {
+        let mut engine = macro_engine();
+        let start = Instant::now();
+        engine.handle_key(KeyCode::KEY_1, 1, start);
+        engine.handle_key(KeyCode::KEY_1, 0, start);
+        engine.run_due(start + milliseconds(100));
+        engine.apply(
+            Request::SwitchProfile {
+                name: "other".into(),
+            },
+            "t",
+        );
+
+        let stopped = engine.handle_key(KeyCode::KEY_1, 1, start + milliseconds(150));
+        assert_eq!(
+            emitted_keys(&stopped),
+            vec![(KeyCode::KEY_C.0, 0), (KeyCode::KEY_LEFTCTRL.0, 0)]
+        );
+        assert_eq!(engine.next_deadline(), None);
+
+        let released = engine.handle_key(KeyCode::KEY_1, 0, start + milliseconds(160));
+        assert!(released.frames.is_empty());
+        let pressed = engine.handle_key(KeyCode::KEY_1, 1, start + milliseconds(170));
+        assert_eq!(
+            emitted_keys(&pressed),
+            vec![(KeyCode::KEY_1.0, 1)],
+            "the other profile's bind applies once the macro is gone"
+        );
+    }
+
+    #[test]
+    fn two_macros_and_a_finger_share_a_key() {
+        let mut engine = macro_engine();
+        let start = Instant::now();
+        engine.handle_key(KeyCode::KEY_1, 1, start);
+        let second = engine.handle_key(KeyCode::KEY_2, 1, start + milliseconds(50));
+        assert!(second.frames.is_empty(), "Ctrl is already down");
+        let finger = engine.handle_key(KeyCode::KEY_LEFTCTRL, 1, start + milliseconds(60));
+        assert!(finger.frames.is_empty());
+
+        let first_macro_over = due_keys(&mut engine, start + milliseconds(300));
+        assert!(!first_macro_over.contains(&(KeyCode::KEY_LEFTCTRL.0, 0)));
+        let second_macro_over = due_keys(&mut engine, start + milliseconds(350));
+        assert!(second_macro_over.is_empty(), "the finger still holds Ctrl");
+        let released = engine.handle_key(KeyCode::KEY_LEFTCTRL, 0, start + milliseconds(400));
+        assert_eq!(emitted_keys(&released), vec![(KeyCode::KEY_LEFTCTRL.0, 0)]);
+    }
+
+    #[test]
+    fn a_macro_that_forgets_a_release_leaves_nothing_down() {
+        let mut engine = macro_engine();
+        let start = Instant::now();
+        engine.handle_key(KeyCode::KEY_3, 1, start);
+        assert_eq!(
+            due_keys(&mut engine, start + milliseconds(100)),
+            vec![(KeyCode::KEY_LEFTSHIFT.0, 0)]
+        );
+    }
+
+    #[test]
+    fn a_click_without_a_delay_is_two_frames() {
+        let mut engine = macro_engine();
+        let click = engine.key(KeyCode::KEY_4, 1);
+        let frames: Vec<_> = click.frames.iter().map(frame_keys).collect();
+        assert_eq!(
+            frames,
+            vec![
+                vec![(KeyCode::BTN_LEFT.0, 1)],
+                vec![(KeyCode::BTN_LEFT.0, 0)]
+            ]
+        );
+    }
+
+    #[test]
+    fn losing_the_keypad_stops_its_macros() {
+        let mut engine = macro_engine();
+        engine.key(KeyCode::KEY_1, 1);
+        assert_eq!(
+            frame_keys(&engine.on_input_lost()),
+            vec![(KeyCode::KEY_LEFTCTRL.0, 0)]
+        );
+        assert_eq!(engine.next_deadline(), None);
+    }
+
+    #[test]
+    fn hypershift_reached_through_a_diagonal_ends_with_the_diagonal() {
+        let mut config = layered_config(vec![("KEY_UP", BindAction::Hypershift)], vec![]);
+        config.profiles.get_mut("default").unwrap().thumb_axis_mode = ThumbAxisMode::Four;
+        let mut engine = Engine::new(config);
+
+        engine.key(KeyCode::KEY_HOME, 1);
+        assert!(engine.hypershift_active());
+        engine.key(KeyCode::KEY_HOME, 0);
+        assert!(!engine.hypershift_active());
+    }
+
+    /// Follows the virtual keyboard: a key may only go down when it is up and the reverse.
+    #[derive(Default)]
+    struct VirtualKeyboard {
+        down: std::collections::HashSet<u16>,
+    }
+
+    impl VirtualKeyboard {
+        fn write(&mut self, frames: &[Frame], history: &str) {
+            for (code, value) in frame_keys(&frames.concat()) {
+                let changed = match value {
+                    1 => self.down.insert(code),
+                    _ => self.down.remove(&code),
+                };
+                assert!(changed, "key {code} was already {value} after {history}");
+            }
+        }
+    }
+
+    #[test]
+    fn random_sequences_leave_no_key_down() {
+        let keys = [
+            KeyCode::KEY_1,
+            KeyCode::KEY_2,
+            KeyCode::KEY_3,
+            KeyCode::KEY_4,
+            KeyCode::KEY_A,
+            KeyCode::KEY_C,
+            KeyCode::KEY_LEFTCTRL,
+            KeyCode::KEY_LEFTALT,
+            KeyCode::KEY_HOME,
+            KeyCode::KEY_UP,
+        ];
+        let binds = [
+            None,
+            Some(BindAction::Disable),
+            Some(BindAction::Hypershift),
+            Some(key_action(&["KEY_LEFTCTRL", "KEY_C"])),
+            Some(BindAction::Macro {
+                name: "stuck".into(),
+            }),
+            Some(BindAction::SwitchProfile {
+                name: "other".into(),
+            }),
+        ];
+
+        for seed in 1..=400u64 {
+            let mut random = seed;
+            // xorshift, so that a failure can be repeated from its seed.
+            let mut pick = |count: usize| {
+                random ^= random << 13;
+                random ^= random >> 7;
+                random ^= random << 17;
+                (random % count as u64) as usize
+            };
+            let mut engine = macro_engine();
+            let mut keyboard = VirtualKeyboard::default();
+            let mut now = Instant::now();
+
+            for step in 0..120 {
+                let history = format!("seed {seed}, step {step}");
+                now += milliseconds(pick(60) as u64);
+                keyboard.write(&engine.run_due(now), &history);
+                let key = keys[pick(keys.len())];
+                let profile = ["default", "other"][pick(2)].to_string();
+                match pick(20) {
+                    0 => {
+                        engine.apply(Request::SwitchProfile { name: profile }, "t");
+                    }
+                    1 => {
+                        let bind = Request::SetBind {
+                            profile,
+                            layer: [Layer::Base, Layer::Hypershift][pick(2)],
+                            key_name: key_name(key),
+                            action: binds[pick(binds.len())].clone(),
+                        };
+                        engine.apply(bind, "t");
+                    }
+                    2 => {
+                        let mode = [ThumbAxisMode::Four, ThumbAxisMode::Eight][pick(2)];
+                        engine.apply(Request::SetThumbAxisMode { profile, mode }, "t");
+                    }
+                    3 if pick(5) == 0 => {
+                        keyboard.write(&[engine.on_input_lost()], &history);
+                        assert!(keyboard.down.is_empty(), "{history}");
+                    }
+                    _ => {
+                        let outcome = engine.handle_key(key, pick(2) as i32, now);
+                        keyboard.write(&outcome.frames, &history);
+                    }
+                }
+            }
+
+            for key in keys {
+                keyboard.write(&engine.handle_key(key, 0, now).frames, "the last releases");
+            }
+            keyboard.write(
+                &engine.run_due(now + milliseconds(10_000)),
+                "the last macros",
+            );
+            assert!(keyboard.down.is_empty(), "seed {seed}: {:?}", keyboard.down);
+            assert!(!engine.hypershift_active(), "seed {seed}");
+        }
     }
 }

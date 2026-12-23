@@ -1,9 +1,10 @@
 use std::fs::{File, TryLockError};
 use std::path::Path;
 use std::sync::mpsc::Sender as StdSender;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use evdev::KeyCode;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc::UnboundedSender;
@@ -20,8 +21,12 @@ const MAX_REQUEST_BYTES: usize = 64 * 1024;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub enum EngineMessage {
-    /// Evdev `(code, value)`.
-    Input(u16, i32),
+    Input {
+        code: KeyCode,
+        /// As in evdev: 1 is a press, 0 a release and 2 a repeat.
+        value: i32,
+        read_at: Instant,
+    },
     Ipc(Request, oneshot::Sender<Response>),
     DeviceInfo(tartarust_ipc::DeviceInfo),
     /// The focused window class; empty means no window has focus.

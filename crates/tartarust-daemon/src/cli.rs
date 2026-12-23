@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use evdev::{Device, EventSummary};
+use evdev::{Device, EventSummary, InputEvent};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::oneshot;
 
@@ -94,9 +94,6 @@ fn run(config_path: Option<PathBuf>) -> Result<()> {
     let config = Config::load(&config_path).context("loading config")?;
     tracing::info!(path = %config_path.display(), profile = %config.default_profile, "config loaded");
 
-    // Do the fallible setup before grabbing or spawning the engine: a later early
-    // return would drop `output`, whose Drop joins a thread that is still waiting
-    // on the engine's sender, and deadlock while the keypad is grabbed.
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -119,8 +116,9 @@ fn run(config_path: Option<PathBuf>) -> Result<()> {
         .block_on(ipc_server::bind(&socket))
         .context("binding IPC socket")?;
 
-    let output = output::spawn().context("starting output device")?;
-    let output_sender = output.sender();
+    // Before the grab, or the keys pressed in between are lost.
+    let mut virtual_keyboard =
+        output::build_virtual_device().context("creating the virtual keyboard")?;
 
     let (engine_sender, engine_receiver) = mpsc::channel::<EngineMessage>();
 
@@ -183,7 +181,6 @@ fn run(config_path: Option<PathBuf>) -> Result<()> {
             let (update_sender, update_receiver) =
                 mpsc::channel::<analog_source::ActuationUpdate>();
             let drop_keys: analog_source::ClaimedKeys = Arc::new(RwLock::new(HashSet::new()));
-            // Started before anything is grabbed, so this `?` cannot deadlock.
             let source = analog_source::spawn(
                 config.analog.clone(),
                 engine_sender.clone(),
@@ -249,7 +246,7 @@ fn run(config_path: Option<PathBuf>) -> Result<()> {
         engine,
         engine_receiver,
         EngineOutputs {
-            keys: output_sender,
+            write_frame: move |frame: &[InputEvent]| virtual_keyboard.emit(frame),
             device: device_sender,
             services: service_sender.clone(),
         },

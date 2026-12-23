@@ -11,7 +11,7 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use evdev::uinput::VirtualDevice;
-use evdev::{AttributeSet, Device, EventType, KeyCode, KeyEvent};
+use evdev::{AttributeSet, Device, EventType, InputEvent, KeyCode, KeyEvent};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use tartarust_daemon::analog_source::ClaimedKeys;
@@ -19,7 +19,7 @@ use tartarust_daemon::device::{self, DeviceCommand};
 use tartarust_daemon::engine::Engine;
 use tartarust_daemon::input::{self, DeviceNode};
 use tartarust_daemon::ipc_server::{self, EngineMessage};
-use tartarust_daemon::output::{self, OutputCommand};
+use tartarust_daemon::output;
 use tartarust_daemon::pipeline::{self, EngineOutputs};
 use tartarust_daemon::services;
 use tartarust_daemon::state::Config;
@@ -114,26 +114,16 @@ pub struct Loopback {
 
 impl Loopback {
     pub fn start(config: Config) -> Self {
-        let output_handle = output::spawn().expect("output device");
-        let keys = output_handle.sender();
-        let sink_path = output_handle
-            .node_paths()
-            .first()
-            .cloned()
-            .expect("the output device never appeared in sysfs");
-        // Dropping the handle joins the output thread, which runs as long as the engine
-        // thread holds a sender. A failing test would hang.
-        std::mem::forget(output_handle);
-
+        let mut virtual_keyboard = output::build_virtual_device().expect("output device");
         // Grabbed before the first key, or remapped keys would reach the focused window.
-        let mut sink = open_with_retry(&sink_path);
+        let mut sink = open_with_retry(&node_path(&mut virtual_keyboard));
         sink.grab().expect("grab the output device");
         sink.set_nonblocking(true)
             .expect("non-blocking output device");
 
         let (engine_sender, engine_receiver) = mpsc::channel();
         let outputs = EngineOutputs {
-            keys,
+            write_frame: move |frame: &[InputEvent]| virtual_keyboard.emit(frame),
             device: spawn_device(&FakeKeypad::new(Duration::ZERO), &engine_sender),
             services: tokio::sync::mpsc::unbounded_channel().0,
         };
@@ -177,6 +167,27 @@ impl Loopback {
         assert_eq!(received, expected, "{what}");
     }
 
+    pub fn expect_frames(&mut self, expected: &[Vec<(KeyCode, i32)>]) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut frames = vec![Vec::new()];
+        while frames.len() <= expected.len() && Instant::now() < deadline {
+            let Ok(events) = self.sink.fetch_events() else {
+                std::thread::sleep(Duration::from_millis(1));
+                continue;
+            };
+            for event in events {
+                if event.event_type() == EventType::SYNCHRONIZATION {
+                    frames.push(Vec::new());
+                } else if event.event_type() == EventType::KEY {
+                    let key = (KeyCode(event.code()), event.value());
+                    frames.last_mut().expect("one frame is open").push(key);
+                }
+            }
+        }
+        frames.pop();
+        assert_eq!(frames, expected);
+    }
+
     pub fn expect_silence(&mut self, what: &str) {
         let received = self.read_keys(1, Duration::from_millis(300));
         assert!(received.is_empty(), "{what}; got {received:?}");
@@ -200,7 +211,8 @@ pub fn tap(keyboard: &mut VirtualDevice, code: KeyCode) {
 /// real daemon. Only the keypad's input nodes and the virtual keyboard are missing.
 pub struct TestDaemon {
     pub engine_sender: Sender<EngineMessage>,
-    pub key_output: Receiver<OutputCommand>,
+    /// What would go to the virtual keyboard.
+    pub frame_receiver: Receiver<Vec<InputEvent>>,
     pub quit_receiver: UnboundedReceiver<()>,
     pub keypad: FakeKeypad,
     pub client: Client,
@@ -216,11 +228,14 @@ impl TestDaemon {
         let socket = directory.join("socket");
 
         let (engine_sender, engine_receiver) = mpsc::channel();
-        let (key_sender, key_output) = mpsc::channel();
+        let (frame_sender, frame_receiver) = mpsc::channel();
         let (service_sender, service_receiver) = tokio::sync::mpsc::unbounded_channel();
         let (quit_sender, quit_receiver) = tokio::sync::mpsc::unbounded_channel();
         let outputs = EngineOutputs {
-            keys: key_sender,
+            write_frame: move |frame: &[InputEvent]| {
+                let _ = frame_sender.send(frame.to_vec());
+                Ok(())
+            },
             device: spawn_device(&keypad, &engine_sender),
             services: service_sender,
         };
@@ -251,7 +266,7 @@ impl TestDaemon {
 
         TestDaemon {
             engine_sender,
-            key_output,
+            frame_receiver,
             quit_receiver,
             keypad,
             client,
@@ -268,7 +283,11 @@ impl TestDaemon {
         let pressed_at = Instant::now();
         for value in [1, 0] {
             self.engine_sender
-                .send(EngineMessage::Input(code.0, value))
+                .send(EngineMessage::Input {
+                    code,
+                    value,
+                    read_at: pressed_at,
+                })
                 .expect("the engine runs");
         }
 
@@ -278,15 +297,12 @@ impl TestDaemon {
         delay
     }
 
-    fn next_key(&self) -> (KeyCode, i32) {
-        let output = self
-            .key_output
+    pub fn next_key(&self) -> (KeyCode, i32) {
+        let frame = self
+            .frame_receiver
             .recv_timeout(Duration::from_secs(5))
             .expect("a key must come out although something else is slow");
-        let OutputCommand::Emit(events) = output else {
-            panic!("expected a key, got a macro");
-        };
-        (KeyCode(events[0].code()), events[0].value())
+        (KeyCode(frame[0].code()), frame[0].value())
     }
 }
 
