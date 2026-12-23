@@ -601,13 +601,11 @@ impl Engine {
             }
         }
 
-        let active = if self.profiles.contains_key(&self.active_profile) {
-            self.active_profile.clone()
-        } else {
-            self.configured_default.clone()
-        };
-        let device_commands = self.activate_profile(&active);
-        (Response::Ack, device_commands)
+        if !self.profiles.contains_key(&self.active_profile) {
+            self.active_profile = self.configured_default.clone();
+        }
+        // The keypad may still show a discarded colour.
+        (Response::Ack, vec![self.active_lighting_command()])
     }
 
     fn create_profile(&mut self, name: String) -> (Response, Vec<DeviceCommand>) {
@@ -2175,8 +2173,9 @@ mod tests {
         assert_eq!(response, Response::Ack);
         assert!(engine.is_dirty(), "session edits must read as unsaved");
 
-        let (response, _) = engine.apply(Request::DiscardChanges, "t");
+        let (response, commands) = engine.apply(Request::DiscardChanges, "t");
         assert_eq!(response, Response::Ack);
+        assert_eq!(commands, vec![engine.active_lighting_command()]);
         assert!(!engine.is_dirty(), "a discarded session must read clean");
         assert_eq!(
             engine.config_snapshot(),
@@ -2188,6 +2187,16 @@ mod tests {
             panic!("expected Status");
         };
         assert_eq!(status.active_profile, status.default_profile);
+    }
+
+    #[test]
+    fn discard_restores_the_light_of_an_unchanged_profile() {
+        let mut engine = single_profile_engine();
+        let saved_lighting = engine.active_lighting_command();
+        engine.apply(Request::SetBrightness { level: 7 }, "t");
+
+        let (_, commands) = engine.apply(Request::DiscardChanges, "t");
+        assert_eq!(commands, vec![saved_lighting]);
     }
 
     #[test]
