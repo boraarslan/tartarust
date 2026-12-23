@@ -13,7 +13,7 @@ This document covers what is new.
 |---|---|
 | `devices.js` | The SVG drawings, as functions. All coordinates are in here. |
 | `app.js` | Pages, side panels, sample data and interaction |
-| `app.css` | Layout and colours. `1rem` is 10 design pixels, so `1rem` equals `theme::sp(10.)`. |
+| `app.css` | Layout and colours. `1rem` is 10 design pixels, so `1rem` equals `theme::scaled(10.)`. |
 
 ## Layout
 

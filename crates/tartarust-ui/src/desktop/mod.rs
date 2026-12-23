@@ -1,0 +1,31 @@
+//! Runs before the window opens. A failure here only logs: the UI has to come up even
+//! without a home directory, a writable disk or a daemon.
+
+mod daemon;
+mod entry;
+mod exec_line;
+
+use std::path::PathBuf;
+
+pub use daemon::{daemon_was_spawned, ensure_daemon_running, spawn_daemon_detached};
+pub use entry::{ensure_desktop_integration, install_desktop_cli};
+
+/// Also the Wayland `app_id` and the desktop entry's file name. Desktops match a window
+/// to its entry by these, so a difference costs the icon and the dock grouping.
+pub const WM_CLASS: &str = "tartarust-ui";
+
+const PRODUCT_NAME: &str = "tartarust";
+
+fn is_switched_off(variable: &str) -> bool {
+    std::env::var_os(variable).is_some_and(|value| value == "1")
+}
+
+/// The XDG specification treats a relative value as unset.
+fn xdg_directory(variable: &str, default_under_home: &str) -> Option<PathBuf> {
+    std::env::var_os(variable)
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(default_under_home))
+        })
+}
