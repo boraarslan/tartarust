@@ -15,8 +15,8 @@ use tartarust_ipc::config::Config;
 use tartarust_protocol::device::DeviceMode;
 
 use support::{
-    Loopback, build_keyboard, node_path, press, release, source_node, tap, uinput_available,
-    wait_until,
+    INERT_KEY, Loopback, build_keyboard, node_path, press, release, source_node, tap,
+    uinput_available, wait_until,
 };
 
 const BOOT_INTERFACE: u8 = 0;
@@ -129,11 +129,12 @@ fn a_key_held_at_the_start_does_not_stay_down_on_the_desktop() {
     let node = source_node(&path, None);
     let mut desktop = evdev::Device::open(&path).expect("open the source as the desktop does");
     desktop.set_nonblocking(true).expect("non-blocking source");
-    press(&mut keyboard, KeyCode::KEY_5);
-    loopback.start_attaching(vec![node], None);
-
-    release(&mut keyboard, KeyCode::KEY_5);
+    press(&mut keyboard, INERT_KEY);
     let mut seen = Vec::new();
+    loopback.wait_for_takeover(|| {
+        loopback.start_attaching(vec![node], None);
+        release(&mut keyboard, INERT_KEY);
+    });
     let deadline = Instant::now() + Duration::from_secs(2);
     while seen.len() < 2 && Instant::now() < deadline {
         let Ok(events) = desktop.fetch_events() else {
@@ -142,17 +143,15 @@ fn a_key_held_at_the_start_does_not_stay_down_on_the_desktop() {
         };
         seen.extend(
             events
-                .filter(|event| event.code() == KeyCode::KEY_5.0)
+                .filter(|event| event.code() == INERT_KEY.0)
                 .map(|event| event.value()),
         );
     }
     assert_eq!(seen, [1, 0], "the desktop sees the press and the release");
 
-    // The grab follows the release, and nothing tells when.
-    let is_taken_over = (0..50).any(|_| {
-        tap(&mut keyboard, KeyCode::KEY_5);
-        let keys = loopback.read_keys(2, Duration::from_millis(40));
-        keys == [(KeyCode::KEY_5, 1), (KeyCode::KEY_5, 0)]
-    });
-    assert!(is_taken_over, "the keypad is taken over after the release");
+    tap(&mut keyboard, KeyCode::KEY_5);
+    loopback.expect_keys(
+        &[(KeyCode::KEY_5, 1), (KeyCode::KEY_5, 0)],
+        "the keypad is taken over after the release",
+    );
 }

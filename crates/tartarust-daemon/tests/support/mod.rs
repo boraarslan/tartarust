@@ -30,6 +30,10 @@ use tartarust_protocol::device;
 /// Set in CI, where a missing uinput has to fail instead of skipping the tests.
 const REQUIRE_UINPUT_VARIABLE: &str = "TARTARUST_REQUIRE_UINPUT";
 
+/// A key that is not grabbed reaches the window that has the focus, on the desktop of whoever runs the
+/// tests. The kernel has no name for this code, and libinput drops it.
+pub const INERT_KEY: KeyCode = KeyCode(0x2F0);
+
 const NODE_DEADLINE: Duration = Duration::from_secs(2);
 const NODE_RETRY: Duration = Duration::from_millis(5);
 
@@ -50,6 +54,7 @@ pub fn uinput_available() -> bool {
 pub fn build_keyboard(name: &str) -> VirtualDevice {
     let keys: AttributeSet<KeyCode> = (KeyCode::KEY_ESC.0..=KeyCode::KEY_DOWN.0)
         .map(KeyCode)
+        .chain([INERT_KEY])
         .collect();
     VirtualDevice::builder()
         .and_then(|builder| builder.name(name).with_keys(&keys))
@@ -144,10 +149,19 @@ impl Loopback {
 
     /// Returns when the keypad was taken over.
     pub fn attach(&self, nodes: Vec<DeviceNode>, reader: Option<AnalogReader>) {
+        self.wait_for_takeover(|| self.start_attaching(nodes, reader));
+    }
+
+    /// The keypad gets its light only after its keys were grabbed.
+    pub fn wait_for_takeover(&self, attach: impl FnOnce()) {
         let earlier_writes = self.keypad.writes().len();
-        self.start_attaching(nodes, reader);
+        attach();
+        let brightness = device::set_brightness(0);
         wait_until("the light of the attached keypad", || {
-            self.keypad.writes()[earlier_writes..].contains(&device::set_brightness(255))
+            self.keypad.writes()[earlier_writes..].iter().any(|write| {
+                (write.command_class, write.command_id)
+                    == (brightness.command_class, brightness.command_id)
+            })
         });
     }
 
@@ -226,7 +240,15 @@ impl Loopback {
     }
 }
 
+/// Refuses to type on the desktop.
 pub fn press(keyboard: &mut VirtualDevice, code: KeyCode) {
+    if code != INERT_KEY {
+        let grab = open_with_retry(&node_path(keyboard)).grab();
+        assert!(
+            grab.is_err(),
+            "{code:?} would reach the focused window, because nothing has grabbed the keyboard"
+        );
+    }
     keyboard.emit(&[*KeyEvent::new(code, 1)]).unwrap();
 }
 

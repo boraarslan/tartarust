@@ -22,8 +22,8 @@ use tartarust_protocol::RazerReport;
 use tartarust_protocol::device::DeviceMode;
 
 use support::{
-    Loopback, build_keyboard, node_path, press, release, source_node, tap, uinput_available,
-    wait_until,
+    INERT_KEY, Loopback, build_keyboard, node_path, press, release, source_node, tap,
+    uinput_available, wait_until,
 };
 
 /// A control node whose next command can panic.
@@ -104,14 +104,12 @@ impl Plug {
     }
 }
 
-/// Taps until the engine answers, because nothing else tells when the keypad was taken over.
-fn wait_for_keys(loopback: &mut Loopback, keyboard: &mut evdev::uinput::VirtualDevice) {
-    let has_answered = (0..100).any(|_| {
-        tap(keyboard, KeyCode::KEY_5);
-        loopback.read_keys(2, Duration::from_millis(40))
-            == [(KeyCode::KEY_5, 1), (KeyCode::KEY_5, 0)]
-    });
-    assert!(has_answered, "the keypad was not taken over");
+fn expect_working_keys(loopback: &mut Loopback, keyboard: &mut evdev::uinput::VirtualDevice) {
+    tap(keyboard, KeyCode::KEY_5);
+    loopback.expect_keys(
+        &[(KeyCode::KEY_5, 1), (KeyCode::KEY_5, 0)],
+        "the keypad was taken over",
+    );
 }
 
 #[test]
@@ -126,8 +124,10 @@ fn a_replugged_keypad_works_again() {
     for _ in 0..3 {
         let mut keyboard = build_keyboard("tartarust-test-replug");
         let node = source_node(&node_path(&mut keyboard), None);
-        plug.insert(&loopback, vec![node], None, input::grab_unchecked);
-        wait_for_keys(&mut loopback, &mut keyboard);
+        loopback.wait_for_takeover(|| {
+            plug.insert(&loopback, vec![node], None, input::grab_unchecked);
+        });
+        expect_working_keys(&mut loopback, &mut keyboard);
 
         press(&mut keyboard, KeyCode::KEY_A);
         loopback.expect_keys(&[(KeyCode::KEY_A, 1)], "held at the unplug");
@@ -164,11 +164,11 @@ fn a_panic_in_either_thread_restarts_the_link() {
 
     let (_pressure, reader) = FakePressure::pair();
     let node = source_node(&path, None);
-    plug.insert(&loopback, vec![node], Some(reader), grab_that_panics_once);
-    wait_until("DRIVER mode", || {
-        loopback.keypad.mode() == DeviceMode::Driver
+    loopback.wait_for_takeover(|| {
+        plug.insert(&loopback, vec![node], Some(reader), grab_that_panics_once);
     });
-    wait_for_keys(&mut loopback, &mut keyboard);
+    assert_eq!(loopback.keypad.mode(), DeviceMode::Driver);
+    expect_working_keys(&mut loopback, &mut keyboard);
 
     press(&mut keyboard, KeyCode::KEY_A);
     loopback.expect_keys(&[(KeyCode::KEY_A, 1)], "held during the panic");
@@ -181,8 +181,10 @@ fn a_panic_in_either_thread_restarts_the_link() {
 
     release(&mut keyboard, KeyCode::KEY_A);
     let node = source_node(&path, None);
-    plug.insert(&loopback, vec![node], None, grab_that_panics_once);
-    wait_for_keys(&mut loopback, &mut keyboard);
+    loopback.wait_for_takeover(|| {
+        plug.insert(&loopback, vec![node], None, grab_that_panics_once);
+    });
+    expect_working_keys(&mut loopback, &mut keyboard);
 }
 
 /// OpenRazer users report keypads that reconnect whenever DRIVER mode is set.
@@ -228,7 +230,7 @@ fn stopping_does_not_wait_for_a_held_key() {
     let supervisor = plug.supervise(&loopback, InputMode::Digital);
     let mut keyboard = build_keyboard("tartarust-test-stop");
     let node = source_node(&node_path(&mut keyboard), None);
-    press(&mut keyboard, KeyCode::KEY_5);
+    press(&mut keyboard, INERT_KEY);
     plug.insert(&loopback, vec![node], None, input::grab_unchecked);
     wait_until("the start of the link", || {
         plug.found.lock().unwrap().is_none()
@@ -241,7 +243,7 @@ fn stopping_does_not_wait_for_a_held_key() {
         stop_duration < Duration::from_millis(500),
         "{stop_duration:?}"
     );
-    release(&mut keyboard, KeyCode::KEY_5);
+    release(&mut keyboard, INERT_KEY);
 }
 
 #[tokio::test]

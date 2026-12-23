@@ -59,6 +59,8 @@ cargo build --bin tartarust-ui && ./scripts/headless-screenshot.sh ./target/debu
   `TARTARUST_SOCKET`). Only grab the supported devices, matched by exact USB ID:
   the Tartarus Pro (`1532:0244`) and the Naga V3 Pro (`1532:00e7` cable,
   `1532:00e8` dongle, `1532:00a4` Mouse Dock Pro).
+- **Tests never type on the desktop.** Press a key of a uinput keyboard only after it was grabbed; the
+  helpers in `crates/tartarust-daemon/tests/support/mod.rs` check that.
 - CI (`.github/workflows/ci.yml`) gates on `cargo fmt --all --check`,
   `cargo clippy --workspace --all-targets -- -D warnings`, and
   `cargo test --workspace`. Keep the tree rustfmt-clean and clippy-clean; run
