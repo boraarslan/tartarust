@@ -43,6 +43,12 @@ where
         tracing::debug!(?mode, "keypad mode confirmed");
         Ok(control)
     }
+
+    pub fn set_mode(&mut self, mode: DeviceMode) -> Result<(), HidError> {
+        // First, so that DRIVER is also ended if only its confirmation got lost.
+        self.mode = mode;
+        ensure_mode(&self.transport, mode)
+    }
 }
 
 impl<Node, Open> Drop for KeypadControl<Node, Open>

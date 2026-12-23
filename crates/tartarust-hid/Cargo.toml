@@ -12,7 +12,7 @@ description = "hidraw transport for the Tartarus Pro control interface (SET/GET 
 fake = []
 
 [dependencies]
-nix = { version = "0.31.3", features = ["ioctl", "fs", "poll", "signal"] }
+nix = { version = "0.31.3", features = ["ioctl", "fs", "poll", "signal", "socket"] }
 tartarust-protocol = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }

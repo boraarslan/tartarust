@@ -1,25 +1,25 @@
-use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, RwLock};
 use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use evdev::{Device, EventSummary, InputEvent};
+use evdev::raw_stream::RawDevice;
+use evdev::{EventSummary, InputEvent};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::oneshot;
 
 use tartarust_hid::{AnalogReader, Transport};
 use tartarust_protocol::device::DeviceMode;
 
-use crate::analog_source;
+use crate::analog_source::{Actuator, AnalogSnapshot};
 use crate::appfocus;
 use crate::device::DeviceThread;
 use crate::engine::Engine;
-use crate::input::{self, NodeKind};
+use crate::input;
+use crate::input_thread::{self, KeypadInput, PressureInput};
 use crate::ipc_server::{self, EngineMessage};
 use crate::output;
 use crate::pipeline::{self, EngineOutputs};
@@ -131,128 +131,39 @@ fn run(config_path: Option<PathBuf>) -> Result<()> {
     let (engine_sender, engine_receiver) = mpsc::channel::<EngineMessage>();
 
     let input_mode = config.input_mode;
+    let nodes = input::discover_keyboards()?;
+    let device_thread = DeviceThread::spawn(Transport::open, engine_sender.clone());
     let mut analog_ipc = None;
-    // Dropping a node releases its grab, so grabbed-but-unread nodes have to live
-    // until the process exits.
-    let mut grab_holds: Vec<input::DeviceNode> = Vec::new();
-    let device_thread = match input_mode {
-        InputMode::Digital => {
-            // Also ends a DRIVER mode that a killed daemon left behind.
-            let device_thread =
-                DeviceThread::spawn(Transport::open, DeviceMode::Normal, engine_sender.clone());
-            let nodes = input::discover_required()?;
-            let plan = input::plan_grabs(
-                &nodes
-                    .iter()
-                    .map(|node| (node.kind, node.interface))
-                    .collect::<Vec<_>>(),
-            );
-            if plan.warn_rollover {
-                tracing::warn!(
-                    "no confirmed N-key-rollover (interface 1) keyboard node found \
-                     for the Tartarus Pro; simultaneous key presses may be capped \
-                     at 6 (grabbing the available keyboard node(s) as a fallback)"
-                );
-            }
-
-            let no_drop: analog_source::ClaimedKeys = Arc::new(RwLock::new(HashSet::new()));
-            let mut grabbed_any = false;
-            for (mut node, do_grab) in nodes.into_iter().zip(plan.grab) {
-                if node.kind != NodeKind::Keyboard {
-                    tracing::debug!(
-                        path = %node.path.display(),
-                        kind = ?node.kind,
-                        "not a keyboard node; leaving ungrabbed (events pass through to the OS)",
-                    );
-                    continue;
-                }
-                if !do_grab {
-                    tracing::warn!(
-                        path = %node.path.display(),
-                        "grab plan declined a keyboard node; skipping it",
-                    );
-                    continue;
-                }
-                input::grab(&mut node).context("grabbing device node")?;
-                pipeline::spawn_reader(node, engine_sender.clone(), no_drop.clone());
-                grabbed_any = true;
-            }
-            if !grabbed_any {
-                tracing::warn!(
-                    "found the Tartarus Pro but no keyboard node to grab; remap is inactive"
-                );
-            }
-            device_thread
-        }
+    let pressure = match input_mode {
+        InputMode::Digital => None,
         InputMode::Analog => {
-            tracing::info!(
-                "input_mode = analog: enabling DRIVER mode (hybrid: grid analog + \
-                 thumb-area digital keys via evdev grab)"
-            );
-            // Opened first, or the reports sent right after the mode change are lost.
-            let reader = AnalogReader::open().context(
-                "opening the pressure reports (is the device plugged in and accessible?)",
-            )?;
-            ANALOG_ARMED.store(true, Ordering::SeqCst);
-            let device_thread =
-                DeviceThread::spawn(Transport::open, DeviceMode::Driver, engine_sender.clone());
+            let reader = AnalogReader::open().context("opening the pressure reports")?;
             device_thread
                 .wait_until_open()
-                .context("switching the keypad to DRIVER mode")?;
+                .context("taking control of the keypad")?;
+            ANALOG_ARMED.store(true, Ordering::SeqCst);
 
-            let snapshot = analog_source::AnalogSnapshot::new();
-            let (update_sender, update_receiver) =
-                mpsc::channel::<analog_source::ActuationUpdate>();
-            let drop_keys: analog_source::ClaimedKeys = Arc::new(RwLock::new(HashSet::new()));
-            analog_source::spawn(
+            let snapshot = AnalogSnapshot::new();
+            let (actuation_sender, updates) =
+                input_thread::actuation_channel().context("creating a wake-up descriptor")?;
+            analog_ipc = Some((snapshot.clone(), actuation_sender));
+            Some(PressureInput {
                 reader,
-                config.analog.clone(),
-                engine_sender.clone(),
-                device_thread.commands.clone(),
-                snapshot.clone(),
-                update_receiver,
-                drop_keys.clone(),
-            );
-            analog_ipc = Some((snapshot, update_sender));
-
-            let nodes = input::discover_required()?;
-            let plan = input::plan_grabs_analog(
-                &nodes
-                    .iter()
-                    .map(|node| (node.kind, node.interface))
-                    .collect::<Vec<_>>(),
-            );
-            let mut read_any = false;
-            for ((mut node, do_grab), do_read) in nodes.into_iter().zip(plan.grab).zip(plan.read) {
-                if !do_grab {
-                    tracing::debug!(
-                        path = %node.path.display(),
-                        kind = ?node.kind,
-                        "not a keyboard node; leaving ungrabbed (events pass through to the OS)",
-                    );
-                    continue;
-                }
-                input::grab(&mut node).context("grabbing device node")?;
-                if do_read {
-                    pipeline::spawn_reader(node, engine_sender.clone(), drop_keys.clone());
-                    read_any = true;
-                } else {
-                    tracing::info!(
-                        path = %node.path.display(),
-                        "grabbed without reading (digital dupe suppressor in analog mode)",
-                    );
-                    grab_holds.push(node);
-                }
-            }
-            if !read_any {
-                tracing::warn!(
-                    "found the Tartarus Pro but no keyboard node to read; thumb-area \
-                     digital binds are inactive (grid analog input still works)"
-                );
-            }
-            device_thread
+                actuator: Actuator::from_config(&config.analog),
+                snapshot,
+                updates,
+            })
         }
     };
+    let input = KeypadInput {
+        nodes,
+        pressure,
+        grab: input::grab,
+    };
+    input_thread::spawn(input, engine_sender.clone(), device_thread.commands.clone())
+        .recv()
+        .expect("the input thread reports once")
+        .context("taking over the keypad's keys")?;
 
     let tray_enabled = config.tray;
 
@@ -381,27 +292,16 @@ fn discover() -> Result<()> {
 }
 
 fn discover_keys() -> Result<()> {
-    let nodes = input::discover_required()?;
-    let plan = input::plan_grabs(
-        &nodes
-            .iter()
-            .map(|node| (node.kind, node.interface))
-            .collect::<Vec<_>>(),
+    let nodes = input::discover_keyboards()?;
+    println!(
+        "Grabbing {} Tartarus node(s). Press keys on the keypad.",
+        nodes.len()
     );
-    let grab_count = nodes
-        .iter()
-        .zip(&plan.grab)
-        .filter(|(node, planned)| node.kind == NodeKind::Keyboard && **planned)
-        .count();
-    println!("Grabbing {grab_count} Tartarus node(s). Press keys on the keypad.");
     println!("Each line is: <down|up|repeat>  <KEY_NAME>  (code <n>)");
     println!("Ctrl-C in this terminal to stop.\n");
 
     let mut handles = Vec::new();
-    for (mut node, do_grab) in nodes.into_iter().zip(plan.grab) {
-        if node.kind != NodeKind::Keyboard || !do_grab {
-            continue;
-        }
+    for mut node in nodes {
         input::grab(&mut node).context("grabbing device for discovery")?;
         handles.push(thread::spawn(move || print_keys(node.device)));
     }
@@ -411,7 +311,7 @@ fn discover_keys() -> Result<()> {
     Ok(())
 }
 
-fn print_keys(mut device: Device) {
+fn print_keys(mut device: RawDevice) {
     loop {
         match device.fetch_events() {
             Ok(events) => {

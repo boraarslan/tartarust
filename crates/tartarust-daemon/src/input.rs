@@ -1,86 +1,28 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
-use evdev::{Device, KeyCode, RelativeAxisCode};
+use evdev::raw_stream::{self, RawDevice};
+use evdev::{KeyCode, RelativeAxisCode};
 
 use tartarust_protocol::{PRODUCT_ID, VENDOR_ID};
 
-/// USB `bInterfaceNumber` of the boot keyboard, a HID array limited to 6-key
-/// rollover.
-pub const BOOT_INTERFACE: u8 = 0x00;
-/// USB `bInterfaceNumber` of the N-key rollover keyboard, a 22-slot keycode array.
+/// USB `bInterfaceNumber` of the N-key rollover keyboard, which sends the grid. The thumb pad and the
+/// thumb button arrive on the boot keyboard, interface 0 (observed with firmware v1.02).
 pub const NKRO_INTERFACE: u8 = 0x01;
 
-pub fn is_tartarus(device: &Device) -> bool {
+pub fn is_tartarus(device: &RawDevice) -> bool {
     let usb_ids = device.input_id();
     usb_ids.vendor() == VENDOR_ID && usb_ids.product() == PRODUCT_ID
 }
 
 pub struct DeviceNode {
     pub path: PathBuf,
-    pub device: Device,
+    /// Raw, because the synchronized one reports a release that the kernel had to drop only after
+    /// the next event.
+    pub device: RawDevice,
     pub kind: NodeKind,
     /// USB `bInterfaceNumber`; `None` when sysfs has none, as for uinput devices.
     pub interface: Option<u8>,
-}
-
-/// `grab` is index-aligned with the nodes the plan was built from.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GrabPlan {
-    pub grab: Vec<bool>,
-    pub warn_rollover: bool,
-}
-
-/// The firmware splits the keys across the two keyboard interfaces: the grid
-/// arrives on the NKRO one and the thumb cluster (8-way pad and thumb button)
-/// only on the boot one (observed on firmware v1.02), so every keyboard node is
-/// grabbed. The pointer node is left alone so the thumbpad's mouse movement
-/// reaches the OS.
-pub fn plan_grabs(nodes: &[(NodeKind, Option<u8>)]) -> GrabPlan {
-    let have_real_nkro = nodes.iter().any(|&(kind, interface)| {
-        kind == NodeKind::Keyboard && interface.is_some_and(|number| number != BOOT_INTERFACE)
-    });
-
-    let mut grab = Vec::with_capacity(nodes.len());
-    let mut any_keyboard_grabbed = false;
-    for &(kind, _interface) in nodes {
-        let do_grab = kind == NodeKind::Keyboard;
-        if do_grab {
-            any_keyboard_grabbed = true;
-        }
-        grab.push(do_grab);
-    }
-
-    GrabPlan {
-        grab,
-        warn_rollover: any_keyboard_grabbed && !have_real_nkro,
-    }
-}
-
-/// Both masks are index-aligned with the nodes, and `read` implies `grab`. A node
-/// that is grabbed but not read only keeps duplicate events away from the OS.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AnalogGrabPlan {
-    pub grab: Vec<bool>,
-    pub read: Vec<bool>,
-}
-
-/// In DRIVER mode the grid is digitally silent while the thumb keys keep arriving
-/// as boot reports on [`BOOT_INTERFACE`]. If no node is confirmed as that
-/// interface, every keyboard node is read so the thumb keys are not lost.
-pub fn plan_grabs_analog(nodes: &[(NodeKind, Option<u8>)]) -> AnalogGrabPlan {
-    let have_boot = nodes
-        .iter()
-        .any(|&(kind, interface)| kind == NodeKind::Keyboard && interface == Some(BOOT_INTERFACE));
-
-    let mut grab = Vec::with_capacity(nodes.len());
-    let mut read = Vec::with_capacity(nodes.len());
-    for &(kind, interface) in nodes {
-        let is_keyboard = kind == NodeKind::Keyboard;
-        grab.push(is_keyboard);
-        read.push(is_keyboard && (!have_boot || interface == Some(BOOT_INTERFACE)));
-    }
-    AnalogGrabPlan { grab, read }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,7 +35,7 @@ pub enum NodeKind {
 
 pub fn discover() -> anyhow::Result<Vec<DeviceNode>> {
     let mut nodes = Vec::new();
-    for (path, device) in evdev::enumerate() {
+    for (path, device) in raw_stream::enumerate() {
         if is_tartarus(&device) {
             let kind = classify(&device);
             let interface = interface_number(&path);
@@ -127,11 +69,24 @@ pub fn discover_required() -> anyhow::Result<Vec<DeviceNode>> {
     Ok(nodes)
 }
 
+/// The nodes to grab. The pointer node is left alone, so that the wheel reaches the desktop.
+pub fn discover_keyboards() -> anyhow::Result<Vec<DeviceNode>> {
+    let mut nodes = discover_required()?;
+    nodes.retain(|node| node.kind == NodeKind::Keyboard);
+    if !nodes
+        .iter()
+        .any(|node| node.interface == Some(NKRO_INTERFACE))
+    {
+        tracing::warn!("the Tartarus Pro has no keyboard node for its grid");
+    }
+    Ok(nodes)
+}
+
 /// Opens by path with no vendor/product filter, for the loopback test's uinput
 /// source.
 pub fn open_node(path: impl AsRef<std::path::Path>) -> anyhow::Result<DeviceNode> {
     let path = path.as_ref().to_path_buf();
-    let device = Device::open(&path).with_context(|| format!("opening {}", path.display()))?;
+    let device = RawDevice::open(&path).with_context(|| format!("opening {}", path.display()))?;
     let kind = classify(&device);
     let interface = interface_number(&path);
     Ok(DeviceNode {
@@ -158,7 +113,7 @@ fn interface_number(event_path: &Path) -> Option<u8> {
     None
 }
 
-fn classify(device: &Device) -> NodeKind {
+fn classify(device: &RawDevice) -> NodeKind {
     let has_keys = device
         .supported_keys()
         .is_some_and(|keys| keys.iter().any(is_keyboard_key));
@@ -211,111 +166,4 @@ pub fn grab_unchecked(node: &mut DeviceNode) -> anyhow::Result<()> {
         .with_context(|| format!("grabbing {}", node.path.display()))?;
     tracing::info!(path = %node.path.display(), "grabbed device");
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const KEYBOARD: NodeKind = NodeKind::Keyboard;
-
-    #[test]
-    fn boot_and_nkro_present_grabs_both() {
-        let plan = plan_grabs(&[
-            (KEYBOARD, Some(BOOT_INTERFACE)),
-            (KEYBOARD, Some(NKRO_INTERFACE)),
-        ]);
-        assert_eq!(plan.grab, vec![true, true]);
-        assert!(!plan.warn_rollover);
-    }
-
-    #[test]
-    fn boot_only_grabs_boot_and_warns() {
-        let plan = plan_grabs(&[(KEYBOARD, Some(BOOT_INTERFACE))]);
-        assert_eq!(plan.grab, vec![true]);
-        assert!(plan.warn_rollover);
-    }
-
-    #[test]
-    fn all_interfaces_unknown_grabs_all_keyboards_and_warns() {
-        let plan = plan_grabs(&[(KEYBOARD, None), (KEYBOARD, None)]);
-        assert_eq!(plan.grab, vec![true, true]);
-        assert!(plan.warn_rollover);
-    }
-
-    #[test]
-    fn no_keyboard_node_grabs_nothing_and_does_not_warn() {
-        let plan = plan_grabs(&[(NodeKind::Pointer, Some(0)), (NodeKind::Other, None)]);
-        assert_eq!(plan.grab, vec![false, false]);
-        assert!(!plan.warn_rollover);
-    }
-
-    #[test]
-    fn nkro_present_leaves_pointer_and_other_ungrabbed() {
-        let plan = plan_grabs(&[
-            (KEYBOARD, Some(BOOT_INTERFACE)),
-            (KEYBOARD, Some(NKRO_INTERFACE)),
-            (NodeKind::Pointer, Some(2)),
-            (NodeKind::Other, Some(3)),
-        ]);
-        assert_eq!(plan.grab, vec![true, true, false, false]);
-        assert!(!plan.warn_rollover);
-    }
-
-    #[test]
-    fn nkro_node_without_boot_grabs_it_no_warning() {
-        let plan = plan_grabs(&[(KEYBOARD, Some(NKRO_INTERFACE))]);
-        assert_eq!(plan.grab, vec![true]);
-        assert!(!plan.warn_rollover);
-    }
-
-    #[test]
-    fn analog_boot_and_nkro_grabs_both_reads_boot_only() {
-        let plan = plan_grabs_analog(&[
-            (KEYBOARD, Some(BOOT_INTERFACE)),
-            (KEYBOARD, Some(NKRO_INTERFACE)),
-        ]);
-        assert_eq!(plan.grab, vec![true, true]);
-        assert_eq!(plan.read, vec![true, false]);
-    }
-
-    #[test]
-    fn analog_boot_only_grabs_and_reads_it() {
-        let plan = plan_grabs_analog(&[(KEYBOARD, Some(BOOT_INTERFACE))]);
-        assert_eq!(plan.grab, vec![true]);
-        assert_eq!(plan.read, vec![true]);
-    }
-
-    #[test]
-    fn analog_all_interfaces_unknown_grabs_and_reads_all_keyboards() {
-        let plan = plan_grabs_analog(&[(KEYBOARD, None), (KEYBOARD, None)]);
-        assert_eq!(plan.grab, vec![true, true]);
-        assert_eq!(plan.read, vec![true, true]);
-    }
-
-    #[test]
-    fn analog_nkro_only_falls_back_to_reading_it() {
-        let plan = plan_grabs_analog(&[(KEYBOARD, Some(NKRO_INTERFACE))]);
-        assert_eq!(plan.grab, vec![true]);
-        assert_eq!(plan.read, vec![true]);
-    }
-
-    #[test]
-    fn analog_no_keyboard_nodes_grabs_and_reads_nothing() {
-        let plan = plan_grabs_analog(&[(NodeKind::Pointer, Some(2)), (NodeKind::Other, None)]);
-        assert_eq!(plan.grab, vec![false, false]);
-        assert_eq!(plan.read, vec![false, false]);
-    }
-
-    #[test]
-    fn analog_pointer_and_other_never_grabbed_or_read() {
-        let plan = plan_grabs_analog(&[
-            (KEYBOARD, Some(BOOT_INTERFACE)),
-            (KEYBOARD, Some(NKRO_INTERFACE)),
-            (NodeKind::Pointer, Some(2)),
-            (NodeKind::Other, Some(3)),
-        ]);
-        assert_eq!(plan.grab, vec![true, true, false, false]);
-        assert_eq!(plan.read, vec![true, false, false, false]);
-    }
 }

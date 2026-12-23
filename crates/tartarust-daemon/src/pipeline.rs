@@ -1,80 +1,17 @@
-use std::collections::HashSet;
 use std::io;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
-use evdev::{EventSummary, InputEvent};
+use evdev::InputEvent;
 use tokio::sync::mpsc::UnboundedSender;
 
 use tartarust_ipc::{Request, Response};
 
-use crate::analog_source::ClaimedKeys;
 use crate::device::DeviceCommand;
 use crate::engine::{Command, Engine, Frame};
-use crate::input::DeviceNode;
 use crate::ipc_server::EngineMessage;
 use crate::services::ServiceRequest;
-
-/// `drop_keys` holds the codes the analog source synthesizes, whose digital
-/// duplicates would fire binds twice. It changes while keys are held, so the down
-/// edge decides for that key's up and repeat edges, or a key could stick down.
-pub fn spawn_reader(
-    mut node: DeviceNode,
-    engine_sender: Sender<EngineMessage>,
-    drop_keys: ClaimedKeys,
-) -> JoinHandle<()> {
-    let path = node.path.clone();
-    thread::Builder::new()
-        .name("tartarust-reader".into())
-        .spawn(move || {
-            let mut forwarded_down: HashSet<u16> = HashSet::new();
-            loop {
-                match node.device.fetch_events() {
-                    Ok(events) => {
-                        let read_at = Instant::now();
-                        for event in events {
-                            let EventSummary::Key(_, key_code, value) = event.destructure() else {
-                                continue;
-                            };
-                            let forward = match value {
-                                1 => {
-                                    let claimed = drop_keys
-                                        .read()
-                                        .map(|claimed_codes| claimed_codes.contains(&key_code.0))
-                                        .unwrap_or(false);
-                                    if !claimed {
-                                        forwarded_down.insert(key_code.0);
-                                    }
-                                    !claimed
-                                }
-                                0 => forwarded_down.remove(&key_code.0),
-                                _ => forwarded_down.contains(&key_code.0),
-                            };
-                            if forward
-                                && engine_sender
-                                    .send(EngineMessage::Input {
-                                        code: key_code,
-                                        value,
-                                        read_at,
-                                    })
-                                    .is_err()
-                            {
-                                return;
-                            }
-                        }
-                    }
-                    Err(error) => {
-                        tracing::error!(path = %path.display(), ?error, "read error; reader stopping");
-                        // The node is gone or revoked and no key-up will arrive.
-                        let _ = engine_sender.send(EngineMessage::InputLost);
-                        return;
-                    }
-                }
-            }
-        })
-        .expect("spawning reader thread")
-}
 
 /// Where the engine sends its results. None of this waits. That is the rule for the
 /// whole engine thread: others may wait for it, but it waits for no device, disk or
@@ -157,6 +94,10 @@ where
                     EngineMessage::DeviceInfo(device_info) => engine.set_device_info(device_info),
                     EngineMessage::FocusedApp(window_class) => {
                         outputs.send_to_device(engine.on_focused_app(&window_class));
+                    }
+                    EngineMessage::Resumed => {
+                        // The keypad may have lost it with the power.
+                        outputs.send_to_device([engine.active_lighting_command()]);
                     }
                     EngineMessage::InputLost => {
                         outputs.write_frames([engine.on_input_lost()]);

@@ -9,7 +9,7 @@ pub mod error;
 pub mod fake;
 pub mod transport;
 
-pub use analog::AnalogReader;
+pub use analog::{AnalogReader, InputReport};
 pub use control::{KeypadControl, ensure_mode, restore_normal_best_effort};
 pub use discover::{discover_control_node, discover_node_for_interface};
 pub use error::HidError;

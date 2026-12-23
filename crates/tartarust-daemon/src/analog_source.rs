@@ -1,25 +1,12 @@
-//! Turns DRIVER-mode grid pressure into the same [`EngineMessage::Input`] events
-//! the digital reader sends.
-//!
-//! DRIVER mode silences only the grid: the thumb keys still arrive as HID reports
-//! on the boot interface, so the digital readers keep running beside this source
-//! and drop the codes in [`ClaimedKeys`]. The mode itself belongs to
-//! [`DeviceThread`](crate::device::DeviceThread).
+//! Turns the pressure of the grid keys into presses and releases.
 
-use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender};
-use std::sync::{Arc, Mutex, RwLock};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
 
 use evdev::KeyCode;
-use tartarust_hid::AnalogReader;
 use tartarust_protocol::{ANALOG_KEY_COUNT, AnalogFrame};
 
-use crate::device::DeviceCommand;
 use crate::engine::parse_key;
-use crate::ipc_server::EngineMessage;
 use crate::state::{AnalogConfig, AnalogKey};
 
 pub struct ActuationUpdate {
@@ -27,46 +14,11 @@ pub struct ActuationUpdate {
     pub settings: AnalogKey,
 }
 
-/// Codes the analog source can synthesize right now, which the digital readers
-/// drop so a key emitting on both paths is not fed to the engine twice. It
-/// changes with `SetActuation`, and this module is its only writer. Readers
-/// consult it on key-down only, so a key held across a change still releases.
-pub type ClaimedKeys = Arc<RwLock<HashSet<u16>>>;
-
-/// The codes the thumb keys emit in DRIVER mode. They are never claimed: a grid
-/// binding that reused one would silence the physical thumb key.
-const THUMB_AREA_CODES: [KeyCode; 5] = [
-    KeyCode::KEY_LEFTALT,
-    KeyCode::KEY_UP,
-    KeyCode::KEY_DOWN,
-    KeyCode::KEY_LEFT,
-    KeyCode::KEY_RIGHT,
-];
-
-/// Known limitation: holding both a colliding grid key and the thumb key aliases
-/// them, so the first release ends both.
-fn publish_claimed(actuator: &Actuator, claimed: &ClaimedKeys) {
-    let mut codes = actuator.claimed_codes();
-    for thumb in THUMB_AREA_CODES {
-        if codes.remove(&thumb.0) {
-            tracing::warn!(
-                key = ?thumb,
-                "analog config claims a thumb-area key code; the physical thumb \
-                 key's digital events will still flow (holding both keys at once \
-                 aliases: the first release ends the pair)"
-            );
-        }
-    }
-    if let Ok(mut claimed_codes) = claimed.write() {
-        *claimed_codes = codes;
-    }
-}
-
-/// `active` means the source holds DRIVER mode, not that a frame arrived
+/// `active` means the grid is read as pressure, not that a frame arrived
 /// recently: the device is silent while pressure is steady.
 #[derive(Debug, Default)]
 pub struct AnalogSnapshot {
-    active: AtomicBool,
+    pub(crate) active: AtomicBool,
     pressures: Mutex<[u8; ANALOG_KEY_COUNT]>,
 }
 
@@ -86,7 +38,7 @@ impl AnalogSnapshot {
             .unwrap_or_default()
     }
 
-    fn store_frame(&self, frame: &AnalogFrame) {
+    pub(crate) fn store_frame(&self, frame: &AnalogFrame) {
         if let Ok(mut pressures) = self.pressures.lock() {
             *pressures = frame.pressures;
         }
@@ -289,18 +241,6 @@ impl Actuator {
         releases
     }
 
-    /// Derived from the built actuator, not the raw config: a claimed code that
-    /// nothing synthesizes is a dead key.
-    pub fn claimed_codes(&self) -> HashSet<u16> {
-        self.keys
-            .iter()
-            .flat_map(|(_, actuator)| {
-                std::iter::once(actuator.primary.0)
-                    .chain(actuator.second.as_ref().map(|second| second.key_code.0))
-            })
-            .collect()
-    }
-
     pub fn on_frame(&mut self, frame: &AnalogFrame) -> Vec<(KeyCode, i32)> {
         let mut transitions = Vec::new();
         for (index, actuator) in &mut self.keys {
@@ -319,113 +259,6 @@ impl Actuator {
             actuator.second_down = false;
         }
         releases
-    }
-}
-
-/// `claimed` is seeded before this returns, so no digital reader started afterwards sees an
-/// unseeded set. The keypad has to be in DRIVER mode already.
-pub fn spawn(
-    mut reader: AnalogReader,
-    config: AnalogConfig,
-    engine_sender: Sender<EngineMessage>,
-    device_sender: Sender<DeviceCommand>,
-    snapshot: Arc<AnalogSnapshot>,
-    updates: Receiver<ActuationUpdate>,
-    claimed: ClaimedKeys,
-) {
-    let poll_timeout = Duration::from_millis(config.poll_interval_ms.max(1));
-    let mut actuator = Actuator::from_config(&config);
-    publish_claimed(&actuator, &claimed);
-    snapshot.active.store(true, Ordering::SeqCst);
-
-    thread::Builder::new()
-        .name("tartarust-analog".into())
-        .spawn(move || {
-            tracing::info!(node = %reader.input_path().display(), "analog source running (DRIVER mode)");
-            run_loop(
-                &mut reader,
-                &mut actuator,
-                &engine_sender,
-                poll_timeout,
-                &snapshot,
-                &updates,
-                &claimed,
-            );
-
-            // The daemon keeps running after a hidraw error. In NORMAL mode the grid sends digital
-            // reports again, which a stale set would swallow.
-            if let Ok(mut claimed_codes) = claimed.write() {
-                claimed_codes.clear();
-            }
-            snapshot.active.store(false, Ordering::SeqCst);
-            let _ = device_sender.send(DeviceCommand::Stop);
-        })
-        .expect("spawning analog source thread");
-}
-
-fn run_loop(
-    reader: &mut AnalogReader,
-    actuator: &mut Actuator,
-    engine_sender: &Sender<EngineMessage>,
-    poll_timeout: Duration,
-    snapshot: &AnalogSnapshot,
-    updates: &Receiver<ActuationUpdate>,
-    claimed: &ClaimedKeys,
-) {
-    loop {
-        let mut applied_any = false;
-        while let Ok(update) = updates.try_recv() {
-            let read_at = Instant::now();
-            for (code, value) in actuator.apply_update(update.index, &update.settings) {
-                if engine_sender
-                    .send(EngineMessage::Input {
-                        code,
-                        value,
-                        read_at,
-                    })
-                    .is_err()
-                {
-                    return;
-                }
-            }
-            applied_any = true;
-        }
-        if applied_any {
-            publish_claimed(actuator, claimed);
-        }
-
-        match reader.poll(poll_timeout) {
-            Ok(Some(frame)) => {
-                let read_at = Instant::now();
-                snapshot.store_frame(&frame);
-                for (code, value) in actuator.on_frame(&frame) {
-                    if engine_sender
-                        .send(EngineMessage::Input {
-                            code,
-                            value,
-                            read_at,
-                        })
-                        .is_err()
-                    {
-                        return;
-                    }
-                }
-            }
-            Ok(None) => {}
-            Err(error) => {
-                tracing::error!(?error, "analog read error; source stopping");
-                let read_at = Instant::now();
-                for (code, value) in actuator.release_all() {
-                    let _ = engine_sender.send(EngineMessage::Input {
-                        code,
-                        value,
-                        read_at,
-                    });
-                }
-                let _ = engine_sender.send(EngineMessage::InputLost);
-                return;
-            }
-        }
     }
 }
 
@@ -467,10 +300,7 @@ mod tests {
                 second_action: None,
             },
         );
-        AnalogConfig {
-            poll_interval_ms: 50,
-            keys,
-        }
+        AnalogConfig { keys }
     }
 
     fn dual_step(index: u8, primary_name: &str, second_name: &str) -> AnalogConfig {
@@ -485,10 +315,7 @@ mod tests {
                 second_action: Some(second_name.into()),
             },
         );
-        AnalogConfig {
-            poll_interval_ms: 50,
-            keys,
-        }
+        AnalogConfig { keys }
     }
 
     #[test]
@@ -620,10 +447,7 @@ mod tests {
                 second_action: None,
             },
         );
-        let mut actuator = Actuator::from_config(&AnalogConfig {
-            poll_interval_ms: 50,
-            keys,
-        });
+        let mut actuator = Actuator::from_config(&AnalogConfig { keys });
         let mut pressures = [0u8; ANALOG_KEY_COUNT];
         pressures[3] = 0xFF;
         pressures[7] = 0xFF;
@@ -658,10 +482,7 @@ mod tests {
                 },
             );
         }
-        let mut actuator = Actuator::from_config(&AnalogConfig {
-            poll_interval_ms: 50,
-            keys,
-        });
+        let mut actuator = Actuator::from_config(&AnalogConfig { keys });
 
         let mut pressures = [0u8; ANALOG_KEY_COUNT];
         for (index, _) in INDICES {
@@ -730,10 +551,7 @@ mod tests {
                 second_action: None,
             },
         );
-        let mut actuator = Actuator::from_config(&AnalogConfig {
-            poll_interval_ms: 50,
-            keys,
-        });
+        let mut actuator = Actuator::from_config(&AnalogConfig { keys });
         assert_eq!(
             actuator.on_frame(&frame_at(5, 0x60)),
             vec![(KeyCode::KEY_Q, VALUE_DOWN)]
@@ -757,10 +575,7 @@ mod tests {
                 second_action: Some("KEY_W".into()),
             },
         );
-        let mut actuator = Actuator::from_config(&AnalogConfig {
-            poll_interval_ms: 50,
-            keys,
-        });
+        let mut actuator = Actuator::from_config(&AnalogConfig { keys });
         assert_eq!(actuator.on_frame(&frame_at(5, 0x00)), vec![]);
         assert_eq!(
             actuator.on_frame(&frame_at(5, 0x40)),
@@ -785,10 +600,7 @@ mod tests {
                 second_action: None,
             },
         );
-        let mut actuator = Actuator::from_config(&AnalogConfig {
-            poll_interval_ms: 50,
-            keys,
-        });
+        let mut actuator = Actuator::from_config(&AnalogConfig { keys });
         assert_eq!(
             actuator.on_frame(&frame_at(5, 0xFF)),
             vec![(KeyCode::KEY_Q, VALUE_DOWN)]
@@ -886,16 +698,7 @@ mod tests {
     }
 
     #[test]
-    fn claimed_codes_covers_primary_and_valid_second_action() {
-        let actuator = Actuator::from_config(&dual_step(5, "KEY_Q", "KEY_LEFTSHIFT"));
-        let claimed_codes = actuator.claimed_codes();
-        assert_eq!(claimed_codes.len(), 2);
-        assert!(claimed_codes.contains(&KeyCode::KEY_Q.0));
-        assert!(claimed_codes.contains(&KeyCode::KEY_LEFTSHIFT.0));
-    }
-
-    #[test]
-    fn claimed_codes_excludes_entries_the_actuator_skips() {
+    fn invalid_entries_are_skipped() {
         let mut keys = BTreeMap::new();
         keys.insert(
             "0".to_string(),
@@ -920,77 +723,12 @@ mod tests {
                 second_action: Some("KEY_ALSO_NOPE".into()),
             },
         );
-        let actuator = Actuator::from_config(&AnalogConfig {
-            poll_interval_ms: 50,
-            keys,
-        });
-        let claimed_codes = actuator.claimed_codes();
+        let mut actuator = Actuator::from_config(&AnalogConfig { keys });
+        let pressures = [0xFF; ANALOG_KEY_COUNT];
         assert_eq!(
-            claimed_codes,
-            HashSet::from([KeyCode::KEY_Q.0, KeyCode::KEY_B.0]),
-            "only synthesizable codes may be claimed; got {claimed_codes:?}"
+            actuator.on_frame(&AnalogFrame { pressures }),
+            vec![(KeyCode::KEY_Q, VALUE_DOWN), (KeyCode::KEY_B, VALUE_DOWN)]
         );
-    }
-
-    #[test]
-    fn claimed_codes_follows_apply_update() {
-        let mut actuator = Actuator::from_config(&dual_step(5, "KEY_Q", "KEY_LEFTALT"));
-        assert!(actuator.claimed_codes().contains(&KeyCode::KEY_LEFTALT.0));
-
-        actuator.apply_update(
-            5,
-            &AnalogKey {
-                key_name: "KEY_Q".into(),
-                actuation_point: 0x60,
-                release_point: 0x50,
-                second_actuation_point: Some(0xC0),
-                second_action: Some("KEY_LEFTSHIFT".into()),
-            },
-        );
-        let claimed_codes = actuator.claimed_codes();
-        assert!(
-            !claimed_codes.contains(&KeyCode::KEY_LEFTALT.0),
-            "old second unclaimed"
-        );
-        assert!(
-            claimed_codes.contains(&KeyCode::KEY_LEFTSHIFT.0),
-            "new second claimed"
-        );
-
-        actuator.apply_update(5, &key_settings("KEY_Q", 0x60, 0x50));
-        assert_eq!(actuator.claimed_codes(), HashSet::from([KeyCode::KEY_Q.0]));
-    }
-
-    #[test]
-    fn publish_claimed_excludes_thumb_area_codes() {
-        let actuator = Actuator::from_config(&dual_step(5, "KEY_Q", "KEY_LEFTALT"));
-        let claimed: ClaimedKeys = Arc::new(RwLock::new(HashSet::new()));
-        publish_claimed(&actuator, &claimed);
-        let claimed_codes = claimed.read().unwrap();
-        assert!(
-            claimed_codes.contains(&KeyCode::KEY_Q.0),
-            "ordinary claim must publish"
-        );
-        assert!(
-            !claimed_codes.contains(&KeyCode::KEY_LEFTALT.0),
-            "thumb-area code must never be published (it would kill the \
-             physical thumb button)"
-        );
-    }
-
-    #[test]
-    fn publish_claimed_excludes_arrows_but_keeps_space() {
-        let mut keys = BTreeMap::new();
-        keys.insert("3".to_string(), key_settings("KEY_UP", 0x60, 0x50));
-        keys.insert("19".to_string(), key_settings("KEY_SPACE", 0x60, 0x50));
-        let actuator = Actuator::from_config(&AnalogConfig {
-            poll_interval_ms: 50,
-            keys,
-        });
-        let claimed: ClaimedKeys = Arc::new(RwLock::new(HashSet::new()));
-        publish_claimed(&actuator, &claimed);
-        let claimed_codes = claimed.read().unwrap();
-        assert_eq!(*claimed_codes, HashSet::from([KeyCode::KEY_SPACE.0]));
     }
 
     #[test]
@@ -998,10 +736,7 @@ mod tests {
         let mut keys = BTreeMap::new();
         keys.insert("10".to_string(), key_settings("KEY_A", 0x60, 0x50));
         keys.insert("2".to_string(), key_settings("KEY_LEFTSHIFT", 0x60, 0x50));
-        let mut actuator = Actuator::from_config(&AnalogConfig {
-            poll_interval_ms: 50,
-            keys,
-        });
+        let mut actuator = Actuator::from_config(&AnalogConfig { keys });
         let mut pressures = [0u8; ANALOG_KEY_COUNT];
         pressures[2] = 0xFF;
         pressures[10] = 0xFF;

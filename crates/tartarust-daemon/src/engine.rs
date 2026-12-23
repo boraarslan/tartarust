@@ -10,7 +10,9 @@ use tartarust_ipc::{
     DaemonStatus, DeviceInfo, PROTOCOL_VERSION, ProfileList, ProfileSummary, Request, Response,
 };
 
+use crate::analog_source::ActuationUpdate;
 use crate::device::DeviceCommand;
+use crate::input_thread::ActuationSender;
 use crate::key_delay::KeyDelayHistogram;
 use crate::macros::{MacroEvent, Playback, Progress};
 use crate::state::{AnalogConfig, AnalogKey, Config, InputMode};
@@ -67,7 +69,7 @@ pub struct Engine {
     pub key_delays: KeyDelayHistogram,
 
     analog_snapshot: Option<std::sync::Arc<crate::analog_source::AnalogSnapshot>>,
-    actuation_sender: Option<std::sync::mpsc::Sender<crate::analog_source::ActuationUpdate>>,
+    actuation_sender: Option<ActuationSender>,
 }
 
 impl Engine {
@@ -112,7 +114,7 @@ impl Engine {
     pub fn set_analog_ipc(
         &mut self,
         snapshot: std::sync::Arc<crate::analog_source::AnalogSnapshot>,
-        actuation_sender: std::sync::mpsc::Sender<crate::analog_source::ActuationUpdate>,
+        actuation_sender: ActuationSender,
     ) {
         self.analog_snapshot = Some(snapshot);
         self.actuation_sender = Some(actuation_sender);
@@ -632,7 +634,7 @@ impl Engine {
         // The analog source releases any key this edit orphans, so the engine
         // emits nothing.
         if let Some(actuation_sender) = &self.actuation_sender {
-            let _ = actuation_sender.send(crate::analog_source::ActuationUpdate {
+            actuation_sender.send(ActuationUpdate {
                 index: index as usize,
                 settings: new_key,
             });
@@ -653,7 +655,7 @@ impl Engine {
         if let Some(actuation_sender) = &self.actuation_sender {
             for (index_text, analog_key) in &self.analog.keys {
                 if let Ok(index) = index_text.parse::<usize>() {
-                    let _ = actuation_sender.send(crate::analog_source::ActuationUpdate {
+                    actuation_sender.send(ActuationUpdate {
                         index,
                         settings: analog_key.clone(),
                     });
@@ -1997,7 +1999,6 @@ mod tests {
     #[test]
     fn snapshot_preserves_input_mode_and_analog_through_mutation() {
         let mut analog = AnalogConfig {
-            poll_interval_ms: 25,
             keys: BTreeMap::new(),
         };
         analog.keys.insert(
@@ -2036,7 +2037,6 @@ mod tests {
 
     fn analog_engine() -> Engine {
         let mut analog = AnalogConfig {
-            poll_interval_ms: 50,
             keys: BTreeMap::new(),
         };
         analog.keys.insert(
@@ -2165,7 +2165,6 @@ mod tests {
     #[test]
     fn get_analog_state_skips_out_of_range_indices() {
         let mut analog = AnalogConfig {
-            poll_interval_ms: 50,
             keys: BTreeMap::new(),
         };
         for (index, key_name) in [("5", "KEY_Q"), ("99", "KEY_X")] {
@@ -2202,7 +2201,7 @@ mod tests {
         use crate::analog_source::AnalogSnapshot;
         let mut engine = analog_engine();
         let snapshot = AnalogSnapshot::new();
-        let (update_sender, _update_receiver) = std::sync::mpsc::channel();
+        let (update_sender, _update_receiver) = crate::input_thread::actuation_channel().unwrap();
         engine.set_analog_ipc(snapshot.clone(), update_sender);
 
         let (response, _) = engine.apply(Request::GetAnalogState, "t");
@@ -2230,7 +2229,7 @@ mod tests {
         use crate::analog_source::AnalogSnapshot;
         let mut engine = analog_engine();
         let snapshot = AnalogSnapshot::new();
-        let (update_sender, update_receiver) = std::sync::mpsc::channel();
+        let (update_sender, update_receiver) = crate::input_thread::actuation_channel().unwrap();
         engine.set_analog_ipc(snapshot, update_sender);
 
         let (response, _) = engine.apply(
@@ -2245,6 +2244,7 @@ mod tests {
         );
         assert_eq!(response, Response::Ack);
         let update = update_receiver
+            .updates
             .try_recv()
             .expect("an ActuationUpdate was sent");
         assert_eq!(update.index, 5);

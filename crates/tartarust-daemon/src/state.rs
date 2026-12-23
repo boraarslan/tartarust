@@ -71,19 +71,11 @@ pub fn default_analog_keys() -> BTreeMap<String, AnalogKey> {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnalogConfig {
-    /// The device only sends frames while pressure changes, so this bounds how
-    /// long shutdown can take.
-    #[serde(default = "default_poll_interval_ms")]
-    pub poll_interval_ms: u64,
     /// Keyed by analog byte index as a string, since TOML table keys are strings.
     /// Missing indices are filled from the built-in map, because an unmapped grid
     /// key is dead in DRIVER mode.
     #[serde(default = "default_analog_keys")]
     pub keys: BTreeMap<String, AnalogKey>,
-}
-
-fn default_poll_interval_ms() -> u64 {
-    50
 }
 
 impl AnalogConfig {
@@ -97,7 +89,6 @@ impl AnalogConfig {
 impl Default for AnalogConfig {
     fn default() -> Self {
         AnalogConfig {
-            poll_interval_ms: default_poll_interval_ms(),
             keys: default_analog_keys(),
         }
     }
@@ -456,7 +447,6 @@ mod tests {
         assert_eq!(config.analog.keys.len(), 20);
         assert_eq!(config.analog.keys["0"].key_name, "KEY_1");
         assert_eq!(config.analog.keys["19"].key_name, "KEY_SPACE");
-        assert_eq!(config.analog.poll_interval_ms, 50);
     }
 
     #[test]
@@ -488,7 +478,7 @@ mod tests {
             input_mode = "analog"
 
             [analog]
-            poll_interval_ms = 20
+            removed_setting = 20
 
             [analog.keys.5]
             key = "KEY_Q"
@@ -507,7 +497,6 @@ mod tests {
         "#;
         let config = Config::from_toml(toml_text).expect("analog config must parse");
         assert_eq!(config.input_mode, InputMode::Analog);
-        assert_eq!(config.analog.poll_interval_ms, 20);
         assert_eq!(config.analog.keys.len(), 20);
 
         let q_key = &config.analog.keys["5"];
@@ -590,7 +579,6 @@ mod tests {
     fn analog_config_roundtrips_through_toml() {
         let mut config = Config::default_single();
         config.input_mode = InputMode::Analog;
-        config.analog.poll_interval_ms = 33;
         config.analog.keys.insert(
             "7".to_string(),
             AnalogKey {

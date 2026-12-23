@@ -34,6 +34,8 @@ pub enum EngineMessage {
     /// Sent when an input source dies, so keys held at unplug do not stay stuck
     /// on the virtual device.
     InputLost,
+    /// The system is back from sleep, and every key counts as released.
+    Resumed,
     SaveFinished {
         /// The config that is now on disk, or why it is not.
         outcome: Result<Box<Config>, String>,

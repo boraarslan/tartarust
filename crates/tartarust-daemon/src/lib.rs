@@ -6,6 +6,7 @@ pub mod cli;
 pub mod device;
 pub mod engine;
 pub mod input;
+pub mod input_thread;
 pub mod ipc_server;
 pub mod key_delay;
 pub mod macros;

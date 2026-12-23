@@ -1,0 +1,686 @@
+//! One thread reads everything the keypad sends, so it alone decides which keys are held.
+//!
+//! The keypad sends the thumb keys on one interface and the grid on another. In DRIVER mode the grid
+//! sends only pressure reports, not even the space key arrives as a normal key (recorded with firmware
+//! v1.02). A normal grid key therefore proves that the keypad has left DRIVER mode.
+
+use std::collections::HashSet;
+use std::io;
+use std::os::fd::{AsFd, BorrowedFd};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, atomic::Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use evdev::{EventSummary, InputEvent, KeyCode, SynchronizationCode};
+use nix::errno::Errno;
+use nix::poll::{PollFd, PollFlags, PollTimeout};
+use nix::sys::eventfd::{EfdFlags, EventFd};
+use nix::sys::time::TimeSpec;
+use nix::sys::timerfd::{ClockId, Expiration, TimerFd, TimerFlags, TimerSetTimeFlags};
+
+use tartarust_hid::{AnalogReader, InputReport};
+use tartarust_protocol::device::DeviceMode;
+
+use crate::analog_source::{ActuationUpdate, Actuator, AnalogSnapshot};
+use crate::device::DeviceCommand;
+use crate::input::{DeviceNode, NKRO_INTERFACE};
+use crate::ipc_server::EngineMessage;
+
+/// The kernel keeps this many unread pressure reports and drops the newer ones.
+const FULL_REPORT_QUEUE: usize = 63;
+/// Reports follow each other within 1 ms while a key moves.
+const LOST_REPORT_DELAY: Duration = Duration::from_millis(50);
+
+/// The timer has to lie in the future, but only its cancellation matters.
+const YEAR_2242_SECONDS: i64 = 1 << 33;
+
+pub struct ActuationSender {
+    updates: Sender<ActuationUpdate>,
+    wake: Arc<EventFd>,
+}
+
+pub struct ActuationReceiver {
+    pub updates: Receiver<ActuationUpdate>,
+    wake: Arc<EventFd>,
+}
+
+pub fn actuation_channel() -> io::Result<(ActuationSender, ActuationReceiver)> {
+    let wake = Arc::new(EventFd::from_flags(
+        EfdFlags::EFD_CLOEXEC | EfdFlags::EFD_NONBLOCK,
+    )?);
+    let (sender, receiver) = mpsc::channel();
+    Ok((
+        ActuationSender {
+            updates: sender,
+            wake: wake.clone(),
+        },
+        ActuationReceiver {
+            updates: receiver,
+            wake,
+        },
+    ))
+}
+
+impl ActuationSender {
+    pub fn send(&self, update: ActuationUpdate) {
+        let _ = self.updates.send(update);
+        let _ = self.wake.write(1);
+    }
+}
+
+/// The grid in analog mode.
+pub struct PressureInput {
+    pub reader: AnalogReader,
+    pub actuator: Actuator,
+    pub snapshot: Arc<AnalogSnapshot>,
+    pub updates: ActuationReceiver,
+}
+
+pub struct KeypadInput {
+    pub nodes: Vec<DeviceNode>,
+    pub pressure: Option<PressureInput>,
+    /// [`crate::input::grab`] outside of tests.
+    pub grab: fn(&mut DeviceNode) -> Result<()>,
+}
+
+/// The receiver gets one message: the nodes are grabbed, or the thread waits for a held key first, or
+/// they cannot be grabbed. The thread ends when a node fails, and then stops the device thread too.
+pub fn spawn(
+    input: KeypadInput,
+    engine_sender: Sender<EngineMessage>,
+    device_sender: Sender<DeviceCommand>,
+) -> Receiver<Result<()>> {
+    let (started_sender, started) = mpsc::channel();
+    thread::Builder::new()
+        .name("tartarust-input".into())
+        .spawn(move || {
+            let snapshot = input
+                .pressure
+                .as_ref()
+                .map(|pressure| pressure.snapshot.clone());
+            let outcome = InputLoop::new(input, engine_sender.clone(), device_sender.clone())
+                .and_then(|mut input_loop| {
+                    input_loop.grab_when_released(&started_sender)?;
+                    let _ = started_sender.send(Ok(()));
+                    input_loop.run()
+                });
+
+            // The grabs have ended with the loop.
+            if let Some(snapshot) = snapshot {
+                snapshot.active.store(false, Ordering::SeqCst);
+            }
+            let _ = engine_sender.send(EngineMessage::InputLost);
+            let _ = device_sender.send(DeviceCommand::Stop);
+            if let Err(error) = outcome {
+                tracing::error!("lost the keypad's input: {error:#}");
+                let _ = started_sender.send(Err(error));
+            }
+        })
+        .expect("spawning input thread");
+    started
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Source {
+    Node(usize),
+    Resume,
+    Pressure,
+    Actuation,
+}
+
+struct InputLoop {
+    nodes: Vec<DeviceNode>,
+    /// The keys that were sent to the engine as pressed, per node.
+    held_keys: Vec<HashSet<KeyCode>>,
+    pressure: Option<PressureInput>,
+    grab: fn(&mut DeviceNode) -> Result<()>,
+    driver_mode: DriverModeWatch,
+    /// Set after a full queue, whose lost reports may contain a release.
+    pressure_doubt: Option<Instant>,
+    resume_timer: TimerFd,
+    engine_sender: Sender<EngineMessage>,
+    device_sender: Sender<DeviceCommand>,
+}
+
+impl InputLoop {
+    fn new(
+        input: KeypadInput,
+        engine_sender: Sender<EngineMessage>,
+        device_sender: Sender<DeviceCommand>,
+    ) -> Result<Self> {
+        // The kernel cancels such a timer when the clock jumps, which it does on every resume.
+        let resume_timer = TimerFd::new(
+            ClockId::CLOCK_REALTIME,
+            TimerFlags::TFD_CLOEXEC | TimerFlags::TFD_NONBLOCK,
+        )
+        .context("creating the resume timer")?;
+        resume_timer
+            .set(
+                Expiration::OneShot(TimeSpec::new(YEAR_2242_SECONDS, 0)),
+                TimerSetTimeFlags::TFD_TIMER_ABSTIME | TimerSetTimeFlags::TFD_TIMER_CANCEL_ON_SET,
+            )
+            .context("setting the resume timer")?;
+
+        Ok(InputLoop {
+            held_keys: vec![HashSet::new(); input.nodes.len()],
+            nodes: input.nodes,
+            pressure: input.pressure,
+            grab: input.grab,
+            driver_mode: DriverModeWatch::default(),
+            pressure_doubt: None,
+            resume_timer,
+            engine_sender,
+            device_sender,
+        })
+    }
+
+    /// After a grab the desktop gets no more events, so a key that is down at that moment would stay
+    /// down there.
+    fn grab_when_released(&mut self, started_sender: &Sender<Result<()>>) -> Result<()> {
+        let nodes: Vec<Source> = (0..self.nodes.len()).map(Source::Node).collect();
+        while !self.try_grab()? {
+            tracing::info!("a key is held; the keypad is taken over once it is released");
+            let _ = started_sender.send(Ok(()));
+            self.wait(&nodes, PollTimeout::NONE)?;
+            self.discard_events(&nodes)?;
+        }
+        // The desktop has already got these.
+        self.discard_events(&nodes)?;
+
+        if let Some(pressure) = &self.pressure {
+            pressure.snapshot.active.store(true, Ordering::SeqCst);
+            let _ = self
+                .device_sender
+                .send(DeviceCommand::SetMode(DeviceMode::Driver));
+        }
+        Ok(())
+    }
+
+    fn try_grab(&mut self) -> Result<bool> {
+        if self.is_any_key_down()? {
+            return Ok(false);
+        }
+        for node in &mut self.nodes {
+            (self.grab)(node)?;
+        }
+        if !self.is_any_key_down()? {
+            return Ok(true);
+        }
+
+        for node in &mut self.nodes {
+            node.device.ungrab()?;
+        }
+        Ok(false)
+    }
+
+    fn is_any_key_down(&self) -> io::Result<bool> {
+        for node in &self.nodes {
+            if node.device.get_key_state()?.iter().next().is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn discard_events(&mut self, nodes: &[Source]) -> Result<()> {
+        loop {
+            let ready = self.wait(nodes, PollTimeout::ZERO)?;
+            if ready.is_empty() {
+                return Ok(());
+            }
+            for source in ready {
+                if let Source::Node(index) = source {
+                    self.nodes[index].device.fetch_events()?.for_each(drop);
+                }
+            }
+        }
+    }
+
+    /// Returns only with an error.
+    fn run(&mut self) -> Result<()> {
+        loop {
+            let mut sources = vec![Source::Resume];
+            sources.extend((0..self.nodes.len()).map(Source::Node));
+            if self.pressure.is_some() {
+                sources.extend([Source::Pressure, Source::Actuation]);
+            }
+            let timeout = match self.pressure_doubt {
+                Some(since) => {
+                    PollTimeout::try_from(LOST_REPORT_DELAY.saturating_sub(since.elapsed()))
+                        .expect("a short time")
+                }
+                None => PollTimeout::NONE,
+            };
+
+            let ready = self.wait(&sources, timeout)?;
+            let read_at = Instant::now();
+            for source in ready {
+                match source {
+                    Source::Resume => self.on_resume(read_at),
+                    Source::Node(index) => self.read_node(index, read_at)?,
+                    Source::Pressure => self.read_pressure(read_at)?,
+                    Source::Actuation => self.update_actuation(read_at),
+                }
+            }
+            if self
+                .pressure_doubt
+                .is_some_and(|since| since.elapsed() >= LOST_REPORT_DELAY)
+            {
+                self.release_pressure_keys(read_at);
+            }
+        }
+    }
+
+    /// Returns the sources that have something to read, or have failed, which reading them shows.
+    fn wait(&self, sources: &[Source], timeout: PollTimeout) -> io::Result<Vec<Source>> {
+        let mut descriptors: Vec<PollFd> = sources
+            .iter()
+            .map(|source| PollFd::new(self.descriptor(*source), PollFlags::POLLIN))
+            .collect();
+        match nix::poll::poll(&mut descriptors, timeout) {
+            Ok(_) => {}
+            Err(Errno::EINTR) => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+        }
+
+        Ok(sources
+            .iter()
+            .zip(&descriptors)
+            .filter(|(_, descriptor)| descriptor.any() != Some(false))
+            .map(|(source, _)| *source)
+            .collect())
+    }
+
+    fn descriptor(&self, source: Source) -> BorrowedFd<'_> {
+        let pressure = || self.pressure.as_ref().expect("polled in analog mode only");
+        match source {
+            Source::Node(index) => self.nodes[index].device.as_fd(),
+            Source::Resume => self.resume_timer.as_fd(),
+            Source::Pressure => pressure().reader.as_fd(),
+            Source::Actuation => pressure().updates.wake.as_fd(),
+        }
+    }
+
+    fn read_node(&mut self, index: usize, read_at: Instant) -> Result<()> {
+        let node = &mut self.nodes[index];
+        let events: Vec<InputEvent> = node
+            .device
+            .fetch_events()
+            .with_context(|| format!("reading {}", node.path.display()))?
+            .collect();
+
+        for event in events {
+            match event.destructure() {
+                EventSummary::Key(_, code, value) => self.on_node_key(index, code, value, read_at),
+                EventSummary::Synchronization(_, SynchronizationCode::SYN_DROPPED, _) => {
+                    // Asking for the state also removes the key events that still wait, so the rest
+                    // of this batch is older than the answer.
+                    let down: HashSet<KeyCode> =
+                        self.nodes[index].device.get_key_state()?.iter().collect();
+                    let held = self.held_keys[index].clone();
+                    for code in held.difference(&down) {
+                        self.on_node_key(index, *code, 0, read_at);
+                    }
+                    for code in down.difference(&held) {
+                        self.on_node_key(index, *code, 1, read_at);
+                    }
+                    break;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// `value` is 1 for a press, 0 for a release and 2 for a repeat.
+    fn on_node_key(&mut self, index: usize, code: KeyCode, value: i32, read_at: Instant) {
+        if self.pressure.is_some() && self.nodes[index].interface == Some(NKRO_INTERFACE) {
+            if value == 1 {
+                self.on_driver_mode_lost(read_at);
+            }
+            return;
+        }
+
+        let held = &mut self.held_keys[index];
+        let is_wanted = match value {
+            1 => held.insert(code),
+            0 => held.remove(&code),
+            _ => held.contains(&code),
+        };
+        if is_wanted {
+            send_keys(&self.engine_sender, [(code, value)], read_at);
+        }
+    }
+
+    fn on_driver_mode_lost(&mut self, now: Instant) {
+        let mode = match self.driver_mode.on_loss(now) {
+            LossReaction::Wait => return,
+            LossReaction::Correct => {
+                tracing::warn!("the keypad has left DRIVER mode; switching it back");
+                self.release_pressure_keys(now);
+                DeviceMode::Driver
+            }
+            LossReaction::GiveUp => {
+                tracing::error!(
+                    "the keypad keeps leaving DRIVER mode; its grid now works without pressure"
+                );
+                self.release_pressure_keys(now);
+                if let Some(pressure) = self.pressure.take() {
+                    pressure.snapshot.active.store(false, Ordering::SeqCst);
+                }
+                DeviceMode::Normal
+            }
+        };
+        let _ = self.device_sender.send(DeviceCommand::SetMode(mode));
+    }
+
+    fn read_pressure(&mut self, read_at: Instant) -> Result<()> {
+        // A lost mode, noticed in the same round, may have ended it.
+        let Some(pressure) = &mut self.pressure else {
+            return Ok(());
+        };
+
+        let mut report_count = 0;
+        while let Some(report) = pressure.reader.next_report()? {
+            report_count += 1;
+            if let InputReport::Pressure(frame) = report {
+                pressure.snapshot.store_frame(&frame);
+                send_keys(
+                    &self.engine_sender,
+                    pressure.actuator.on_frame(&frame),
+                    read_at,
+                );
+            }
+        }
+        // Any later report carries the state of all keys and ends the doubt.
+        self.pressure_doubt = (report_count >= FULL_REPORT_QUEUE).then_some(read_at);
+        Ok(())
+    }
+
+    fn update_actuation(&mut self, read_at: Instant) {
+        let Some(pressure) = &mut self.pressure else {
+            return;
+        };
+        let _ = pressure.updates.wake.read();
+        for update in pressure.updates.updates.try_iter() {
+            let releases = pressure
+                .actuator
+                .apply_update(update.index, &update.settings);
+            send_keys(&self.engine_sender, releases, read_at);
+        }
+    }
+
+    fn release_pressure_keys(&mut self, read_at: Instant) {
+        self.pressure_doubt = None;
+        if let Some(pressure) = &mut self.pressure {
+            send_keys(
+                &self.engine_sender,
+                pressure.actuator.release_all(),
+                read_at,
+            );
+        }
+    }
+
+    /// While the system sleeps, the kernel releases every key on every device, the virtual keyboard
+    /// included, and a real release is not reported afterwards. Setting the clock ends up here too and
+    /// costs a held key one release.
+    fn on_resume(&mut self, read_at: Instant) {
+        // Fails with ECANCELED, which arms the timer for the next time.
+        let _ = self.resume_timer.wait();
+        tracing::info!("back from sleep; checking the keypad");
+
+        for held in &mut self.held_keys {
+            let releases = held.drain().map(|code| (code, 0));
+            send_keys(&self.engine_sender, releases, read_at);
+        }
+        if self.pressure.is_some() {
+            self.release_pressure_keys(read_at);
+            let _ = self
+                .device_sender
+                .send(DeviceCommand::SetMode(DeviceMode::Driver));
+        }
+        let _ = self.engine_sender.send(EngineMessage::Resumed);
+    }
+}
+
+fn send_keys(
+    engine_sender: &Sender<EngineMessage>,
+    keys: impl IntoIterator<Item = (KeyCode, i32)>,
+    read_at: Instant,
+) {
+    for (code, value) in keys {
+        let _ = engine_sender.send(EngineMessage::Input {
+            code,
+            value,
+            read_at,
+        });
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum LossReaction {
+    Wait,
+    Correct,
+    GiveUp,
+}
+
+/// Limits the corrections, because another program may want the other mode just as much.
+#[derive(Default)]
+struct DriverModeWatch {
+    corrections: Vec<Instant>,
+}
+
+impl DriverModeWatch {
+    const LIMIT: usize = 3;
+    const WINDOW: Duration = Duration::from_secs(60);
+    /// A correction takes about 50 ms, and longer behind lighting commands. Keys pressed until then do
+    /// not count as another loss.
+    const CORRECTION_TIME: Duration = Duration::from_secs(1);
+
+    fn on_loss(&mut self, now: Instant) -> LossReaction {
+        self.corrections
+            .retain(|correction| now.duration_since(*correction) < Self::WINDOW);
+        if let Some(last) = self.corrections.last()
+            && now.duration_since(*last) < Self::CORRECTION_TIME
+        {
+            return LossReaction::Wait;
+        }
+        if self.corrections.len() == Self::LIMIT {
+            return LossReaction::GiveUp;
+        }
+
+        self.corrections.push(now);
+        LossReaction::Correct
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use evdev::uinput::VirtualDevice;
+    use evdev::{AttributeSet, KeyEvent};
+    use tartarust_hid::fake::FakePressure;
+
+    use crate::state::AnalogConfig;
+
+    struct Harness {
+        input_loop: InputLoop,
+        engine_receiver: Receiver<EngineMessage>,
+        device_receiver: Receiver<DeviceCommand>,
+    }
+
+    impl Harness {
+        fn new(nodes: Vec<DeviceNode>, reader: Option<AnalogReader>) -> Self {
+            let input = KeypadInput {
+                nodes,
+                pressure: reader.map(|reader| PressureInput {
+                    reader,
+                    actuator: Actuator::from_config(&AnalogConfig::default()),
+                    snapshot: AnalogSnapshot::new(),
+                    updates: actuation_channel().unwrap().1,
+                }),
+                grab: |_| Ok(()),
+            };
+            let (engine_sender, engine_receiver) = mpsc::channel();
+            let (device_sender, device_receiver) = mpsc::channel();
+            Harness {
+                input_loop: InputLoop::new(input, engine_sender, device_sender).unwrap(),
+                engine_receiver,
+                device_receiver,
+            }
+        }
+
+        fn sent_keys(&self) -> Vec<(KeyCode, i32)> {
+            self.engine_receiver
+                .try_iter()
+                .filter_map(|message| match message {
+                    EngineMessage::Input { code, value, .. } => Some((code, value)),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn sent_commands(&self) -> Vec<DeviceCommand> {
+            self.device_receiver.try_iter().collect()
+        }
+    }
+
+    #[test]
+    fn a_resume_releases_held_keys_and_checks_the_mode() {
+        let (mut pressure, reader) = FakePressure::pair();
+        let mut harness = Harness::new(Vec::new(), Some(reader));
+        pressure.send(0, 0xFF);
+        harness.input_loop.read_pressure(Instant::now()).unwrap();
+        assert_eq!(harness.sent_keys(), [(KeyCode::KEY_1, 1)]);
+
+        harness.input_loop.on_resume(Instant::now());
+        assert_eq!(
+            harness.sent_commands(),
+            [DeviceCommand::SetMode(DeviceMode::Driver)]
+        );
+        assert_eq!(harness.sent_keys(), [(KeyCode::KEY_1, 0)]);
+
+        pressure.send(0, 0xFF);
+        harness.input_loop.read_pressure(Instant::now()).unwrap();
+        assert_eq!(harness.sent_keys(), [(KeyCode::KEY_1, 1)]);
+    }
+
+    #[test]
+    fn corrections_of_the_mode_are_limited() {
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let mut watch = DriverModeWatch::default();
+        assert_eq!(watch.on_loss(start), LossReaction::Correct);
+        assert_eq!(
+            watch.on_loss(start + Duration::from_millis(40)),
+            LossReaction::Wait,
+            "the correction is still running"
+        );
+        assert_eq!(watch.on_loss(at(5)), LossReaction::Correct);
+        assert_eq!(watch.on_loss(at(61)), LossReaction::Correct);
+        assert_eq!(watch.on_loss(at(63)), LossReaction::Correct);
+        assert_eq!(watch.on_loss(at(64)), LossReaction::GiveUp);
+    }
+
+    #[test]
+    fn giving_up_ends_analog_mode() {
+        let (mut pressure, reader) = FakePressure::pair();
+        let mut harness = Harness::new(Vec::new(), Some(reader));
+        let snapshot = harness
+            .input_loop
+            .pressure
+            .as_ref()
+            .unwrap()
+            .snapshot
+            .clone();
+        snapshot.active.store(true, Ordering::SeqCst);
+        pressure.send(0, 0xFF);
+        harness.input_loop.read_pressure(Instant::now()).unwrap();
+
+        let start = Instant::now();
+        for seconds in 0..4 {
+            harness
+                .input_loop
+                .on_driver_mode_lost(start + Duration::from_secs(2 * seconds));
+        }
+        assert_eq!(
+            harness.sent_commands(),
+            [
+                DeviceMode::Driver,
+                DeviceMode::Driver,
+                DeviceMode::Driver,
+                DeviceMode::Normal
+            ]
+            .map(DeviceCommand::SetMode)
+        );
+        assert_eq!(
+            harness.sent_keys(),
+            [(KeyCode::KEY_1, 1), (KeyCode::KEY_1, 0)]
+        );
+        assert!(!snapshot.is_active());
+        assert!(harness.input_loop.pressure.is_none());
+    }
+
+    #[test]
+    fn events_dropped_by_the_kernel_leave_no_key_down() {
+        let keys: AttributeSet<KeyCode> = [KeyCode::KEY_A, KeyCode::KEY_B].into_iter().collect();
+        let built = VirtualDevice::builder()
+            .and_then(|builder| builder.name("tartarust-test-overflow").with_keys(&keys))
+            .and_then(|builder| builder.build());
+        let mut keyboard = match built {
+            Ok(keyboard) => keyboard,
+            Err(error) => {
+                assert!(
+                    std::env::var_os("TARTARUST_REQUIRE_UINPUT").is_none(),
+                    "/dev/uinput cannot be used: {error}"
+                );
+                eprintln!("SKIPPED: /dev/uinput cannot be used here: {error}");
+                return;
+            }
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut node = loop {
+            // The node appears after a moment and belongs to root until udev has seen it.
+            let path = keyboard
+                .enumerate_dev_nodes_blocking()
+                .ok()
+                .and_then(|mut paths| paths.next()?.ok());
+            match path.map(crate::input::open_node) {
+                Some(Ok(node)) => break node,
+                _ => assert!(
+                    Instant::now() < deadline,
+                    "the virtual keyboard never appeared"
+                ),
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
+        node.device.grab().unwrap();
+
+        let mut harness = Harness::new(vec![node], None);
+        keyboard.emit(&[*KeyEvent::new(KeyCode::KEY_A, 1)]).unwrap();
+        harness.input_loop.read_node(0, Instant::now()).unwrap();
+        assert_eq!(harness.sent_keys(), [(KeyCode::KEY_A, 1)]);
+
+        // The kernel keeps 64 events, so the release of KEY_A is gone when they are read.
+        keyboard.emit(&[*KeyEvent::new(KeyCode::KEY_A, 0)]).unwrap();
+        for _ in 0..200 {
+            for value in [1, 0] {
+                keyboard
+                    .emit(&[*KeyEvent::new(KeyCode::KEY_B, value)])
+                    .unwrap();
+            }
+        }
+        while !harness
+            .input_loop
+            .wait(&[Source::Node(0)], PollTimeout::ZERO)
+            .unwrap()
+            .is_empty()
+        {
+            harness.input_loop.read_node(0, Instant::now()).unwrap();
+        }
+        assert!(harness.sent_keys().contains(&(KeyCode::KEY_A, 0)));
+        assert!(harness.input_loop.held_keys[0].is_empty());
+    }
+}

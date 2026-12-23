@@ -19,6 +19,7 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 tokio = { workspace = true }
 evdev = "0.13.2"
+nix = { version = "0.31.3", features = ["event", "poll", "time"] }
 clap = { version = "4", features = ["derive"] }
 toml = "0.8"
 # Not the default `tokio` feature: cargo would also turn it on for the UI's zbus, which

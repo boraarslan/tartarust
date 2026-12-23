@@ -2,12 +2,19 @@
 //! the code under test and keeps another to steer and inspect it.
 
 use std::collections::VecDeque;
+use std::fs::File;
+use std::io::Write;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
 use nix::errno::Errno;
+use nix::sys::socket::{AddressFamily, SockFlag, SockType, socketpair};
 use tartarust_protocol::device::{self, DeviceMode};
-use tartarust_protocol::{REPORT_SIZE, RazerReport, Status};
+use tartarust_protocol::{
+    ANALOG_FRAME_LENGTH, ANALOG_KEY_COUNT, ANALOG_REPORT_ID, REPORT_SIZE, RazerReport, Status,
+};
+
+use crate::analog::AnalogReader;
 
 use crate::error::HidError;
 use crate::transport::ControlNode;
@@ -35,6 +42,38 @@ pub enum Fault {
     CutOff,
     /// The command does not reach the device.
     Stall,
+}
+
+/// Sends pressure reports to the reader that came with it. Dropping it is like an unplug.
+pub struct FakePressure {
+    output: File,
+}
+
+impl FakePressure {
+    /// A socket pair, because like hidraw it keeps the reports apart.
+    pub fn pair() -> (Self, AnalogReader) {
+        let (output, input) = socketpair(
+            AddressFamily::Unix,
+            SockType::SeqPacket,
+            None,
+            SockFlag::SOCK_CLOEXEC | SockFlag::SOCK_NONBLOCK,
+        )
+        .expect("socket pair");
+        let reader = AnalogReader::over(input.into(), "fake pressure".into());
+        (
+            FakePressure {
+                output: output.into(),
+            },
+            reader,
+        )
+    }
+
+    pub fn send(&mut self, index: usize, pressure: u8) {
+        let mut report = [0; ANALOG_FRAME_LENGTH];
+        report[0] = ANALOG_REPORT_ID;
+        report[1..][..ANALOG_KEY_COUNT][index] = pressure;
+        self.output.write_all(&report).expect("the reader is open");
+    }
 }
 
 #[derive(Clone)]

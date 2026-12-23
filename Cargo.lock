@@ -3734,6 +3734,7 @@ dependencies = [
  "cfg-if",
  "cfg_aliases",
  "libc",
+ "memoffset",
 ]
 
 [[package]]
@@ -6011,6 +6012,7 @@ dependencies = [
  "clap",
  "evdev",
  "ksni",
+ "nix 0.31.3",
  "serde",
  "serde_json",
  "tartarust-hid",

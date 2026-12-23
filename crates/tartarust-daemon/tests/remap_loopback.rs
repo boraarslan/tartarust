@@ -1,20 +1,16 @@
-//! Keys travel from one uinput device through the reader, the engine and the output
-//! thread to another. Needs a writable `/dev/uinput`.
+//! Keys travel from one uinput device through the input thread and the engine to another.
+//! Needs a writable `/dev/uinput`.
 
 mod support;
 
-use std::collections::HashSet;
-use std::sync::{Arc, RwLock};
-
 use evdev::KeyCode;
 
-use tartarust_daemon::pipeline;
 use tartarust_daemon::state::Config;
 use tartarust_ipc::model::{BindAction, Macro, MacroStep, Profile, ThumbAxisMode};
 
 use support::{
-    Loopback, build_keyboard, grabbed_node, no_claimed_keys, node_path, open_with_retry, press,
-    release, tap, uinput_available,
+    Loopback, build_keyboard, node_path, open_with_retry, press, release, source_node, tap,
+    uinput_available,
 };
 
 fn key(name: &str) -> BindAction {
@@ -77,7 +73,7 @@ fn keys_hypershift_and_macros_are_remapped() {
         return;
     }
     let mut loopback = Loopback::start(remapping_config());
-    let mut keyboard = loopback.attach_keyboard(&no_claimed_keys());
+    let mut keyboard = loopback.attach_keyboard();
 
     tap(&mut keyboard, KeyCode::KEY_A);
     loopback.expect_keys(&[(KeyCode::KEY_B, 1), (KeyCode::KEY_B, 0)], "KEY_A types B");
@@ -122,7 +118,7 @@ fn a_click_in_a_macro_arrives_as_two_frames() {
         },
     );
     let mut loopback = Loopback::start(config);
-    let mut keyboard = loopback.attach_keyboard(&no_claimed_keys());
+    let mut keyboard = loopback.attach_keyboard();
 
     tap(&mut keyboard, KeyCode::KEY_A);
     loopback.expect_frames(&[vec![(KeyCode::BTN_LEFT, 1)], vec![(KeyCode::BTN_LEFT, 0)]]);
@@ -140,12 +136,12 @@ fn losing_a_node_releases_its_held_keys() {
     let mut loopback = Loopback::start(remapping_config());
     let mut keyboard = build_keyboard("tartarust-test-source");
     let path = node_path(&mut keyboard);
-    let node = grabbed_node(&path);
+    let node = source_node(&path, None);
     // The duplicate shares the reader's evdev client, so revoking it revokes the reader.
     let duplicate_descriptor = unsafe { BorrowedFd::borrow_raw(node.device.as_raw_fd()) }
         .try_clone_to_owned()
         .expect("duplicate the source descriptor");
-    pipeline::spawn_reader(node, loopback.engine_sender.clone(), no_claimed_keys());
+    loopback.attach(vec![node], None);
 
     press(&mut keyboard, KeyCode::KEY_A);
     loopback.expect_keys(&[(KeyCode::KEY_B, 1)], "KEY_A holds B");
@@ -193,7 +189,7 @@ fn eight_keys_can_be_held_at_once() {
         return;
     }
     let mut loopback = Loopback::start(Config::default_single());
-    let mut keyboard = loopback.attach_keyboard(&no_claimed_keys());
+    let mut keyboard = loopback.attach_keyboard();
 
     for code in NUMBER_KEYS {
         press(&mut keyboard, code);
@@ -206,42 +202,6 @@ fn eight_keys_can_be_held_at_once() {
 }
 
 #[test]
-fn claimed_keys_are_dropped_for_the_whole_hold() {
-    if !uinput_available() {
-        return;
-    }
-    let mut loopback = Loopback::start(remapping_config());
-    let claimed_keys = Arc::new(RwLock::new(HashSet::from([KeyCode::KEY_A.0])));
-    let mut keyboard = loopback.attach_keyboard(&claimed_keys);
-
-    tap(&mut keyboard, KeyCode::KEY_A);
-    tap(&mut keyboard, KeyCode::KEY_B);
-    loopback.expect_keys(&TYPED_HI, "a claimed key does nothing, another one works");
-
-    claimed_keys.write().unwrap().clear();
-    press(&mut keyboard, KeyCode::KEY_A);
-    loopback.expect_keys(&[(KeyCode::KEY_B, 1)], "a freed key works again");
-    claimed_keys.write().unwrap().insert(KeyCode::KEY_A.0);
-    release(&mut keyboard, KeyCode::KEY_A);
-    loopback.expect_keys(
-        &[(KeyCode::KEY_B, 0)],
-        "a key claimed while it is held still releases",
-    );
-
-    press(&mut keyboard, KeyCode::KEY_A);
-    // A dropped event has no output to wait for. This later tap arriving proves that the
-    // reader has already decided about KEY_A.
-    tap(&mut keyboard, KeyCode::KEY_H);
-    loopback.expect_keys(
-        &[(KeyCode::KEY_H, 1), (KeyCode::KEY_H, 0)],
-        "an unbound key passes through",
-    );
-    claimed_keys.write().unwrap().clear();
-    release(&mut keyboard, KeyCode::KEY_A);
-    loopback.expect_silence("the release of a dropped press is dropped too");
-}
-
-#[test]
 fn thumb_button_is_remapped_in_four_way_mode() {
     if !uinput_available() {
         return;
@@ -250,7 +210,7 @@ fn thumb_button_is_remapped_in_four_way_mode() {
         profile.thumb_axis_mode = ThumbAxisMode::Four;
         profile.base.insert("KEY_LEFTALT".into(), key("KEY_ESC"));
     }));
-    let mut keyboard = loopback.attach_keyboard(&no_claimed_keys());
+    let mut keyboard = loopback.attach_keyboard();
 
     for what in ["first tap", "second tap, so the first one was released"] {
         tap(&mut keyboard, KeyCode::KEY_LEFTALT);
@@ -268,8 +228,10 @@ fn two_nodes_feed_one_engine() {
         profile.base.insert("KEY_A".into(), key("KEY_B"));
         profile.base.insert("KEY_LEFTALT".into(), key("KEY_ESC"));
     }));
-    let mut grid = loopback.attach_keyboard(&no_claimed_keys());
-    let mut thumb = loopback.attach_keyboard(&no_claimed_keys());
+    let mut grid = build_keyboard("tartarust-test-grid");
+    let mut thumb = build_keyboard("tartarust-test-thumb");
+    let nodes = [&mut grid, &mut thumb].map(|keyboard| source_node(&node_path(keyboard), None));
+    loopback.attach(nodes.into(), None);
 
     tap(&mut grid, KeyCode::KEY_A);
     loopback.expect_keys(&[(KeyCode::KEY_B, 1), (KeyCode::KEY_B, 0)], "grid node");

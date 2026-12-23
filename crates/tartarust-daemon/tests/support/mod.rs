@@ -2,31 +2,29 @@
 // Every test binary compiles this module and uses only a part of it.
 #![allow(dead_code)]
 
-use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use evdev::uinput::VirtualDevice;
 use evdev::{AttributeSet, Device, EventType, InputEvent, KeyCode, KeyEvent};
 use tokio::sync::mpsc::UnboundedReceiver;
 
-use tartarust_daemon::analog_source::ClaimedKeys;
+use tartarust_daemon::analog_source::{Actuator, AnalogSnapshot};
 use tartarust_daemon::device::{DeviceCommand, DeviceThread};
 use tartarust_daemon::engine::Engine;
 use tartarust_daemon::input::{self, DeviceNode};
+use tartarust_daemon::input_thread::{self, KeypadInput, PressureInput};
 use tartarust_daemon::ipc_server::{self, EngineMessage};
 use tartarust_daemon::output;
 use tartarust_daemon::pipeline::{self, EngineOutputs};
 use tartarust_daemon::services;
-use tartarust_daemon::state::Config;
-use tartarust_hid::Transport;
+use tartarust_daemon::state::{AnalogConfig, Config};
 use tartarust_hid::fake::FakeKeypad;
+use tartarust_hid::{AnalogReader, Transport};
 use tartarust_ipc::{DaemonStatus, Request, Response};
-use tartarust_protocol::device::DeviceMode;
 
 /// Set in CI, where a missing uinput has to fail instead of skipping the tests.
 const REQUIRE_UINPUT_VARIABLE: &str = "TARTARUST_REQUIRE_UINPUT";
@@ -88,15 +86,12 @@ pub fn open_with_retry(path: &Path) -> Device {
     }
 }
 
-pub fn grabbed_node(path: &Path) -> DeviceNode {
+/// A source for the input thread, as if it were the keypad's interface `interface`.
+pub fn source_node(path: &Path, interface: Option<u8>) -> DeviceNode {
     drop(open_with_retry(path));
     let mut node = input::open_node(path).expect("open source node");
-    input::grab_unchecked(&mut node).expect("grab source node");
+    node.interface = interface;
     node
-}
-
-pub fn no_claimed_keys() -> ClaimedKeys {
-    Arc::new(RwLock::new(HashSet::new()))
 }
 
 pub fn spawn_device(
@@ -105,12 +100,14 @@ pub fn spawn_device(
 ) -> Sender<DeviceCommand> {
     let node = keypad.clone();
     let open = move || Ok(Transport::over(node.clone()));
-    DeviceThread::spawn(open, DeviceMode::Normal, engine_sender.clone()).commands
+    DeviceThread::spawn(open, engine_sender.clone()).commands
 }
 
 /// The engine between real uinput devices.
 pub struct Loopback {
-    pub engine_sender: Sender<EngineMessage>,
+    pub keypad: FakeKeypad,
+    engine_sender: Sender<EngineMessage>,
+    device_sender: Sender<DeviceCommand>,
     sink: Device,
 }
 
@@ -124,24 +121,49 @@ impl Loopback {
             .expect("non-blocking output device");
 
         let (engine_sender, engine_receiver) = mpsc::channel();
+        let keypad = FakeKeypad::new(Duration::ZERO);
+        let device_sender = spawn_device(&keypad, &engine_sender);
         let outputs = EngineOutputs {
             write_frame: move |frame: &[InputEvent]| virtual_keyboard.emit(frame),
-            device: spawn_device(&FakeKeypad::new(Duration::ZERO), &engine_sender),
+            device: device_sender.clone(),
             services: tokio::sync::mpsc::unbounded_channel().0,
         };
         pipeline::spawn_engine(Engine::new(config), engine_receiver, outputs, "test");
         Loopback {
+            keypad,
             engine_sender,
+            device_sender,
             sink,
         }
     }
 
     /// Returns a keyboard whose keys go through the engine.
-    pub fn attach_keyboard(&self, claimed_keys: &ClaimedKeys) -> VirtualDevice {
+    pub fn attach_keyboard(&self) -> VirtualDevice {
         let mut keyboard = build_keyboard("tartarust-test-source");
-        let node = grabbed_node(&node_path(&mut keyboard));
-        pipeline::spawn_reader(node, self.engine_sender.clone(), claimed_keys.clone());
+        self.attach(vec![source_node(&node_path(&mut keyboard), None)], None);
         keyboard
+    }
+
+    /// Returns when the nodes are grabbed or a held key delays the grab.
+    pub fn attach(&self, nodes: Vec<DeviceNode>, reader: Option<AnalogReader>) {
+        let input = KeypadInput {
+            nodes,
+            pressure: reader.map(|reader| PressureInput {
+                reader,
+                actuator: Actuator::from_config(&AnalogConfig::default()),
+                snapshot: AnalogSnapshot::new(),
+                updates: input_thread::actuation_channel().unwrap().1,
+            }),
+            grab: input::grab_unchecked,
+        };
+        input_thread::spawn(
+            input,
+            self.engine_sender.clone(),
+            self.device_sender.clone(),
+        )
+        .recv()
+        .expect("the input thread reports once")
+        .expect("grab the source nodes");
     }
 
     /// Waits until `expected_count` key events arrived or the time is up.
