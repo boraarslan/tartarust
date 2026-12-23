@@ -7,10 +7,9 @@ use crate::{
     report::RazerReport,
 };
 
-/// Do not persist to onboard memory.
+/// Shows a setting without saving it on the keypad. While the keypad saves (storage 0x01, as OpenRazer
+/// sends it), it reports no key for about 40 ms (measured with firmware v1.02).
 pub const NOSTORE: u8 = 0x00;
-/// Persist to the active onboard storage slot.
-pub const VARSTORE: u8 = 0x01;
 pub const ZERO_LED: u8 = 0x00;
 pub const BACKLIGHT_LED: u8 = 0x05;
 
@@ -58,7 +57,7 @@ fn effect_base(transaction_id: TransactionId, argument_size: u8, effect_id: u8) 
         EXTENDED_MATRIX_CLASS,
         EXTENDED_MATRIX_EFFECT_COMMAND_ID,
         argument_size,
-        &[VARSTORE, BACKLIGHT_LED, effect_id],
+        &[NOSTORE, BACKLIGHT_LED, effect_id],
     )
 }
 
@@ -152,15 +151,15 @@ pub fn effect_starlight_dual(speed: u8, first_color: Rgb, second_color: Rgb) -> 
     command.to_report()
 }
 
-/// Makes the device show the frame uploaded with [`set_custom_frame`]. Unlike the other effects,
-/// storage and LED id are both 0x00.
+/// Makes the device show the frame uploaded with [`set_custom_frame`]. Unlike the other effects, it
+/// names no LED.
 pub fn effect_custom_frame() -> RazerReport {
     Command::new(
         TransactionId::Lighting,
         EXTENDED_MATRIX_CLASS,
         EXTENDED_MATRIX_EFFECT_COMMAND_ID,
         0x0C,
-        &[0x00, 0x00, EFFECT_CUSTOM_FRAME],
+        &[NOSTORE, ZERO_LED, EFFECT_CUSTOM_FRAME],
     )
     .to_report()
 }
@@ -241,11 +240,11 @@ mod tests {
     fn none_and_spectrum() {
         let none = effect_none();
         assert_eq!(header(&none), (0x1F, 0x06, 0x0F, 0x02));
-        assert_eq!(&none.arguments[..3], &[VARSTORE, BACKLIGHT_LED, 0x00]);
+        assert_eq!(&none.arguments[..3], &[NOSTORE, BACKLIGHT_LED, 0x00]);
         assert!(none.verify_crc());
 
         let spectrum = effect_spectrum();
-        assert_eq!(&spectrum.arguments[..3], &[VARSTORE, BACKLIGHT_LED, 0x03]);
+        assert_eq!(&spectrum.arguments[..3], &[NOSTORE, BACKLIGHT_LED, 0x03]);
         assert_eq!(spectrum.data_size, 0x06);
     }
 
@@ -255,7 +254,7 @@ mod tests {
         assert_eq!(header(&report), (0x1F, 0x09, 0x0F, 0x02));
         assert_eq!(
             &report.arguments[..9],
-            &[0x01, 0x05, 0x01, 0x00, 0x00, 0x01, 0xAA, 0xBB, 0xCC]
+            &[0x00, 0x05, 0x01, 0x00, 0x00, 0x01, 0xAA, 0xBB, 0xCC]
         );
         assert!(report.verify_crc());
     }
@@ -264,10 +263,10 @@ mod tests {
     fn wave_layout() {
         let left = effect_wave(WaveDirection::Left);
         assert_eq!(left.data_size, 0x06);
-        assert_eq!(&left.arguments[..5], &[0x01, 0x05, 0x04, 0x01, 0x28]);
+        assert_eq!(&left.arguments[..5], &[0x00, 0x05, 0x04, 0x01, 0x28]);
 
         let right = effect_wave(WaveDirection::Right);
-        assert_eq!(&right.arguments[..5], &[0x01, 0x05, 0x04, 0x02, 0x28]);
+        assert_eq!(&right.arguments[..5], &[0x00, 0x05, 0x04, 0x02, 0x28]);
     }
 
     #[test]
@@ -276,7 +275,7 @@ mod tests {
         assert_eq!(report.data_size, 0x09);
         assert_eq!(
             &report.arguments[..9],
-            &[0x01, 0x05, 0x05, 0x00, 0x04, 0x01, 1, 2, 3]
+            &[0x00, 0x05, 0x05, 0x00, 0x04, 0x01, 1, 2, 3]
         );
     }
 
@@ -287,7 +286,7 @@ mod tests {
         assert_eq!(single.data_size, 0x09);
         assert_eq!(
             &single.arguments[..9],
-            &[0x01, 0x05, 0x02, 0x01, 0x00, 0x01, 9, 8, 7]
+            &[0x00, 0x05, 0x02, 0x01, 0x00, 0x01, 9, 8, 7]
         );
 
         let dual = effect_breathing_dual(Rgb::new(1, 2, 3), Rgb::new(4, 5, 6));
@@ -295,13 +294,13 @@ mod tests {
         assert_eq!(dual.data_size, 0x0C);
         assert_eq!(
             &dual.arguments[..12],
-            &[0x01, 0x05, 0x02, 0x02, 0x00, 0x02, 1, 2, 3, 4, 5, 6]
+            &[0x00, 0x05, 0x02, 0x02, 0x00, 0x02, 1, 2, 3, 4, 5, 6]
         );
 
         let random = effect_breathing_random();
         assert_eq!(random.transaction_id, 0x3F, "breathing random tid");
         assert_eq!(random.data_size, 0x06);
-        assert_eq!(&random.arguments[..3], &[0x01, 0x05, 0x02]);
+        assert_eq!(&random.arguments[..3], &[0x00, 0x05, 0x02]);
     }
 
     #[test]
@@ -309,20 +308,20 @@ mod tests {
         let random = effect_starlight_random(0xFF);
         assert_eq!(random.transaction_id, 0x1F);
         assert_eq!(random.data_size, 0x06);
-        assert_eq!(&random.arguments[..5], &[0x01, 0x05, 0x07, 0x00, 0x03]);
+        assert_eq!(&random.arguments[..5], &[0x00, 0x05, 0x07, 0x00, 0x03]);
 
         let single = effect_starlight_single(2, Rgb::new(10, 20, 30));
         assert_eq!(single.data_size, 0x09);
         assert_eq!(
             &single.arguments[..9],
-            &[0x01, 0x05, 0x07, 0x00, 0x02, 0x01, 10, 20, 30]
+            &[0x00, 0x05, 0x07, 0x00, 0x02, 0x01, 10, 20, 30]
         );
 
         let dual = effect_starlight_dual(1, Rgb::new(1, 2, 3), Rgb::new(4, 5, 6));
         assert_eq!(dual.data_size, 0x0C);
         assert_eq!(
             &dual.arguments[..12],
-            &[0x01, 0x05, 0x07, 0x00, 0x01, 0x02, 1, 2, 3, 4, 5, 6]
+            &[0x00, 0x05, 0x07, 0x00, 0x01, 0x02, 1, 2, 3, 4, 5, 6]
         );
     }
 

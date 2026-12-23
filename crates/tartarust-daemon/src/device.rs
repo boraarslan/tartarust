@@ -291,8 +291,8 @@ mod tests {
             assert_eq!(report.command_class, 0x0F, "effect {effect:?}: wrong class");
             assert_eq!(report.command_id, 0x02, "effect {effect:?}: wrong id");
             assert_eq!(
-                report.arguments[0], 0x01,
-                "effect {effect:?}: arg0 != VARSTORE"
+                report.arguments[0], 0x00,
+                "effect {effect:?}: arg0 != NOSTORE"
             );
             assert_eq!(
                 report.arguments[1], 0x05,
@@ -325,7 +325,7 @@ mod tests {
 
     #[test]
     fn brightness_command_carries_the_level() {
-        // The arguments are [VARSTORE, ZERO_LED, level].
+        // The arguments are [NOSTORE, ZERO_LED, level].
         let report = device::set_brightness(173);
         assert_eq!(report.arguments[2], 173, "brightness level byte mismatch");
     }

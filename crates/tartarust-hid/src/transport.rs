@@ -20,9 +20,9 @@ const SET_GET_DELAY: Duration = Duration::from_micros(600);
 const MAX_READS: u32 = 10;
 const READ_AGAIN_DELAY: Duration = Duration::from_millis(10);
 
-/// About 96 ms after a stored lighting change the keypad saves it. For 42 ms it then refuses every
-/// command with a USB stall, and an answer it was sending is cut off (measured with firmware v1.02).
-/// The attempts have to outlast that.
+/// About 96 ms after another program changes a stored setting, the keypad saves it. For 42 ms it then
+/// refuses every command with a USB stall, and an answer it was sending is cut off (measured with
+/// firmware v1.02). The attempts have to outlast that.
 const MAX_SENDS: u32 = 12;
 const STALL_DELAY: Duration = Duration::from_millis(10);
 

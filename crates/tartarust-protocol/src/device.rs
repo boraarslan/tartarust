@@ -3,7 +3,7 @@
 use crate::{
     command::{Command, TransactionId},
     error::ProtocolError,
-    lighting::{VARSTORE, ZERO_LED},
+    lighting::{NOSTORE, ZERO_LED},
     report::RazerReport,
 };
 
@@ -60,7 +60,7 @@ pub fn set_brightness(level: u8) -> RazerReport {
         0x0F,
         0x04,
         0x03,
-        &[VARSTORE, ZERO_LED, level],
+        &[NOSTORE, ZERO_LED, level],
     )
     .to_report()
 }
@@ -71,7 +71,7 @@ pub fn get_brightness() -> RazerReport {
         0x0F,
         0x84,
         0x03,
-        &[VARSTORE, ZERO_LED],
+        &[NOSTORE, ZERO_LED],
     )
     .to_report()
 }
@@ -137,12 +137,12 @@ mod tests {
         assert_eq!(bytes[5], 0x03);
         assert_eq!(bytes[6], 0x0F);
         assert_eq!(bytes[7], 0x04);
-        assert_eq!(&bytes[8..11], &[0x01, 0x00, 0x00]);
-        assert_eq!(bytes[88], 0x09, "crc for level 0x00");
+        assert_eq!(&bytes[8..11], &[0x00, 0x00, 0x00]);
+        assert_eq!(bytes[88], 0x08, "crc for level 0x00");
 
         let half_level_bytes = set_brightness(0x80).to_bytes().unwrap();
         assert_eq!(half_level_bytes[10], 0x80);
-        assert_eq!(half_level_bytes[88], 0x09 ^ 0x80, "crc tracks level");
+        assert_eq!(half_level_bytes[88], 0x08 ^ 0x80, "crc tracks level");
     }
 
     #[test]
