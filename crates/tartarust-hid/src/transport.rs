@@ -6,17 +6,28 @@ use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use tartarust_protocol::{REPORT_SIZE, RazerReport};
+use tartarust_protocol::lighting::ZERO_LED;
+use tartarust_protocol::{REPORT_SIZE, RazerReport, Status};
 
 use crate::discover::discover_control_node;
 use crate::error::HidError;
 
 const FEATURE_BUFFER_LENGTH: usize = REPORT_SIZE + 1;
 
-// The delays and attempt count follow OpenRazer `razerkbd_driver.c`.
+/// As in OpenRazer `razerkbd_driver.c`. The keypad needs no longer: its first answer has always
+/// been the right one.
 const SET_GET_DELAY: Duration = Duration::from_micros(600);
-const MAX_ATTEMPTS: u32 = 5;
-const RETRY_DELAY: Duration = Duration::from_millis(10);
+const MAX_READS: u32 = 10;
+const READ_AGAIN_DELAY: Duration = Duration::from_millis(10);
+
+/// About 96 ms after a stored lighting change the keypad saves it. For 42 ms it then refuses every
+/// command with a USB stall, and an answer it was sending is cut off (measured with firmware v1.02).
+/// The attempts have to outlast that.
+const MAX_SENDS: u32 = 12;
+const STALL_DELAY: Duration = Duration::from_millis(10);
+
+const READ_COMMAND_BIT: u8 = 0x80;
+const LED_ARGUMENT: usize = 1;
 
 // Both ioctls are `_IOC_WRITE | _IOC_READ`. A write-only variant for SET yields ENOTTY.
 #[allow(unsafe_code)]
@@ -119,69 +130,76 @@ impl<Node: ControlNode> Transport<Node> {
         Self { node }
     }
 
+    /// Every command of this driver may be sent twice without harm.
     pub fn command(&self, request: &RazerReport) -> Result<RazerReport, HidError> {
-        let mut last_status: Option<u8> = None;
-
-        for attempt in 1..=MAX_ATTEMPTS {
-            if attempt > 1 {
-                std::thread::sleep(RETRY_DELAY);
+        let mut sends = 1;
+        loop {
+            match self.exchange(request) {
+                Err(error) if error.is_interruption() && sends < MAX_SENDS => {
+                    tracing::debug!(sends, %error, "the device interrupted a command");
+                    sends += 1;
+                    std::thread::sleep(STALL_DELAY);
+                }
+                outcome => return outcome,
             }
+        }
+    }
 
-            self.node.set_feature(request)?;
-            std::thread::sleep(SET_GET_DELAY);
-            let response = self.node.get_feature()?;
+    fn exchange(&self, request: &RazerReport) -> Result<RazerReport, HidError> {
+        self.node.set_feature(request)?;
+        std::thread::sleep(SET_GET_DELAY);
 
-            if response.command_class != request.command_class
-                || response.command_id != request.command_id
-            {
-                tracing::warn!(
-                    attempt,
+        for read in 1..=MAX_READS {
+            if read > 1 {
+                std::thread::sleep(READ_AGAIN_DELAY);
+            }
+            let answer = self.node.get_feature()?;
+            if !is_answer_to(&answer, request) {
+                tracing::debug!(
+                    read,
                     request_class = request.command_class,
                     request_id = request.command_id,
-                    response_class = response.command_class,
-                    response_id = response.command_id,
-                    response_status = response.status,
-                    "response header did not echo request (possible framing offset error)"
+                    answer_class = answer.command_class,
+                    answer_id = answer.command_id,
+                    "read the answer to another command"
                 );
                 continue;
             }
 
-            // Not fatal: Razer devices do not reliably set the response CRC, and OpenRazer never
-            // checks it.
-            if !response.verify_crc() {
-                tracing::warn!(
-                    attempt,
-                    class = response.command_class,
-                    command_id = response.command_id,
-                    "response CRC did not verify (non-fatal; device may not set it)"
-                );
-            }
-
-            match response.status() {
-                Some(status) if status.is_success() => return Ok(response),
-                decoded_status => {
-                    last_status = Some(response.status);
-                    tracing::debug!(
-                        attempt,
-                        status = response.status,
-                        ?decoded_status,
-                        "device returned non-success status; retrying"
-                    );
+            match answer.status() {
+                Some(Status::Successful) => return Ok(answer),
+                Some(Status::Busy | Status::NewCommand) => {
+                    tracing::debug!(read, status = answer.status, "the device is not done yet");
+                }
+                _ => {
+                    return Err(HidError::DeviceStatus {
+                        status: answer.status,
+                    });
                 }
             }
         }
-
-        if let Some(status) = last_status {
-            Err(HidError::DeviceStatus {
-                status,
-                attempts: MAX_ATTEMPTS,
-            })
-        } else {
-            Err(HidError::ResponseMismatch {
-                attempts: MAX_ATTEMPTS,
-            })
-        }
+        Err(HidError::NoAnswer { reads: MAX_READS })
     }
+}
+
+/// A read that comes too early returns the answer to the command before. A write is answered with its
+/// own arguments, except that the keypad fills in the LED if the request named none (recorded with
+/// firmware v1.02: only the custom frame effect does this).
+fn is_answer_to(answer: &RazerReport, request: &RazerReport) -> bool {
+    let is_read = request.command_id & READ_COMMAND_BIT != 0;
+    let echoes_arguments = || {
+        let mut expected = request.arguments;
+        if expected[LED_ARGUMENT] == ZERO_LED {
+            expected[LED_ARGUMENT] = answer.arguments[LED_ARGUMENT];
+        }
+        answer.arguments == expected
+    };
+
+    answer.transaction_id == request.transaction_id
+        && answer.remaining_packets == request.remaining_packets
+        && answer.command_class == request.command_class
+        && answer.command_id == request.command_id
+        && (is_read || echoes_arguments())
 }
 
 /// A control-IN can short-return a positive count without an ioctl error, and the zero-filled tail
@@ -201,6 +219,56 @@ fn check_get_feature_length(count: nix::libc::c_int) -> Result<(), HidError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fake::{FakeKeypad, Fault};
+    use tartarust_protocol::{device, lighting};
+
+    fn answer_after(faults: impl IntoIterator<Item = Fault>) -> Result<RazerReport, HidError> {
+        let keypad = FakeKeypad::new(Duration::ZERO);
+        let transport = Transport::over(keypad.clone());
+        transport.command(&device::set_brightness(1)).unwrap();
+        keypad.fail_next(faults);
+        let outcome = transport.command(&device::set_brightness(2));
+        if outcome.is_ok() {
+            assert_eq!(keypad.writes().last(), Some(&device::set_brightness(2)));
+        }
+        outcome
+    }
+
+    #[test]
+    fn early_and_busy_answers_are_read_again() {
+        let answer = answer_after([Fault::PreviousAnswer, Fault::Busy, Fault::Busy]).unwrap();
+        assert_eq!(answer.arguments, device::set_brightness(2).arguments);
+        assert!(matches!(
+            answer_after([Fault::Busy; MAX_READS as usize]),
+            Err(HidError::NoAnswer { reads: MAX_READS })
+        ));
+    }
+
+    #[test]
+    fn a_rejection_is_final_and_a_stall_passes() {
+        let rejection = answer_after([Fault::Rejected]).unwrap_err();
+        assert!(rejection.is_rejection());
+        assert!(answer_after([Fault::Stall; MAX_SENDS as usize - 1]).is_ok());
+        assert!(answer_after([Fault::CutOff, Fault::Stall]).is_ok());
+        assert!(
+            answer_after([Fault::Stall; MAX_SENDS as usize])
+                .unwrap_err()
+                .is_epipe_stall()
+        );
+    }
+
+    #[test]
+    fn only_an_unnamed_led_may_be_filled_in() {
+        let request = lighting::effect_custom_frame();
+        let mut answer = request.clone();
+        answer.arguments[LED_ARGUMENT] = lighting::BACKLIGHT_LED;
+        assert!(is_answer_to(&answer, &request));
+
+        let request = lighting::effect_spectrum();
+        let mut answer = request.clone();
+        answer.arguments[LED_ARGUMENT] = ZERO_LED;
+        assert!(!is_answer_to(&answer, &request));
+    }
 
     #[test]
     fn full_report_lengths_accepted() {

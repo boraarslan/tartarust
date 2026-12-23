@@ -26,12 +26,6 @@ impl Status {
             _ => None,
         }
     }
-
-    /// `Busy` counts as success, as in the OpenRazer driver (`razerkbd_driver.c`): some commands
-    /// report it although they succeeded.
-    pub fn is_success(self) -> bool {
-        matches!(self, Self::Successful | Self::Busy)
-    }
 }
 
 /// `crc` is not maintained by `to_bytes()`: call [`RazerReport::update_crc`] after changing a
@@ -188,9 +182,6 @@ mod tests {
     #[test]
     fn status_decoding() {
         assert_eq!(Status::from_u8(0x02), Some(Status::Successful));
-        assert!(Status::Busy.is_success());
-        assert!(Status::Successful.is_success());
-        assert!(!Status::Failure.is_success());
         assert_eq!(Status::from_u8(0x42), None);
     }
 }

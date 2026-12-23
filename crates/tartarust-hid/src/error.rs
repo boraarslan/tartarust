@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use tartarust_protocol::ProtocolError;
+use tartarust_protocol::{ProtocolError, Status};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -22,11 +22,11 @@ pub enum HidError {
         source: nix::errno::Errno,
     },
 
-    #[error("device returned status 0x{status:02x} after {attempts} attempt(s)")]
-    DeviceStatus { status: u8, attempts: u32 },
+    #[error("device returned status 0x{status:02x}")]
+    DeviceStatus { status: u8 },
 
-    #[error("response did not match request after {attempts} attempt(s)")]
-    ResponseMismatch { attempts: u32 },
+    #[error("no answer to the command after {reads} reads")]
+    NoAnswer { reads: u32 },
 
     #[error("short control-IN read: device transferred {read} bytes, need >= {needed}")]
     ShortRead { read: usize, needed: usize },
@@ -45,8 +45,18 @@ impl HidError {
         }
     }
 
-    /// An `EPIPE` (USB stall) happens occasionally on the send phase. `Transport::command` does not
-    /// retry it, so callers that need the write to land should retry once after about 20ms.
+    /// The device understood the command and refused it, so sending it again is pointless.
+    pub fn is_rejection(&self) -> bool {
+        matches!(self, HidError::DeviceStatus { status }
+            if matches!(Status::from_u8(*status), Some(Status::Failure | Status::NotSupported)))
+    }
+
+    /// The device was busy with itself, and the command can be sent again.
+    pub fn is_interruption(&self) -> bool {
+        self.is_epipe_stall() || matches!(self, HidError::ShortRead { .. })
+    }
+
+    /// A USB stall.
     pub fn is_epipe_stall(&self) -> bool {
         matches!(
             self,

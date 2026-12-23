@@ -11,7 +11,7 @@ enum Outcome {
     Accepted(u8),
     Stall,
     Status(u8),
-    Mismatch,
+    NoAnswer,
     Other(String),
 }
 
@@ -21,7 +21,7 @@ impl Outcome {
             Outcome::Accepted(status) => format!("OK (status 0x{status:02x})"),
             Outcome::Stall => "STALL (EPIPE)".to_string(),
             Outcome::Status(status) => format!("device status 0x{status:02x}"),
-            Outcome::Mismatch => "response mismatch".to_string(),
+            Outcome::NoAnswer => "no answer".to_string(),
             Outcome::Other(message) => format!("error: {message}"),
         }
     }
@@ -30,25 +30,15 @@ impl Outcome {
     }
 }
 
-/// The occasional EPIPE is a transient USB stall, so it is retried once. Writes need no "acquire
-/// driver control" step first.
+/// Writes need no "acquire driver control" step first.
 fn send_one(transport: &Transport, report: &RazerReport) -> Outcome {
-    for attempt in 0..2 {
-        match transport.command(report) {
-            Ok(response) => return Outcome::Accepted(response.status),
-            Err(error) if error.is_epipe_stall() => {
-                if attempt == 0 {
-                    std::thread::sleep(Duration::from_millis(20));
-                    continue;
-                }
-                return Outcome::Stall;
-            }
-            Err(HidError::DeviceStatus { status, .. }) => return Outcome::Status(status),
-            Err(HidError::ResponseMismatch { .. }) => return Outcome::Mismatch,
-            Err(error) => return Outcome::Other(error.to_string()),
-        }
+    match transport.command(report) {
+        Ok(response) => Outcome::Accepted(response.status),
+        Err(error) if error.is_epipe_stall() => Outcome::Stall,
+        Err(HidError::DeviceStatus { status }) => Outcome::Status(status),
+        Err(HidError::NoAnswer { .. }) => Outcome::NoAnswer,
+        Err(error) => Outcome::Other(error.to_string()),
     }
-    Outcome::Stall
 }
 
 fn main() -> Result<()> {

@@ -1,11 +1,12 @@
 //! A keypad that exists only in memory. Clones share one device, so a test hands one to
 //! the code under test and keeps another to steer and inspect it.
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
 use nix::errno::Errno;
-use tartarust_protocol::{RazerReport, Status, device};
+use tartarust_protocol::{REPORT_SIZE, RazerReport, Status, device};
 
 use crate::error::HidError;
 use crate::transport::ControlNode;
@@ -21,6 +22,20 @@ pub enum Condition {
     Gone,
 }
 
+/// What goes wrong with one read of an answer, or with one command for `Stall`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fault {
+    None,
+    PreviousAnswer,
+    Busy,
+    /// The command is refused and has no effect.
+    Rejected,
+    /// The answer ends in the middle.
+    CutOff,
+    /// The command does not reach the device.
+    Stall,
+}
+
 #[derive(Clone)]
 pub struct FakeKeypad {
     device: Arc<FakeDevice>,
@@ -34,7 +49,9 @@ struct FakeDevice {
 
 struct FakeState {
     condition: Condition,
+    faults: VecDeque<Fault>,
     writes: Vec<RazerReport>,
+    previous_answer: RazerReport,
     answer: RazerReport,
 }
 
@@ -44,7 +61,9 @@ impl FakeKeypad {
             device: Arc::new(FakeDevice {
                 state: Mutex::new(FakeState {
                     condition: Condition::Answering,
+                    faults: VecDeque::new(),
                     writes: Vec::new(),
+                    previous_answer: RazerReport::new(),
                     answer: RazerReport::new(),
                 }),
                 condition_changed: Condvar::new(),
@@ -58,7 +77,11 @@ impl FakeKeypad {
         self.device.condition_changed.notify_all();
     }
 
-    /// Every command that changes something, oldest first.
+    pub fn fail_next(&self, faults: impl IntoIterator<Item = Fault>) {
+        self.state().faults.extend(faults);
+    }
+
+    /// Every command that changed something, oldest first.
     pub fn writes(&self) -> Vec<RazerReport> {
         self.state().writes.clone()
     }
@@ -85,17 +108,25 @@ impl ControlNode for FakeKeypad {
             });
         }
 
+        if state.faults.front() == Some(&Fault::Stall) {
+            state.faults.pop_front();
+            return Err(HidError::Ioctl {
+                operation: "HIDIOCSFEATURE",
+                source: Errno::EPIPE,
+            });
+        }
+
         let mut answer = report.clone();
         answer.status = Status::Successful as u8;
         if *report == device::get_firmware_version() {
             answer.arguments[..FIRMWARE.len()].copy_from_slice(&FIRMWARE);
         } else if *report == device::get_serial() {
             answer.arguments[..SERIAL.len()].copy_from_slice(SERIAL.as_bytes());
-        } else {
+        } else if state.faults.front() != Some(&Fault::Rejected) {
             state.writes.push(report.clone());
         }
         answer.update_crc();
-        state.answer = answer;
+        state.previous_answer = std::mem::replace(&mut state.answer, answer);
         drop(state);
 
         std::thread::sleep(self.device.command_duration);
@@ -103,6 +134,21 @@ impl ControlNode for FakeKeypad {
     }
 
     fn get_feature(&self) -> Result<RazerReport, HidError> {
-        Ok(self.state().answer.clone())
+        let mut state = self.state();
+        let status = match state.faults.pop_front() {
+            Some(Fault::PreviousAnswer) => return Ok(state.previous_answer.clone()),
+            Some(Fault::CutOff) => {
+                return Err(HidError::ShortRead {
+                    read: 27,
+                    needed: REPORT_SIZE,
+                });
+            }
+            Some(Fault::Busy) => Status::Busy,
+            Some(Fault::Rejected) => Status::Failure,
+            Some(Fault::None | Fault::Stall) | None => Status::Successful,
+        };
+        let mut answer = state.answer.clone();
+        answer.status = status as u8;
+        Ok(answer)
     }
 }

@@ -4,7 +4,7 @@
 pub mod analog;
 pub mod discover;
 pub mod error;
-#[cfg(feature = "fake")]
+#[cfg(any(test, feature = "fake"))]
 pub mod fake;
 pub mod transport;
 
