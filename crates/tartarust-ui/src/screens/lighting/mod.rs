@@ -399,7 +399,7 @@ impl Lighting {
                     ),
                     false => picture,
                 };
-                stage().child(picture.upright(740.))
+                stage().child(picture.upright(555.))
             }
             Device::Naga => {
                 let [top, side] = preview::MOUSE_DRAWINGS;
@@ -409,11 +409,11 @@ impl Lighting {
                 let side = div()
                     .flex_1()
                     .min_w_0()
-                    .max_w(scaled(760.))
+                    .max_w(scaled(570.))
                     .h_full()
                     .child(picture("light-side", side));
                 stage()
-                    .child(picture("light-top", top).upright(660.))
+                    .child(picture("light-top", top).upright(495.))
                     .child(side)
             }
             Device::Dock => stage().child(dock_picture(&light)),
@@ -424,7 +424,7 @@ impl Lighting {
 fn dock_picture(light: &Light) -> Div {
     DevicePicture::new("dock", Drawing::DockTop)
         .lights(preview::dock(light))
-        .upright(600.)
+        .upright(450.)
 }
 
 /// The dock as the settings light it, for other pages.

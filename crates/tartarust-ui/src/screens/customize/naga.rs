@@ -13,15 +13,20 @@ use crate::elements::{InstrumentStyle, ViewCallback, column, row, status_led};
 use crate::model::{AppState, LegendTone, control_name};
 use crate::theme::{palette, scaled};
 
-const FIGURE_WIDTH: f32 = 660.0;
-const FIGURE_HEIGHT: f32 = 600.0;
+const FIGURE_WIDTH: f32 = 564.0;
+const FIGURE_HEIGHT: f32 = 450.0;
 const MOUSE_LEFT: f32 = 138.0;
-const MOUSE_WIDTH: f32 = 384.0;
+const MOUSE_WIDTH: f32 = 288.0;
 const CELL_WIDTH: f32 = 130.0;
+const CELL_HEIGHT: f32 = 25.0;
 /// From the top of a cell to the middle of its value, where the wire ends.
 const CELL_WIRE: f32 = 31.0;
-const THUMBNAIL_HEIGHT: f32 = 110.0;
+const THUMBNAIL_HEIGHT: f32 = 82.0;
 const SIDE_WIDTH: f32 = 620.0;
+const SIDE_MOUSE_WIDTH: f32 = 465.0;
+const PLATE_ROW_GAP: f32 = 8.0;
+/// Three rows, as the plate with the most keys has.
+const PLATE_CELLS_HEIGHT: f32 = 3.0 * CELL_HEIGHT + 2.0 * PLATE_ROW_GAP;
 
 const PLATES: [Plate; 3] = [Plate::Twelve, Plate::Six, Plate::Two];
 
@@ -44,19 +49,19 @@ const fn callout(control: NagaControl, left: f32, top: f32, end: (f32, f32)) -> 
 }
 
 const ABOVE: [Callout; 7] = [
-    callout(NagaControl::DpiUp, 0., 30., (164., 72.)),
-    callout(NagaControl::DpiDown, 0., 96., (161., 131.)),
-    callout(NagaControl::TiltLeft, 0., 162., (272., 138.)),
-    callout(NagaControl::TiltRight, 530., 30., (353., 138.)),
-    callout(NagaControl::RingFinger, 530., 96., (503., 176.)),
-    callout(NagaControl::ScrollMode, 530., 180., (327., 238.)),
-    callout(NagaControl::AiPrompt, 530., 256., (328., 283.)),
+    callout(NagaControl::DpiUp, 0., 15., (157.5, 54.)),
+    callout(NagaControl::DpiDown, 0., 64., (155., 98.)),
+    callout(NagaControl::TiltLeft, 0., 114., (238.5, 103.5)),
+    callout(NagaControl::TiltRight, 434., 15., (299., 103.5)),
+    callout(NagaControl::RingFinger, 434., 64., (412., 132.)),
+    callout(NagaControl::ScrollMode, 434., 127., (280., 178.5)),
+    callout(NagaControl::AiPrompt, 434., 184., (280.5, 212.)),
 ];
 const BELOW: [Callout; 1] = [callout(
     NagaControl::ProfileButton,
-    530.,
-    273.,
-    (428., 303.),
+    434.,
+    197.,
+    (355.5, 227.),
 )];
 
 impl Callout {
@@ -67,7 +72,7 @@ impl Callout {
         let is_left = self.left == 0.;
         let start = if is_left { CELL_WIDTH } else { self.left };
         let bend = match is_left {
-            true if end_x > 200. => 214.,
+            true if end_x > 200. => 195.,
             true => (end_x - 10.).min(150.),
             false => (end_x + (y - end_y).abs() * 0.7)
                 .max(end_x + 12.)
@@ -114,7 +119,7 @@ impl Customize {
                 "naga-above"
             };
             thumbnail(element_id, drawing, self.is_flipped == is_flipped)
-                .w(scaled(90.))
+                .w(scaled(68.))
                 .on_click(context.callback(move |customize: &mut Self, _, context| {
                     customize.is_flipped = is_flipped;
                     context.notify();
@@ -129,6 +134,7 @@ impl Customize {
             };
             thumbnail(element_id, Drawing::NagaSide(other), plate == other)
                 .flex_1()
+                .max_w(scaled(150.))
                 .on_click(context.callback(move |customize: &mut Self, _, context| {
                     customize.show_plate(other, context);
                 }))
@@ -156,9 +162,13 @@ impl Customize {
                     .justify_center()
                     .gap(scaled(24.))
                     .child(side_picture(state, plate, on_pointer))
-                    .child(self.plate_cells(state, plate, context)),
+                    // The same for every plate, so that the mouse stays where it is.
+                    .child(
+                        self.plate_cells(state, plate, context)
+                            .h(scaled(PLATE_CELLS_HEIGHT)),
+                    ),
             )
-            .child(row().gap(scaled(10.)).children(plates));
+            .child(row().justify_center().gap(scaled(10.)).children(plates));
 
         div()
             .flex_none()
@@ -283,7 +293,7 @@ impl Customize {
             .id(gpui::SharedString::from(control.to_string()))
             .w_full()
             .min_w_0()
-            .h(scaled(25.))
+            .h(scaled(CELL_HEIGHT))
             .flex()
             .items_center()
             .px(scaled(9.))
@@ -337,7 +347,7 @@ impl Customize {
                 div()
                     .flex_1()
                     .centered()
-                    .h(scaled(25.))
+                    .h(scaled(CELL_HEIGHT))
                     .control_corners()
                     .outlined(palette::line())
                     .border_dashed()
@@ -347,6 +357,7 @@ impl Customize {
                     .child(name)
             };
             return row()
+                .items_start()
                 .gap(scaled(14.))
                 .child(fixed("Forward"))
                 .child(fixed("Back"));
@@ -382,18 +393,23 @@ impl Customize {
                         .child(self.value_cell(state, control, context))
                 }))
         });
-        column().gap(scaled(8.)).children(rows)
+        column().gap(scaled(PLATE_ROW_GAP)).children(rows)
     }
 }
 
 fn side_picture(state: &AppState, plate: Plate, on_pointer: PointerHandler) -> Div {
     let drawing = Drawing::NagaSide(plate);
-    div().w_full().aspect_ratio(drawing.aspect_ratio()).child(
-        DevicePicture::new("naga-side", drawing)
-            .overlay(drawing.printed_numbers(palette::ink()))
-            .selected(state.view(RemappedDevice::Naga).selected)
-            .on_pointer(|_| true, on_pointer),
-    )
+    div()
+        .w_full()
+        .max_w(scaled(SIDE_MOUSE_WIDTH))
+        .self_center()
+        .aspect_ratio(drawing.aspect_ratio())
+        .child(
+            DevicePicture::new("naga-side", drawing)
+                .overlay(drawing.printed_numbers(palette::ink()))
+                .selected(state.view(RemappedDevice::Naga).selected)
+                .on_pointer(|_| true, on_pointer),
+        )
 }
 
 fn thumbnail(element_id: &'static str, drawing: Drawing, is_open: bool) -> Stateful<Div> {

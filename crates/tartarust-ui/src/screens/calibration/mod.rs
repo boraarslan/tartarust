@@ -349,7 +349,7 @@ impl Calibration {
                 |part| grid_key(part).is_some(),
                 self.pointer_handler(context),
             );
-        stage().child(picture.upright(740.))
+        stage().child(picture.upright(555.))
     }
 }
 

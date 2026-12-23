@@ -430,7 +430,7 @@ impl Render for Performance {
         let drawing = Drawing::NagaTop(plate);
         let mouse = DevicePicture::new("performance-mouse", drawing)
             .overlay(drawing.printed_numbers(palette::ink()));
-        let stage = stage().child(mouse.upright(660.));
+        let stage = stage().child(mouse.upright(495.));
 
         page(
             bench("performance-bench", palette::line_soft(), None, stage),

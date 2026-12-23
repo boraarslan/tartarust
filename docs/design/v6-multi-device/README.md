@@ -71,6 +71,7 @@ pressure are not in the files, because the app draws them.
   Reactive on the dock.
 - The light of the Naga and the dock can be left to what they have stored. Reset does that.
 - Unpairing a mouse asks once more, because the dock forgets it at once.
+- The drawings have 75 % of the size in the demo. Text in fields and panels has not changed.
 - Import and export are only for the Tartarus.
 - A colour of your own is typed as a hex code.
 - Low battery warning goes from 5 to 25 %, which is what the mouse accepts.

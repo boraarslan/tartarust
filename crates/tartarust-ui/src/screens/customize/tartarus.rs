@@ -13,7 +13,7 @@ use crate::store;
 use crate::theme::{palette, scaled};
 
 const SELECTED_NUMBER: u32 = 0xF0A274;
-const TALLEST: f32 = 740.0;
+const TALLEST: f32 = 555.0;
 /// Of the thumb pad, compared with the whole keypad.
 const THUMB_HEIGHT: f32 = 0.8;
 /// The middle of the thumb pad on its drawing.
