@@ -1,6 +1,9 @@
 //! Work that may take long, done outside the engine thread because keys wait there.
 
-use std::path::PathBuf;
+use std::ffi::{OsStr, OsString};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::mpsc::Sender;
 
 use tokio::process::Command;
@@ -60,18 +63,98 @@ pub async fn run(
     }
 }
 
+/// Looked up here and not by `systemd-run`, whose exit code does not tell a missing program from one
+/// that failed.
 fn launch_program(command_line: &[String]) {
-    let Some((program, arguments)) = command_line.split_first() else {
+    let Some((name, arguments)) = command_line.split_first() else {
         tracing::warn!("launch_program with empty command");
+        return;
+    };
+    let search_path = std::env::var_os("PATH").unwrap_or_default();
+    let Some(program) = find_program(name, &search_path) else {
+        tracing::error!(%name, "cannot launch this program: it was not found");
         return;
     };
 
     tracing::info!(?command_line, "launching program");
-    match Command::new(program).args(arguments).spawn() {
+    let mut command = Command::new("systemd-run");
+    command
+        .args(scope_arguments(&program, arguments))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    match command.spawn() {
         Ok(mut child) => {
             // An exited child stays a zombie until it is waited for.
             tokio::spawn(async move { child.wait().await });
         }
-        Err(error) => tracing::error!(?error, ?command_line, "failed to launch program"),
+        Err(error) => tracing::error!(%error, ?command_line, "failed to run systemd-run"),
+    }
+}
+
+/// In a scope of its own the program does not end with the daemon's service.
+fn scope_arguments(program: &Path, arguments: &[String]) -> Vec<OsString> {
+    // Without the last option systemd would replace a `$` in the arguments.
+    let options = [
+        "--user",
+        "--scope",
+        "--collect",
+        "--quiet",
+        "--expand-environment=no",
+        "--",
+    ];
+    options
+        .into_iter()
+        .map(OsString::from)
+        .chain([program.into()])
+        .chain(arguments.iter().map(OsString::from))
+        .collect()
+}
+
+fn find_program(name: &str, search_path: &OsStr) -> Option<PathBuf> {
+    let is_executable = |path: &PathBuf| {
+        path.metadata()
+            .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+    };
+    if name.contains('/') {
+        return Some(PathBuf::from(name)).filter(is_executable);
+    }
+    std::env::split_paths(search_path)
+        .map(|directory| directory.join(name))
+        .find(is_executable)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arguments_reach_the_program_unchanged() {
+        let arguments = [
+            "$HOME".to_string(),
+            "two words".to_string(),
+            "--user".to_string(),
+        ];
+        let command = scope_arguments(Path::new("/bin/echo"), &arguments);
+        let separator = command.iter().position(|part| part == "--").unwrap();
+        assert!(command[..separator].contains(&"--expand-environment=no".into()));
+        assert_eq!(
+            command[separator + 1..],
+            ["/bin/echo", "$HOME", "two words", "--user"]
+        );
+    }
+
+    #[test]
+    fn only_executable_files_count_as_programs() {
+        let search_path = OsStr::new("/nonexistent:/usr/bin:/bin");
+        let shell = find_program("sh", search_path).expect("every system has a shell");
+        assert!(shell.is_absolute());
+        assert_eq!(find_program("no-such-program", search_path), None);
+        assert_eq!(
+            find_program("/bin/sh", OsStr::new("")),
+            Some("/bin/sh".into())
+        );
+        assert_eq!(find_program("/etc/passwd", search_path), None);
+        assert_eq!(find_program("/usr/bin", search_path), None);
     }
 }

@@ -1,14 +1,26 @@
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::thread;
 
 use ksni::{Tray, TrayMethods};
 use tokio::sync::mpsc::UnboundedSender;
+
+use crate::services::ServiceRequest;
 
 const UI_BINARY_NAME: &str = "tartarust-ui";
 
 pub struct TartarusTray {
     quit_sender: UnboundedSender<()>,
+    service_sender: UnboundedSender<ServiceRequest>,
+}
+
+impl TartarusTray {
+    fn open_ui(&self) {
+        let current_executable = std::env::current_exe().ok();
+        let binary = resolve_ui_binary(current_executable.as_deref(), Path::is_file);
+        let command_line = vec![binary.display().to_string()];
+        let _ = self
+            .service_sender
+            .send(ServiceRequest::LaunchProgram(command_line));
+    }
 }
 
 impl Tray for TartarusTray {
@@ -34,7 +46,7 @@ impl Tray for TartarusTray {
     }
 
     fn activate(&mut self, _position_x: i32, _position_y: i32) {
-        launch_ui();
+        self.open_ui();
     }
 
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
@@ -43,7 +55,7 @@ impl Tray for TartarusTray {
             StandardItem {
                 label: "Open UI".into(),
                 icon_name: "input-gaming".into(),
-                activate: Box::new(|_tray: &mut Self| launch_ui()),
+                activate: Box::new(|tray: &mut Self| tray.open_ui()),
                 ..Default::default()
             }
             .into(),
@@ -64,8 +76,14 @@ impl Tray for TartarusTray {
 }
 
 /// The tray is optional: `None` means the daemon runs without it.
-pub async fn spawn(quit_sender: UnboundedSender<()>) -> Option<ksni::Handle<TartarusTray>> {
-    let tray = TartarusTray { quit_sender };
+pub async fn spawn(
+    quit_sender: UnboundedSender<()>,
+    service_sender: UnboundedSender<ServiceRequest>,
+) -> Option<ksni::Handle<TartarusTray>> {
+    let tray = TartarusTray {
+        quit_sender,
+        service_sender,
+    };
     // Without `assume_sni_available`, starting before the desktop's tray host
     // would fail the spawn instead of showing the icon once the host appears.
     match tray.assume_sni_available(true).spawn().await {
@@ -81,43 +99,6 @@ pub async fn spawn(quit_sender: UnboundedSender<()>) -> Option<ksni::Handle<Tart
             None
         }
     }
-}
-
-fn launch_ui() {
-    let binary_path = ui_binary_path();
-    let mut command = Command::new(&binary_path);
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-
-    // Its own process group, so Ctrl-C on the daemon does not also kill the UI.
-    use std::os::unix::process::CommandExt;
-    command.process_group(0);
-
-    match command.spawn() {
-        Ok(mut child) => {
-            tracing::info!(pid = child.id(), binary = %binary_path.display(), "launched tartarust-ui from tray");
-            // std does not reap on drop, so an unwaited child stays a zombie.
-            let reaper = thread::Builder::new()
-                .name("tartarust-reap".into())
-                .spawn(move || {
-                    let _ = child.wait();
-                });
-            if let Err(error) = reaper {
-                tracing::error!(?error, "failed to spawn reaper thread");
-            }
-        }
-        Err(error) => {
-            tracing::error!(?error, binary = %binary_path.display(), "failed to launch tartarust-ui from tray");
-        }
-    }
-}
-
-fn ui_binary_path() -> PathBuf {
-    resolve_ui_binary(std::env::current_exe().ok().as_deref(), |candidate| {
-        candidate.is_file()
-    })
 }
 
 fn resolve_ui_binary(current_executable: Option<&Path>, exists: impl Fn(&Path) -> bool) -> PathBuf {

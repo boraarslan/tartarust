@@ -148,9 +148,10 @@ fn run(config_path: Option<PathBuf>) -> Result<()> {
         ));
         appfocus::spawn(engine_sender.clone());
         if tray_enabled {
+            let service_sender = service_sender.clone();
             tokio::spawn(async {
                 // Dropping the handle tears the tray down.
-                let _handle = tray::spawn(quit_sender).await;
+                let _handle = tray::spawn(quit_sender, service_sender).await;
                 std::future::pending::<()>().await
             });
         } else {
