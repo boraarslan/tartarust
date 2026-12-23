@@ -4,8 +4,8 @@ use std::time::Instant;
 
 use tartarust_ipc::config::{Config, InputMode};
 use tartarust_ipc::model::Profile;
-use tartarust_ipc::names::{ProfileName, WindowClass};
-use tartarust_ipc::{DaemonState, Edit, KeypadPresence, KeypadState, Problem, Refusal};
+use tartarust_ipc::names::ProfileName;
+use tartarust_ipc::{DaemonState, Edit, FocusState, KeypadPresence, KeypadState, Problem, Refusal};
 use tartarust_protocol::control::GridKey;
 
 use crate::actuator::ActuationUpdate;
@@ -15,6 +15,7 @@ use crate::input_thread::InputMessage;
 use crate::key_delay::KeyDelayHistogram;
 use crate::key_machine::{Frame, KeyCommand, KeyMachine, KeyOutcome, Keymap};
 use crate::link::AnalogLink;
+use crate::selection::ProfileSelection;
 use crate::settings::SettingsStore;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,7 +33,8 @@ pub struct Outcome {
 pub struct Engine {
     pub settings: SettingsStore,
     keys: KeyMachine,
-    /// Not `default_profile`, which is the profile at the start and is saved.
+    selection: ProfileSelection,
+    /// What `selection` led to last.
     active_profile: ProfileName,
 
     keypad: KeypadState,
@@ -44,6 +46,7 @@ pub struct Engine {
 impl Engine {
     pub fn new(config: Config) -> Self {
         Engine {
+            selection: ProfileSelection::new(config.tartarus.default_profile.clone()),
             active_profile: config.tartarus.default_profile.clone(),
             settings: SettingsStore::new(config),
             keys: KeyMachine::default(),
@@ -136,8 +139,10 @@ impl Engine {
         for command in outcome.commands {
             match command {
                 KeyCommand::SwitchProfile(name) => {
-                    let device_commands = self.activate_profile(&name);
-                    commands.extend(device_commands.into_iter().map(Command::DeviceCommand));
+                    if self.settings.live().tartarus.profiles.contains_key(&name) {
+                        let device_commands = self.choose_profile(&name);
+                        commands.extend(device_commands.into_iter().map(Command::DeviceCommand));
+                    }
                 }
                 KeyCommand::LaunchProgram(command_line) => {
                     commands.push(Command::LaunchProgram(command_line));
@@ -150,46 +155,34 @@ impl Engine {
         }
     }
 
-    /// Re-activating the current profile returns nothing, because auto-switch calls
-    /// this on every window change and would flood the device with lighting writes.
-    fn activate_profile(&mut self, name: &ProfileName) -> Vec<DeviceCommand> {
-        let profiles = &self.settings.live().tartarus.profiles;
-        if !profiles.contains_key(name) || *name == self.active_profile {
-            return Vec::new();
-        }
+    fn choose_profile(&mut self, name: &ProfileName) -> Vec<DeviceCommand> {
         let previous = self.profile().clone();
-        self.active_profile = name.clone();
-        self.send_actuation_points(Some(&previous));
-        vec![self.active_lighting_command()]
+        self.selection.choose(name.clone(), self.settings.live());
+        self.follow_selection(&previous)
     }
 
-    fn profile_for_app(&self, window_class: &WindowClass) -> Option<ProfileName> {
-        if window_class.is_empty() {
-            return None;
+    pub fn on_focus(&mut self, focus: FocusState) -> Vec<DeviceCommand> {
+        let previous = self.profile().clone();
+        self.selection.on_focus(focus);
+        let device_commands = self.follow_selection(&previous);
+        if !device_commands.is_empty() {
+            tracing::info!(focus = ?self.selection.focus(), profile = %self.active_profile, "the focus has changed the profile");
         }
-        self.settings
-            .live()
-            .tartarus
-            .profiles
-            .iter()
-            .find(|(_, profile)| profile.linked_app.as_ref() == Some(window_class))
-            .map(|(name, _)| name.clone())
+        device_commands
     }
 
-    pub fn on_focused_app(&mut self, window_class: &WindowClass) -> Vec<DeviceCommand> {
-        if !self.settings.live().auto_switch {
-            return Vec::new();
-        }
-        match self.profile_for_app(window_class) {
-            Some(target) => {
-                let switched = target != self.active_profile;
-                let device_commands = self.activate_profile(&target);
-                if switched {
-                    tracing::info!(class = %window_class, profile = %target, "auto-switched profile for focused app");
-                }
-                device_commands
-            }
-            None => Vec::new(),
+    /// Has to be called after every change of the settings, the focus or the choice. `previous` is
+    /// the active profile as it was before. The light is only set if another one is active now.
+    fn follow_selection(&mut self, previous: &Profile) -> Vec<DeviceCommand> {
+        let config = self.settings.live();
+        self.selection.forget_deleted(config);
+        let active_profile = self.selection.active_profile(config);
+        let has_switched = active_profile != self.active_profile;
+        self.active_profile = active_profile;
+        self.send_actuation_points(Some(previous));
+        match has_switched {
+            true => vec![self.active_lighting_command()],
+            false => Vec::new(),
         }
     }
 
@@ -197,13 +190,13 @@ impl Engine {
     pub fn edit(&mut self, edit: Edit) -> Result<Vec<DeviceCommand>, Refusal> {
         self.settings.check()?;
         let active = &self.active_profile;
-        let mut new_active_name = None;
+        let mut renamed = None;
         let sets_light = match &edit {
             Edit::DeleteProfile { name } if name == active => {
                 return Err(Refusal::ActiveProfile { name: name.clone() });
             }
-            Edit::RenameProfile { name, new_name } if name == active => {
-                new_active_name = Some(new_name.clone());
+            Edit::RenameProfile { name, new_name } => {
+                renamed = Some((name.clone(), new_name.clone()));
                 false
             }
             Edit::SetEffect { profile, .. } | Edit::SetBrightness { profile, .. } => {
@@ -215,12 +208,15 @@ impl Engine {
 
         let previous = self.settings.edit(edit)?;
         let previous = &previous.tartarus.profiles[&self.active_profile];
-        if let Some(name) = new_active_name {
-            self.active_profile = name;
+        if let Some((name, new_name)) = renamed {
+            self.selection.rename(&name, &new_name);
+            if self.active_profile == name {
+                self.active_profile = new_name;
+            }
         }
-        self.send_actuation_points(Some(previous));
-        if !sets_light {
-            return Ok(Vec::new());
+        let device_commands = self.follow_selection(previous);
+        if !sets_light || !device_commands.is_empty() {
+            return Ok(device_commands);
         }
 
         let lighting = self.profile().lighting.clone();
@@ -237,18 +233,14 @@ impl Engine {
         if !self.settings.live().tartarus.profiles.contains_key(name) {
             return Err(Refusal::NoSuchProfile { name: name.clone() });
         }
-        Ok(self.activate_profile(name))
+        Ok(self.choose_profile(name))
     }
 
     /// Back to the last saved config.
     pub fn discard(&mut self) -> Result<Vec<DeviceCommand>, Refusal> {
         let previous = self.settings.discard()?;
         let previous = &previous.tartarus.profiles[&self.active_profile];
-        let saved = &self.settings.live().tartarus;
-        if !saved.profiles.contains_key(&self.active_profile) {
-            self.active_profile = saved.default_profile.clone();
-        }
-        self.send_actuation_points(Some(previous));
+        self.follow_selection(previous);
         // The keypad may still show a discarded colour.
         Ok(vec![self.active_lighting_command()])
     }
@@ -266,6 +258,7 @@ impl Engine {
             settings: self.settings.state(),
             unsaved: self.settings.is_unsaved(),
             active_profile: self.active_profile.clone(),
+            focus: self.selection.focus().clone(),
             keypad: KeypadState {
                 has_pressure,
                 ..self.keypad.clone()
@@ -648,47 +641,28 @@ mod tests {
     }
 
     #[test]
-    fn profile_for_app_matches_linked_app_exactly() {
-        let engine = auto_switch_engine(true);
-        assert_eq!(engine.profile_for_app(&"game".into()), Some("fps".into()));
-        assert_eq!(engine.profile_for_app(&"other".into()), None);
-        assert_eq!(engine.profile_for_app(&"".into()), None);
-        assert_eq!(engine.profile_for_app(&"Game".into()), None);
-    }
-
-    #[test]
-    fn focusing_linked_app_switches_profile() {
-        let mut engine = auto_switch_engine(true);
-        assert_eq!(engine.active_profile(), "default");
-        let commands = engine.on_focused_app(&"game".into());
-        assert_eq!(engine.active_profile(), "fps");
-        assert_eq!(commands.len(), 1);
-    }
-
-    #[test]
-    fn focusing_unlinked_app_does_not_revert() {
-        let mut engine = auto_switch_engine(true);
-        engine.select_profile(&"fps".into()).unwrap();
-        assert_eq!(engine.active_profile(), "fps");
-        let commands = engine.on_focused_app(&"some-terminal".into());
-        assert_eq!(engine.active_profile(), "fps", "must not revert to default");
-        assert!(commands.is_empty());
-    }
-
-    #[test]
-    fn refocusing_same_linked_app_is_a_noop() {
-        let mut engine = auto_switch_engine(true);
-        engine.on_focused_app(&"game".into());
-        let commands = engine.on_focused_app(&"game".into());
-        assert!(commands.is_empty(), "re-focus must not re-emit lighting");
-    }
-
-    #[test]
-    fn auto_switch_disabled_does_nothing() {
+    fn only_another_profile_sets_the_light() {
         let mut engine = auto_switch_engine(false);
-        let commands = engine.on_focused_app(&"game".into());
+        let focus = |engine: &mut Engine, class: &str| {
+            let last_window = Some(class.into());
+            engine.on_focus(FocusState::Watching { last_window }).len()
+        };
+        let auto_switch = |enabled| Edit::SetAutoSwitch { enabled };
+        assert_eq!(focus(&mut engine, "game"), 0);
+        assert_eq!(engine.edit(auto_switch(true)).unwrap().len(), 1);
+        assert_eq!(engine.active_profile(), "fps");
+        assert_eq!(focus(&mut engine, "game"), 0);
+        assert_eq!(engine.select_profile(&"fps".into()).unwrap().len(), 0);
+
+        let rename = Edit::RenameProfile {
+            name: "fps".into(),
+            new_name: "shooter".into(),
+        };
+        assert_eq!(engine.edit(rename).unwrap().len(), 0);
+        assert_eq!(engine.active_profile(), "shooter");
+        assert_eq!(focus(&mut engine, "terminal"), 1);
         assert_eq!(engine.active_profile(), "default");
-        assert!(commands.is_empty());
+        assert_eq!(focus(&mut engine, "editor"), 0);
     }
 
     #[test]

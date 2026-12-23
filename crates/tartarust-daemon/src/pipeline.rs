@@ -130,8 +130,8 @@ pub fn spawn_engine(
                         // The keypad may have lost it with the power.
                         outputs.send_to_device([engine.active_lighting_command()]);
                     }
-                    EngineMessage::FocusedApp(window_class) => {
-                        outputs.send_to_device(engine.on_focused_app(&window_class));
+                    EngineMessage::Focus(focus) => {
+                        outputs.send_to_device(engine.on_focus(focus));
                     }
                     EngineMessage::Problem(problem) => engine.report(problem),
                     EngineMessage::KeypadAbsent => {

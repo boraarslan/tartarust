@@ -8,10 +8,6 @@ use std::path::PathBuf;
 
 pub use entry::{ensure_desktop_integration, install_desktop_cli};
 
-/// Also the Wayland `app_id` and the desktop entry's file name. Desktops match a window
-/// to its entry by these, so a difference costs the icon and the dock grouping.
-pub const WM_CLASS: &str = "tartarust-ui";
-
 const PRODUCT_NAME: &str = "tartarust";
 
 /// The headless harness sets this: a daemon started there would grab the real keypad.

@@ -31,12 +31,8 @@ fn main() {
         appfocus::spawn(engine_sender);
         tokio::task::spawn_blocking(move || {
             for message in engine_receiver {
-                if let EngineMessage::FocusedApp(class) = message {
-                    if class.is_empty() {
-                        println!("FocusedApp(<none>)");
-                    } else {
-                        println!("FocusedApp({class})");
-                    }
+                if let EngineMessage::Focus(focus) = message {
+                    println!("{focus:?}");
                 }
             }
         })

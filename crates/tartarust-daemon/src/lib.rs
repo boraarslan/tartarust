@@ -15,6 +15,7 @@ pub mod link;
 pub mod macros;
 pub mod output;
 pub mod pipeline;
+pub mod selection;
 pub mod services;
 pub mod settings;
 pub mod state;

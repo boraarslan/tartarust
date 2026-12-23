@@ -259,6 +259,7 @@ fn print_info() -> Result<()> {
         "daemon": daemon.0.daemon_build,
         "keypad": state.keypad,
         "active_profile": state.active_profile,
+        "focus": state.focus,
         "unsaved": state.unsaved,
         "config_error": config_error,
         "problems": problems,

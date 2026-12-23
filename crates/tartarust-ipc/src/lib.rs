@@ -36,7 +36,10 @@ pub use tartarust_protocol::control::{ControlId, GridKey, ThumbDirection};
 pub const BUILD_VERSION: &str = env!("TARTARUST_BUILD_VERSION");
 
 /// Raise it with every change to a message. `samples/` has one file per number.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
+
+/// What the desktop calls the window of the UI.
+pub const UI_WINDOW_CLASS: &str = "tartarust-ui";
 
 pub const MAX_LINE_BYTES: usize = 1024 * 1024;
 
@@ -118,6 +121,7 @@ pub struct DaemonState {
     /// The settings differ from the config file.
     pub unsaved: bool,
     pub active_profile: ProfileName,
+    pub focus: FocusState,
     pub keypad: KeypadState,
     pub problems: Vec<Problem>,
 }
@@ -130,6 +134,19 @@ pub enum Settings {
     Invalid {
         line: Option<usize>,
         reason: String,
+    },
+}
+
+/// Decides which linked profile is active.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum FocusState {
+    /// The desktop does not tell which window has the focus, so no profile follows it.
+    #[default]
+    Unavailable,
+    Watching {
+        /// `None` if no window has the focus. The window of the UI is left out.
+        last_window: Option<WindowClass>,
     },
 }
 
@@ -387,6 +404,9 @@ mod tests {
                 settings,
                 unsaved: true,
                 active_profile: "default".into(),
+                focus: FocusState::Watching {
+                    last_window: Some("game".into()),
+                },
                 keypad: KeypadState {
                     presence,
                     firmware: Some("v1.02".into()),

@@ -15,6 +15,7 @@ use gpui::{
     App, AppContext as _, Application, Bounds, WindowBounds, WindowDecorations, WindowOptions, size,
 };
 use gpui_component::Root;
+use tartarust_ipc::UI_WINDOW_CLASS;
 use tracing_subscriber::EnvFilter;
 
 use crate::model::AppState;
@@ -56,7 +57,7 @@ pub fn run_app() {
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     window_decorations: Some(WindowDecorations::Client),
-                    app_id: Some(desktop::WM_CLASS.into()),
+                    app_id: Some(UI_WINDOW_CLASS.into()),
                     ..Default::default()
                 },
                 |window, app_context| {

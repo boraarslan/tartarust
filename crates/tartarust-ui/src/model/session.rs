@@ -286,7 +286,7 @@ fn replaces(request: &Request, earlier: &Request) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tartarust_ipc::{Config, GridKey, KeyActuation, KeypadState};
+    use tartarust_ipc::{Config, FocusState, GridKey, KeyActuation, KeypadState};
 
     fn daemon_state(profile_names: &[&str], active_profile: &str) -> DaemonState {
         let mut config = Config::default_single();
@@ -300,6 +300,7 @@ mod tests {
             settings: Settings::Loaded(Box::new(config)),
             unsaved: false,
             active_profile: active_profile.into(),
+            focus: FocusState::default(),
             keypad: KeypadState::default(),
             problems: Vec::new(),
         }

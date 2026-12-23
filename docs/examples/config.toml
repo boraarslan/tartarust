@@ -9,8 +9,9 @@
 
 version = 2
 
-# Focusing a window switches to the profile whose `linked_app` is the class of the window. Find a
-# class with `hyprctl activewindow` (Hyprland) or `xprop WM_CLASS` (X11).
+# While a window has the focus, the profile whose `linked_app` is the class of the window is active.
+# After that, the profile chosen last is active again. To find a class, run
+# `sleep 5; tartarust info` and focus the window; it is printed as `last_window`.
 auto_switch = true
 
 # The tray icon needs a tray host, such as waybar.

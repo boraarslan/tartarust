@@ -20,9 +20,10 @@ socket.
   hold-to-shift secondary layer.
 - **Chroma lighting** — brightness + effects (static / breathing / spectrum /
   wave / reactive / starlight) and per-key custom frames.
-- **Profiles** — multiple software profiles with optional per-application
-  auto-switching (the Pro has no onboard profile memory), plus portable
-  export/import (CLI or UI) for moving profiles between machines.
+- **Profiles** — multiple software profiles (the Pro has no onboard profile
+  memory), plus portable export/import (CLI or UI) for moving profiles between
+  machines. A profile linked to an application is active while that application
+  has the focus; after that, the profile you chose last is active again.
 - **Macros** — recorded key/button/delay sequences.
 - **Analog actuation** — per-key actuation points / dual-step, working out of
   the box: the byte→key map is a device-family constant and ships built into
@@ -117,10 +118,13 @@ nodes, in which case the daemon runs without the rule.
 ```sh
 # Inspect (safe — does not grab the device)
 tartarust discover            # list the Tartarus input nodes
-tartarust info                # daemon version, keypad, problems, key delays (JSON)
+tartarust info                # daemon version, keypad, focused window, problems, key delays (JSON)
 
-# Map your physical keys -> evdev names (for building binds)
+# Find the name of a control for the config file
 tartarust discover-keys       # grabs the keypad; prints each key and its place; Ctrl-C
+
+# Find the window class for a profile's linked app: focus the app within 5 seconds
+sleep 5; tartarust info       # printed as `last_window`
 
 # Make the keypad type again after the daemon was killed in analog mode
 tartarust restore-normal
@@ -138,7 +142,6 @@ tartarust auto-switch on
 tartarust profile export "MMO Grind" -o grind.toml
 tartarust profile import grind.toml            # add --force to overwrite
 tartarust profile import other-config.toml     # every profile of a config file
-                                               # profiles from an old install
 ```
 
 See [`docs/examples/config.toml`](docs/examples/config.toml) for the config
@@ -171,8 +174,7 @@ Built & hardware-validated: the protocol/HID layer (firmware read + all Chroma
 effects accepted by the device), the daemon as device-owner + IPC server, and the
 full UI wired to the daemon (with a graceful "daemon offline" path).
 
-In progress: per-application auto-switch, end-to-end validation of the remap
-pipeline, and hardening. Analog actuation ships with the built-in byte→key map
+In progress: end-to-end validation of the remap pipeline, and hardening. Analog actuation ships with the built-in byte→key map
 (hardware-confirmed, identical across units).
 
 ## License

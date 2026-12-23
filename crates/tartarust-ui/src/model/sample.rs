@@ -1,6 +1,6 @@
 use tartarust_ipc::{
-    Config, DaemonState, Effect, KeypadPresence, KeypadState, LightingState, Macro, MacroStep,
-    Profile, Settings,
+    Config, DaemonState, Effect, FocusState, KeypadPresence, KeypadState, LightingState, Macro,
+    MacroStep, Profile, Settings,
 };
 
 /// For the screenshot harness.
@@ -56,6 +56,7 @@ pub fn sample_state() -> DaemonState {
         settings: Settings::Loaded(Box::new(config)),
         unsaved: false,
         active_profile: "default".into(),
+        focus: FocusState::default(),
         keypad: KeypadState {
             presence: KeypadPresence::Attached,
             firmware: Some("v1.02".into()),

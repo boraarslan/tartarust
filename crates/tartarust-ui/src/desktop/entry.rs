@@ -2,7 +2,9 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use super::{PRODUCT_NAME, WM_CLASS, exec_line, is_set, xdg_directory};
+use tartarust_ipc::UI_WINDOW_CLASS;
+
+use super::{PRODUCT_NAME, exec_line, is_set, xdg_directory};
 
 const NO_INSTALL_VARIABLE: &str = "TARTARUST_UI_NO_DESKTOP_INSTALL";
 
@@ -65,7 +67,8 @@ fn install_target() -> Result<(PathBuf, PathBuf), &'static str> {
 fn entry_path(data_directory: &Path) -> PathBuf {
     data_directory
         .join("applications")
-        .join(format!("{WM_CLASS}.desktop"))
+        // Desktops find the icon of a window through an entry with the name of its class.
+        .join(format!("{UI_WINDOW_CLASS}.desktop"))
 }
 
 fn icon_path(data_directory: &Path) -> PathBuf {
@@ -131,7 +134,7 @@ fn desktop_entry(executable: &Path) -> String {
          Icon={PRODUCT_NAME}\n\
          Terminal=false\n\
          Categories=Settings;HardwareSettings;\n\
-         StartupWMClass={WM_CLASS}\n",
+         StartupWMClass={UI_WINDOW_CLASS}\n",
         command = exec_line::quote(executable),
     )
 }
