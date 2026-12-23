@@ -3,21 +3,21 @@
 //!
 //! DRIVER mode silences only the grid: the thumb keys still arrive as HID reports
 //! on the boot interface, so the digital readers keep running beside this source
-//! and drop the codes in [`ClaimedKeys`]. Closing the fd does not leave DRIVER
-//! mode; only the [`AnalogReader`]'s Drop (or
-//! [`tartarust_hid::restore_normal_best_effort`]) restores NORMAL.
+//! and drop the codes in [`ClaimedKeys`]. The mode itself belongs to
+//! [`DeviceThread`](crate::device::DeviceThread).
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex, RwLock};
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use evdev::KeyCode;
 use tartarust_hid::AnalogReader;
 use tartarust_protocol::{ANALOG_KEY_COUNT, AnalogFrame};
 
+use crate::device::DeviceCommand;
 use crate::engine::parse_key;
 use crate::ipc_server::EngineMessage;
 use crate::state::{AnalogConfig, AnalogKey};
@@ -322,130 +322,57 @@ impl Actuator {
     }
 }
 
-/// Call [`AnalogSource::stop_and_join`] before `process::exit`, which skips the
-/// Drop that restores NORMAL.
-pub struct AnalogSource {
-    stop: Arc<AtomicBool>,
-    join: Option<JoinHandle<()>>,
-}
-
-impl AnalogSource {
-    pub fn stop_and_join(mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        if let Some(join) = self.join.take() {
-            let _ = join.join();
-        }
-    }
-}
-
-impl Drop for AnalogSource {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        if let Some(join) = self.join.take() {
-            let _ = join.join();
-        }
-    }
-}
-
-/// The reader is opened on the worker thread, which owns it, so its Drop restores
-/// NORMAL there. `claimed` is seeded before this returns, so no digital reader
-/// started afterwards sees an unseeded set.
+/// `claimed` is seeded before this returns, so no digital reader started afterwards sees an
+/// unseeded set. The keypad has to be in DRIVER mode already.
 pub fn spawn(
+    mut reader: AnalogReader,
     config: AnalogConfig,
     engine_sender: Sender<EngineMessage>,
-    armed: &'static AtomicBool,
+    device_sender: Sender<DeviceCommand>,
     snapshot: Arc<AnalogSnapshot>,
     updates: Receiver<ActuationUpdate>,
     claimed: ClaimedKeys,
-) -> Result<AnalogSource, tartarust_hid::HidError> {
-    let stop = Arc::new(AtomicBool::new(false));
+) {
     let poll_timeout = Duration::from_millis(config.poll_interval_ms.max(1));
-
     let mut actuator = Actuator::from_config(&config);
     publish_claimed(&actuator, &claimed);
+    snapshot.active.store(true, Ordering::SeqCst);
 
-    let (ready_sender, ready_receiver) =
-        std::sync::mpsc::channel::<Result<(), tartarust_hid::HidError>>();
-    let thread_stop = stop.clone();
-    let thread_armed = armed;
-    let thread_snapshot = snapshot;
-
-    let join = thread::Builder::new()
+    thread::Builder::new()
         .name("tartarust-analog".into())
         .spawn(move || {
-            // Armed before `open`, which sends the DRIVER command: a panic in
-            // between must still restore NORMAL. Over-arming is harmless.
-            thread_armed.store(true, Ordering::SeqCst);
-            let mut reader = match AnalogReader::open() {
-                Ok(opened) => {
-                    thread_snapshot.active.store(true, Ordering::SeqCst);
-                    let _ = ready_sender.send(Ok(()));
-                    opened
-                }
-                Err(error) => {
-                    // `open` restores NORMAL itself when it fails.
-                    thread_armed.store(false, Ordering::SeqCst);
-                    let _ = ready_sender.send(Err(error));
-                    return;
-                }
-            };
             tracing::info!(node = %reader.input_path().display(), "analog source running (DRIVER mode)");
-
             run_loop(
                 &mut reader,
                 &mut actuator,
                 &engine_sender,
-                &thread_stop,
                 poll_timeout,
-                &thread_snapshot,
+                &snapshot,
                 &updates,
                 &claimed,
             );
 
-            // Un-claimed before the reader drops: after a hidraw error the daemon
-            // keeps running and the grid resumes digital reports, which a stale
-            // set would swallow.
+            // The daemon keeps running after a hidraw error. In NORMAL mode the grid sends digital
+            // reports again, which a stale set would swallow.
             if let Ok(mut claimed_codes) = claimed.write() {
                 claimed_codes.clear();
             }
-            thread_snapshot.active.store(false, Ordering::SeqCst);
-
-            // Disarmed only after the drop, so the panic hook still covers the
-            // NORMAL send.
-            drop(reader);
-            thread_armed.store(false, Ordering::SeqCst);
-            tracing::debug!("analog source thread exiting");
+            snapshot.active.store(false, Ordering::SeqCst);
+            let _ = device_sender.send(DeviceCommand::Stop);
         })
         .expect("spawning analog source thread");
-
-    match ready_receiver.recv() {
-        Ok(Ok(())) => Ok(AnalogSource {
-            stop,
-            join: Some(join),
-        }),
-        Ok(Err(error)) => {
-            let _ = join.join();
-            Err(error)
-        }
-        Err(_) => {
-            let _ = join.join();
-            Err(tartarust_hid::HidError::DeviceNotFound)
-        }
-    }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_loop(
     reader: &mut AnalogReader,
     actuator: &mut Actuator,
     engine_sender: &Sender<EngineMessage>,
-    stop: &AtomicBool,
     poll_timeout: Duration,
     snapshot: &AnalogSnapshot,
     updates: &Receiver<ActuationUpdate>,
     claimed: &ClaimedKeys,
 ) {
-    while !stop.load(Ordering::SeqCst) {
+    loop {
         let mut applied_any = false;
         while let Ok(update) = updates.try_recv() {
             let read_at = Instant::now();

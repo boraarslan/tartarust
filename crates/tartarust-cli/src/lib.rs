@@ -26,6 +26,8 @@ enum CliCommand {
     Discover,
     /// Print each key event from the keypad (for building your config).
     DiscoverKeys,
+    /// Make the keypad type again if a killed daemon left it silent.
+    RestoreNormal,
     /// Run the remap engine + IPC server (grabs the device; needs udev rule).
     Run {
         /// Path to the config file (defaults to the XDG config location).
@@ -132,6 +134,7 @@ pub fn main() -> Result<()> {
     match command_line.command {
         CliCommand::Discover => run_daemon(&["discover".into()]),
         CliCommand::DiscoverKeys => run_daemon(&["discover-keys".into()]),
+        CliCommand::RestoreNormal => run_daemon(&["restore-normal".into()]),
         CliCommand::Run { config } => {
             let mut arguments = vec![OsString::from("run")];
             if let Some(path) = config {
@@ -218,7 +221,10 @@ async fn socket_command(command: CliCommand) -> Result<()> {
                 print_response(send(&socket, &Request::GetMacro { name }).await?)
             }
         },
-        CliCommand::Discover | CliCommand::DiscoverKeys | CliCommand::Run { .. } => unreachable!(),
+        CliCommand::Discover
+        | CliCommand::DiscoverKeys
+        | CliCommand::RestoreNormal
+        | CliCommand::Run { .. } => unreachable!(),
     }
     Ok(())
 }

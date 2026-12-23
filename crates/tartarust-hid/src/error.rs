@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use tartarust_protocol::device::DeviceMode;
 use tartarust_protocol::{ProtocolError, Status};
 use thiserror::Error;
 
@@ -7,6 +8,9 @@ use thiserror::Error;
 pub enum HidError {
     #[error("no Tartarus Pro control interface (1532:0244, interface 2) found")]
     DeviceNotFound,
+
+    #[error("another program controls the keypad through {path}")]
+    InUse { path: PathBuf },
 
     #[error("hidraw I/O error on {path}: {source}")]
     Io {
@@ -27,6 +31,12 @@ pub enum HidError {
 
     #[error("no answer to the command after {reads} reads")]
     NoAnswer { reads: u32 },
+
+    #[error("the keypad is in mode {reported:?} instead of {wanted:?}")]
+    WrongMode {
+        wanted: DeviceMode,
+        reported: DeviceMode,
+    },
 
     #[error("short control-IN read: device transferred {read} bytes, need >= {needed}")]
     ShortRead { read: usize, needed: usize },

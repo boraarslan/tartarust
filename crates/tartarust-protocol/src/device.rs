@@ -15,10 +15,14 @@ pub fn get_serial() -> RazerReport {
     Command::new(TransactionId::Standard, 0x00, 0x82, 0x16, &[]).to_report()
 }
 
-/// The HID keyboard mode the keypad powers on in.
-pub const DEVICE_MODE_NORMAL: u8 = 0x00;
-/// Stops normal keystroke HID and emits raw per-key pressure reports on USB interface 1.
-pub const DEVICE_MODE_DRIVER: u8 = 0x03;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum DeviceMode {
+    /// The HID keyboard mode the keypad powers on in.
+    Normal = 0x00,
+    /// Stops normal keystroke HID and emits raw per-key pressure reports on USB interface 1.
+    Driver = 0x03,
+}
 
 /// Response: arguments[0] = mode, arguments[1] = param.
 pub fn get_device_mode() -> RazerReport {
@@ -30,8 +34,23 @@ pub fn get_device_mode() -> RazerReport {
 ///
 /// A caller that sets DRIVER must restore NORMAL on exit, or the keypad stays mute. Restoring it may
 /// re-enumerate the device, so rediscover the control node if the descriptor drops.
-pub fn set_device_mode(mode: u8) -> RazerReport {
-    Command::new(TransactionId::Lighting, 0x00, 0x04, 0x02, &[mode, 0x00]).to_report()
+pub fn set_device_mode(mode: DeviceMode) -> RazerReport {
+    Command::new(
+        TransactionId::Lighting,
+        0x00,
+        0x04,
+        0x02,
+        &[mode as u8, 0x00],
+    )
+    .to_report()
+}
+
+pub fn parse_device_mode(response: &RazerReport) -> Result<DeviceMode, ProtocolError> {
+    match response.arguments[0] {
+        0x00 => Ok(DeviceMode::Normal),
+        0x03 => Ok(DeviceMode::Driver),
+        _ => Err(ProtocolError::BadResponse("unknown device mode")),
+    }
 }
 
 /// Brightness targets `ZERO_LED`, not the backlight LED that effects use.
@@ -128,7 +147,7 @@ mod tests {
 
     #[test]
     fn set_device_mode_exact_bytes() {
-        let bytes = set_device_mode(DEVICE_MODE_DRIVER).to_bytes().unwrap();
+        let bytes = set_device_mode(DeviceMode::Driver).to_bytes().unwrap();
         assert_eq!(bytes[0], 0x00, "status");
         assert_eq!(bytes[1], 0x1F, "transaction_id");
         assert_eq!([bytes[2], bytes[3]], [0x00, 0x00], "remaining_packets");
@@ -145,9 +164,13 @@ mod tests {
         assert_eq!(bytes[88], 0x05, "crc for DRIVER mode");
         assert_eq!(bytes[89], 0x00, "reserved");
 
-        let normal_bytes = set_device_mode(DEVICE_MODE_NORMAL).to_bytes().unwrap();
+        let normal_bytes = set_device_mode(DeviceMode::Normal).to_bytes().unwrap();
         assert_eq!(&normal_bytes[8..10], &[0x00, 0x00], "args = [NORMAL, 0x00]");
         assert_eq!(normal_bytes[88], 0x06, "crc for NORMAL mode");
+
+        for mode in [DeviceMode::Normal, DeviceMode::Driver] {
+            assert_eq!(parse_device_mode(&set_device_mode(mode)).unwrap(), mode);
+        }
     }
 
     #[test]

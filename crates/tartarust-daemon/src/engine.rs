@@ -1009,26 +1009,27 @@ impl Engine {
         let Some(profile) = self.profiles.get_mut(&name) else {
             return (error_response(format!("no such profile: {name}")), vec![]);
         };
-        let only_brightness_changed = profile.lighting.effect == lighting.effect
-            && profile.lighting.brightness != lighting.brightness;
-        profile.lighting = lighting.clone();
+        let previous = std::mem::replace(&mut profile.lighting, lighting.clone());
 
         let device_commands = if name != self.active_profile {
             vec![]
-        } else if only_brightness_changed {
-            // A brightness drag would otherwise need two USB commands per value.
-            vec![DeviceCommand::SetBrightness(lighting.brightness)]
-        } else {
+        } else if previous == lighting {
+            // Choosing the same colour again is how a user repairs a keypad that shows another.
             vec![DeviceCommand::ApplyLighting(lighting)]
+        } else {
+            vec![DeviceCommand::UpdateLighting(lighting)]
         };
         (Response::Ack, device_commands)
     }
 
     fn set_brightness(&mut self, level: u8) -> (Response, Vec<DeviceCommand>) {
-        if let Some(profile) = self.profiles.get_mut(&self.active_profile) {
-            profile.lighting.brightness = level;
-        }
-        (Response::Ack, vec![DeviceCommand::SetBrightness(level)])
+        let mut lighting = self
+            .profiles
+            .get(&self.active_profile)
+            .map(|profile| profile.lighting.clone())
+            .unwrap_or_default();
+        lighting.brightness = level;
+        self.set_lighting(None, lighting)
     }
 }
 
@@ -1726,23 +1727,20 @@ mod tests {
         assert_eq!(response, Response::Ack);
         assert_eq!(
             commands,
-            vec![DeviceCommand::ApplyLighting(lighting.clone())]
+            vec![DeviceCommand::UpdateLighting(lighting.clone())]
         );
 
         let (_, commands) = engine.apply(
             Request::SetLighting {
                 profile: Some("default".into()),
-                lighting: LightingState {
-                    brightness: 100,
-                    ..lighting.clone()
-                },
+                lighting: lighting.clone(),
             },
             "t",
         );
         assert_eq!(
             commands,
-            vec![DeviceCommand::SetBrightness(100)],
-            "an unchanged effect is not written again"
+            vec![DeviceCommand::ApplyLighting(lighting.clone())],
+            "choosing the same lighting again writes all of it"
         );
 
         let (inactive_response, inactive_commands) = engine.apply(
@@ -1761,7 +1759,13 @@ mod tests {
         let mut engine = single_profile_engine();
         let (response, commands) = engine.apply(Request::SetBrightness { level: 42 }, "t");
         assert_eq!(response, Response::Ack);
-        assert_eq!(commands, vec![DeviceCommand::SetBrightness(42)]);
+        assert_eq!(
+            commands,
+            vec![DeviceCommand::UpdateLighting(LightingState {
+                brightness: 42,
+                ..LightingState::default()
+            })]
+        );
 
         if let (Response::Lighting(lighting), _) =
             engine.apply(Request::GetLighting { profile: None }, "t")

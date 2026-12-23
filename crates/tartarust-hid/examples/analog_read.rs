@@ -2,8 +2,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use tartarust_hid::{AnalogReader, HidError};
+use tartarust_hid::{AnalogReader, HidError, KeypadControl, Transport};
 use tartarust_protocol::ANALOG_KEY_COUNT;
+use tartarust_protocol::device::DeviceMode;
 
 const CAPTURE_SECONDS: u64 = 8;
 
@@ -58,11 +59,8 @@ fn main() -> Result<()> {
     };
     println!("analog input interface: {}", reader.input_path().display());
 
-    match reader.device_mode() {
-        Ok(0x03) => println!("device mode: 0x03 (DRIVER) — analog enabled, control fd survived"),
-        Ok(mode) => println!("device mode: 0x{mode:02x} (expected 0x03 DRIVER)"),
-        Err(error) => eprintln!("note: could not read back device mode ({error})"),
-    }
+    // Back to NORMAL when this goes out of scope.
+    let _control = KeypadControl::open(Transport::open, DeviceMode::Driver)?;
 
     println!("\n>>> Polling interface 1 for analog frames for {CAPTURE_SECONDS}s. <<<");
     println!(">>> Press keys on the KEYPAD (not this terminal) to see pressure values. <<<\n");

@@ -15,7 +15,7 @@ use evdev::{AttributeSet, Device, EventType, InputEvent, KeyCode, KeyEvent};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use tartarust_daemon::analog_source::ClaimedKeys;
-use tartarust_daemon::device::{self, DeviceCommand};
+use tartarust_daemon::device::{DeviceCommand, DeviceThread};
 use tartarust_daemon::engine::Engine;
 use tartarust_daemon::input::{self, DeviceNode};
 use tartarust_daemon::ipc_server::{self, EngineMessage};
@@ -26,6 +26,7 @@ use tartarust_daemon::state::Config;
 use tartarust_hid::Transport;
 use tartarust_hid::fake::FakeKeypad;
 use tartarust_ipc::{DaemonStatus, Request, Response};
+use tartarust_protocol::device::DeviceMode;
 
 /// Set in CI, where a missing uinput has to fail instead of skipping the tests.
 const REQUIRE_UINPUT_VARIABLE: &str = "TARTARUST_REQUIRE_UINPUT";
@@ -103,7 +104,8 @@ pub fn spawn_device(
     engine_sender: &Sender<EngineMessage>,
 ) -> Sender<DeviceCommand> {
     let node = keypad.clone();
-    device::spawn(move || Ok(Transport::over(node)), engine_sender.clone())
+    let open = move || Ok(Transport::over(node.clone()));
+    DeviceThread::spawn(open, DeviceMode::Normal, engine_sender.clone()).commands
 }
 
 /// The engine between real uinput devices.

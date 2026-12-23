@@ -108,6 +108,9 @@ tartarust info                # firmware, serial, connection, key delays
 # Map your physical keys -> evdev names (for building binds)
 tartarust discover-keys       # grabs the keypad; prints KEY_* per press; Ctrl-C
 
+# Make the keypad type again after the daemon was killed in analog mode
+tartarust restore-normal
+
 # Run the daemon (grabs the device, applies your profile, serves IPC)
 tartarust run [--config PATH] # config defaults to $XDG_CONFIG_HOME/tartarust/config.toml
 

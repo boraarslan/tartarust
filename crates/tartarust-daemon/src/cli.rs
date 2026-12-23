@@ -12,11 +12,12 @@ use evdev::{Device, EventSummary, InputEvent};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::oneshot;
 
-use tartarust_hid::Transport;
+use tartarust_hid::{AnalogReader, Transport};
+use tartarust_protocol::device::DeviceMode;
 
 use crate::analog_source;
 use crate::appfocus;
-use crate::device;
+use crate::device::DeviceThread;
 use crate::engine::Engine;
 use crate::input::{self, NodeKind};
 use crate::ipc_server::{self, EngineMessage};
@@ -55,6 +56,8 @@ enum DaemonCommand {
     Discover,
     /// Grab the device and print each key event so you can map physical keys.
     DiscoverKeys,
+    /// Make the keypad type again if a killed daemon left it silent.
+    RestoreNormal,
 }
 
 pub fn main() -> Result<()> {
@@ -70,6 +73,11 @@ pub fn main() -> Result<()> {
         DaemonCommand::Run { config } => run(config),
         DaemonCommand::Discover => discover(),
         DaemonCommand::DiscoverKeys => discover_keys(),
+        DaemonCommand::RestoreNormal => {
+            tartarust_hid::ensure_mode(&Transport::open()?, DeviceMode::Normal)?;
+            println!("The keypad is in normal mode.");
+            Ok(())
+        }
     }
 }
 
@@ -122,12 +130,16 @@ fn run(config_path: Option<PathBuf>) -> Result<()> {
 
     let (engine_sender, engine_receiver) = mpsc::channel::<EngineMessage>();
 
+    let input_mode = config.input_mode;
     let mut analog_ipc = None;
     // Dropping a node releases its grab, so grabbed-but-unread nodes have to live
     // until the process exits.
     let mut grab_holds: Vec<input::DeviceNode> = Vec::new();
-    let analog = match config.input_mode {
+    let device_thread = match input_mode {
         InputMode::Digital => {
+            // Also ends a DRIVER mode that a killed daemon left behind.
+            let device_thread =
+                DeviceThread::spawn(Transport::open, DeviceMode::Normal, engine_sender.clone());
             let nodes = input::discover_required()?;
             let plan = input::plan_grabs(
                 &nodes
@@ -170,26 +182,37 @@ fn run(config_path: Option<PathBuf>) -> Result<()> {
                     "found the Tartarus Pro but no keyboard node to grab; remap is inactive"
                 );
             }
-            None
+            device_thread
         }
         InputMode::Analog => {
             tracing::info!(
                 "input_mode = analog: enabling DRIVER mode (hybrid: grid analog + \
                  thumb-area digital keys via evdev grab)"
             );
+            // Opened first, or the reports sent right after the mode change are lost.
+            let reader = AnalogReader::open().context(
+                "opening the pressure reports (is the device plugged in and accessible?)",
+            )?;
+            ANALOG_ARMED.store(true, Ordering::SeqCst);
+            let device_thread =
+                DeviceThread::spawn(Transport::open, DeviceMode::Driver, engine_sender.clone());
+            device_thread
+                .wait_until_open()
+                .context("switching the keypad to DRIVER mode")?;
+
             let snapshot = analog_source::AnalogSnapshot::new();
             let (update_sender, update_receiver) =
                 mpsc::channel::<analog_source::ActuationUpdate>();
             let drop_keys: analog_source::ClaimedKeys = Arc::new(RwLock::new(HashSet::new()));
-            let source = analog_source::spawn(
+            analog_source::spawn(
+                reader,
                 config.analog.clone(),
                 engine_sender.clone(),
-                &ANALOG_ARMED,
+                device_thread.commands.clone(),
                 snapshot.clone(),
                 update_receiver,
                 drop_keys.clone(),
-            )
-            .context("starting analog input source (is the device plugged in and accessible?)")?;
+            );
             analog_ipc = Some((snapshot, update_sender));
 
             let nodes = input::discover_required()?;
@@ -227,13 +250,9 @@ fn run(config_path: Option<PathBuf>) -> Result<()> {
                      digital binds are inactive (grid analog input still works)"
                 );
             }
-            Some(source)
+            device_thread
         }
     };
-
-    // Only now, because the analog source has just used the same control node, and two
-    // conversations at once would mix up their answers.
-    let device_sender = device::spawn(Transport::open, engine_sender.clone());
 
     let tray_enabled = config.tray;
 
@@ -247,7 +266,7 @@ fn run(config_path: Option<PathBuf>) -> Result<()> {
         engine_receiver,
         EngineOutputs {
             write_frame: move |frame: &[InputEvent]| virtual_keyboard.emit(frame),
-            device: device_sender,
+            device: device_thread.commands.clone(),
             services: service_sender.clone(),
         },
         DAEMON_VERSION,
@@ -286,11 +305,9 @@ fn run(config_path: Option<PathBuf>) -> Result<()> {
     });
 
     tracing::info!("signal received; shutting down");
-    // `process::exit` skips Drop, so the analog source is joined first to
-    // restore NORMAL mode.
-    if let Some(source) = analog {
-        tracing::info!("restoring device to NORMAL mode (joining analog source)");
-        source.stop_and_join();
+    // `process::exit` skips Drop, which is what restores NORMAL mode.
+    if input_mode == InputMode::Analog {
+        device_thread.stop();
     }
 
     let (done_sender, done_receiver) = oneshot::channel();

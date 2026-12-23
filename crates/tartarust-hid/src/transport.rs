@@ -1,7 +1,7 @@
 //! For this unnumbered report both SET and GET use a 91-byte hidraw buffer: report id 0x00 at byte
 //! 0 and the 90-byte report at bytes 1..91 (kernel `hidraw.rst` and `usbhid_get_raw_report`).
 
-use std::fs::{File, OpenOptions};
+use std::fs::{File, OpenOptions, TryLockError};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -51,7 +51,23 @@ pub struct HidrawNode {
 }
 
 impl HidrawNode {
+    /// Locks the node. The device has one buffer for answers, so two programs would read each
+    /// other's, and either could switch the mode under the other.
     pub fn open(path: &Path) -> Result<Self, HidError> {
+        let node = Self::open_without_lock(path)?;
+        node.file.try_lock().map_err(|error| match error {
+            TryLockError::WouldBlock => HidError::InUse {
+                path: path.to_path_buf(),
+            },
+            TryLockError::Error(source) => HidError::Io {
+                path: path.to_path_buf(),
+                source,
+            },
+        })?;
+        Ok(node)
+    }
+
+    pub(crate) fn open_without_lock(path: &Path) -> Result<Self, HidError> {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -268,6 +284,22 @@ mod tests {
         let mut answer = request.clone();
         answer.arguments[LED_ARGUMENT] = ZERO_LED;
         assert!(!is_answer_to(&answer, &request));
+    }
+
+    #[test]
+    fn a_node_has_one_owner() {
+        let path = std::env::temp_dir().join(format!("tartarust-lock-{}", std::process::id()));
+        std::fs::write(&path, "").unwrap();
+        let owner = HidrawNode::open(&path).unwrap();
+        assert!(matches!(
+            HidrawNode::open(&path),
+            Err(HidError::InUse { .. })
+        ));
+        assert!(HidrawNode::open_without_lock(&path).is_ok());
+
+        drop(owner);
+        assert!(HidrawNode::open(&path).is_ok());
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

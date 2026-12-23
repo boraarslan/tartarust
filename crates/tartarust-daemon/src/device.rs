@@ -1,91 +1,142 @@
+use std::ops::ControlFlow;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::thread;
-use std::time::Duration;
+use std::thread::{self, JoinHandle};
 
-use tartarust_hid::{ControlNode, HidError, Transport};
+use tartarust_hid::{ControlNode, HidError, KeypadControl, Transport};
 use tartarust_ipc::DeviceInfo;
 use tartarust_ipc::model::{Effect, LightingState, Rgb, WaveDirection};
-use tartarust_protocol::{RazerReport, device, lighting};
+use tartarust_protocol::device::{self, DeviceMode};
+use tartarust_protocol::{RazerReport, lighting};
 
 use crate::ipc_server::EngineMessage;
 
-const EPIPE_RETRY_DELAY: Duration = Duration::from_millis(20);
-
-/// The device accepts these directly; no driver-mode "acquire" step is needed
-/// first (verified on hardware).
+/// Lighting works in both modes of the keypad (verified on hardware).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeviceCommand {
+    /// Writes all of it, because the keypad may show something else.
     ApplyLighting(LightingState),
-    SetBrightness(u8),
+    /// Writes only what was not written yet.
+    UpdateLighting(LightingState),
+    /// Leaves DRIVER mode and ends the thread.
+    Stop,
 }
 
-/// One command takes about 16 ms on the keypad, so a slider produces values faster
-/// than they can be written. A newer value replaces one that still waits.
-#[derive(Default)]
-struct WaitingLighting {
-    effect: Option<Effect>,
-    brightness: Option<u8>,
+/// The only owner of the keypad's control node. Nothing else in the daemon may wait for it, except
+/// at start and exit: a command can block for seconds. What it learns about the device goes to the
+/// engine as a message.
+pub struct DeviceThread {
+    pub commands: Sender<DeviceCommand>,
+    opened: Receiver<Result<(), HidError>>,
+    thread: JoinHandle<()>,
 }
 
-impl WaitingLighting {
-    fn add(&mut self, command: DeviceCommand) {
-        match command {
-            DeviceCommand::ApplyLighting(lighting) => {
-                self.effect = Some(lighting.effect);
-                self.brightness = Some(lighting.brightness);
-            }
-            DeviceCommand::SetBrightness(level) => self.brightness = Some(level),
+impl DeviceThread {
+    pub fn spawn<Node: ControlNode + 'static>(
+        open: impl FnMut() -> Result<Transport<Node>, HidError> + Send + 'static,
+        mode: DeviceMode,
+        engine_sender: Sender<EngineMessage>,
+    ) -> Self {
+        let (commands, command_receiver) = mpsc::channel();
+        let (opened_sender, opened) = mpsc::channel();
+        let thread = thread::Builder::new()
+            .name("tartarust-device".into())
+            .spawn(move || match KeypadControl::open(open, mode) {
+                Ok(control) => {
+                    let _ = opened_sender.send(Ok(()));
+                    let device_info = read_info(&control.transport);
+                    let _ = engine_sender.send(EngineMessage::DeviceInfo(device_info));
+
+                    let mut writer = LightingWriter::default();
+                    while let Ok(command) = command_receiver.recv()
+                        && writer
+                            .handle(command, &command_receiver, &control.transport)
+                            .is_continue()
+                    {}
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "cannot control the keypad; lighting disabled");
+                    let _ = opened_sender.send(Err(error));
+                }
+            })
+            .expect("spawning device thread");
+
+        DeviceThread {
+            commands,
+            opened,
+            thread,
         }
+    }
+
+    /// Returns once the keypad has confirmed its mode.
+    pub fn wait_until_open(&self) -> Result<(), HidError> {
+        self.opened.recv().expect("the device thread reports once")
+    }
+
+    pub fn stop(self) {
+        let _ = self.commands.send(DeviceCommand::Stop);
+        let _ = self.thread.join();
     }
 }
 
-/// Nothing may wait for this thread: a command can block for seconds. What it learns
-/// about the device goes to the engine as a message.
-pub fn spawn<Node: ControlNode + 'static>(
-    open: impl FnOnce() -> Result<Transport<Node>, HidError> + Send + 'static,
-    engine_sender: Sender<EngineMessage>,
-) -> Sender<DeviceCommand> {
-    let (command_sender, command_receiver) = mpsc::channel();
-    thread::Builder::new()
-        .name("tartarust-device".into())
-        .spawn(move || match open() {
-            Ok(transport) => {
-                let device_info = read_info(&transport);
-                let _ = engine_sender.send(EngineMessage::DeviceInfo(device_info));
-                write_lighting(&transport, &command_receiver);
-            }
-            Err(error) => tracing::warn!(
-                ?error,
-                "device control interface unavailable; lighting disabled"
-            ),
-        })
-        .expect("spawning device thread");
-    command_sender
+/// Knows what the keypad was told last. A `None` is written with the next command.
+#[derive(Default)]
+struct LightingWriter {
+    written_effect: Option<Effect>,
+    written_brightness: Option<u8>,
 }
 
-fn write_lighting<Node: ControlNode>(
-    transport: &Transport<Node>,
-    command_receiver: &Receiver<DeviceCommand>,
-) {
-    let mut waiting = WaitingLighting::default();
-    while let Ok(command) = command_receiver.recv() {
-        waiting.add(command);
+impl LightingWriter {
+    /// Returns when the keypad shows the newest wanted lighting. A slider produces values faster
+    /// than the keypad takes them, about one in 16 ms, so older ones are skipped.
+    fn handle<Node: ControlNode>(
+        &mut self,
+        command: DeviceCommand,
+        newer_commands: &Receiver<DeviceCommand>,
+        transport: &Transport<Node>,
+    ) -> ControlFlow<()> {
+        let mut commands = vec![command];
+        let mut wanted = None;
+        let mut is_uncertain = false;
 
-        while waiting.effect.is_some() || waiting.brightness.is_some() {
-            command_receiver
-                .try_iter()
-                .for_each(|newer| waiting.add(newer));
-            if let Some(effect) = waiting.effect.take() {
-                send(transport, effect_report(&effect), "effect");
+        loop {
+            for command in commands.drain(..).chain(newer_commands.try_iter()) {
+                match command {
+                    DeviceCommand::ApplyLighting(lighting) => {
+                        *self = LightingWriter::default();
+                        wanted = Some(lighting);
+                    }
+                    DeviceCommand::UpdateLighting(lighting) => wanted = Some(lighting),
+                    DeviceCommand::Stop => return ControlFlow::Break(()),
+                }
             }
+            let Some(report) = wanted.as_ref().and_then(|wanted| self.next_report(wanted)) else {
+                break;
+            };
 
-            command_receiver
-                .try_iter()
-                .for_each(|newer| waiting.add(newer));
-            if let Some(level) = waiting.brightness.take() {
-                send(transport, device::set_brightness(level), "brightness");
+            if let Err(error) = transport.command(&report) {
+                tracing::warn!(%error, "the keypad did not confirm a lighting command");
+                is_uncertain |= !error.is_rejection();
             }
         }
+
+        if is_uncertain {
+            *self = LightingWriter::default();
+        }
+        ControlFlow::Continue(())
+    }
+
+    /// Counts a setting as written before the outcome is known, so that a value the keypad refuses
+    /// is not sent again and again.
+    fn next_report(&mut self, wanted: &LightingState) -> Option<RazerReport> {
+        if self.written_effect.as_ref() != Some(&wanted.effect) {
+            self.written_effect = Some(wanted.effect.clone());
+            return Some(effect_report(&wanted.effect));
+        }
+        if self.written_brightness != Some(wanted.brightness) {
+            self.written_brightness = Some(wanted.brightness);
+            return Some(device::set_brightness(wanted.brightness));
+        }
+        None
     }
 }
 
@@ -151,26 +202,11 @@ fn to_protocol_direction(direction: WaveDirection) -> lighting::WaveDirection {
     }
 }
 
-/// `Transport::command` does not retry an `EPIPE` stall in the send phase, which
-/// USB contention (such as the OpenRazer kernel module) can cause.
-fn send<Node: ControlNode>(transport: &Transport<Node>, report: RazerReport, what: &str) {
-    match transport.command(&report) {
-        Ok(_) => {}
-        Err(error) if error.is_epipe_stall() => {
-            tracing::debug!(%what, "EPIPE stall on send; retrying once after backoff");
-            thread::sleep(EPIPE_RETRY_DELAY);
-            if let Err(error) = transport.command(&report) {
-                tracing::warn!(%what, ?error, "device command failed after EPIPE retry");
-            }
-        }
-        Err(error) => tracing::warn!(%what, ?error, "device command failed"),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tartarust_hid::HidError;
+    use std::time::Duration;
+    use tartarust_hid::fake::{Condition, FakeKeypad, Fault, SERIAL};
 
     #[test]
     fn every_effect_maps_to_a_report() {
@@ -294,12 +330,99 @@ mod tests {
         assert_eq!(report.arguments[2], 173, "brightness level byte mismatch");
     }
 
+    fn lighting(effect: Effect, brightness: u8) -> LightingState {
+        LightingState { effect, brightness }
+    }
+
+    /// Handles `commands` as if all of them were waiting, and returns what reached the keypad.
+    fn write(
+        writer: &mut LightingWriter,
+        keypad: &FakeKeypad,
+        commands: impl IntoIterator<Item = DeviceCommand>,
+    ) -> Vec<RazerReport> {
+        let earlier_writes = keypad.writes().len();
+        let (command_sender, command_receiver) = mpsc::channel();
+        for command in commands {
+            command_sender.send(command).unwrap();
+        }
+        let first = command_receiver.recv().unwrap();
+        let transport = Transport::over(keypad.clone());
+        let _ = writer.handle(first, &command_receiver, &transport);
+        keypad.writes().split_off(earlier_writes)
+    }
+
     #[test]
-    fn non_epipe_error_is_not_a_retriable_stall() {
-        let io_error = HidError::Io {
-            path: std::path::PathBuf::from("/dev/hidraw0"),
-            source: std::io::Error::from(std::io::ErrorKind::BrokenPipe),
+    fn only_the_newest_lighting_and_only_changes_are_written() {
+        let keypad = FakeKeypad::new(Duration::ZERO);
+        let mut writer = LightingWriter::default();
+        let waiting =
+            (1..=50).map(|level| DeviceCommand::UpdateLighting(lighting(Effect::Spectrum, level)));
+        assert_eq!(
+            write(&mut writer, &keypad, waiting),
+            [lighting::effect_spectrum(), device::set_brightness(50)]
+        );
+
+        let brighter = lighting(Effect::Spectrum, 60);
+        let update = DeviceCommand::UpdateLighting(brighter.clone());
+        assert_eq!(
+            write(&mut writer, &keypad, [update.clone()]),
+            [device::set_brightness(60)]
+        );
+        assert!(write(&mut writer, &keypad, [update]).is_empty());
+        assert_eq!(
+            write(
+                &mut writer,
+                &keypad,
+                [DeviceCommand::ApplyLighting(brighter)]
+            ),
+            [lighting::effect_spectrum(), device::set_brightness(60)]
+        );
+    }
+
+    #[test]
+    fn a_refused_value_is_not_repeated_but_a_lost_one_is() {
+        let keypad = FakeKeypad::new(Duration::ZERO);
+        let mut writer = LightingWriter::default();
+        let update = |level| DeviceCommand::UpdateLighting(lighting(Effect::Spectrum, level));
+
+        keypad.fail_next([Fault::Rejected]);
+        assert_eq!(
+            write(&mut writer, &keypad, [update(1)]),
+            [device::set_brightness(1)]
+        );
+        assert_eq!(
+            write(&mut writer, &keypad, [update(2)]),
+            [device::set_brightness(2)]
+        );
+
+        keypad.set_condition(Condition::Gone);
+        assert!(write(&mut writer, &keypad, [update(3)]).is_empty());
+        keypad.set_condition(Condition::Answering);
+        assert_eq!(
+            write(&mut writer, &keypad, [update(3)]),
+            [lighting::effect_spectrum(), device::set_brightness(3)]
+        );
+    }
+
+    #[test]
+    fn stopping_leaves_driver_mode() {
+        let keypad = FakeKeypad::new(Duration::ZERO);
+        let (engine_sender, engine_receiver) = mpsc::channel();
+        let node = keypad.clone();
+        let device_thread = DeviceThread::spawn(
+            move || Ok(Transport::over(node.clone())),
+            DeviceMode::Driver,
+            engine_sender,
+        );
+
+        device_thread.wait_until_open().unwrap();
+        assert_eq!(keypad.mode(), DeviceMode::Driver);
+        let Ok(EngineMessage::DeviceInfo(device_info)) = engine_receiver.recv() else {
+            panic!("expected the device report");
         };
-        assert!(!io_error.is_epipe_stall());
+        assert_eq!(device_info.serial.as_deref(), Some(SERIAL));
+
+        device_thread.stop();
+        assert_eq!(keypad.mode(), DeviceMode::Normal);
     }
 }

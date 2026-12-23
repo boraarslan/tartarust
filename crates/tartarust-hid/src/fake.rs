@@ -6,7 +6,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
 use nix::errno::Errno;
-use tartarust_protocol::{REPORT_SIZE, RazerReport, Status, device};
+use tartarust_protocol::device::{self, DeviceMode};
+use tartarust_protocol::{REPORT_SIZE, RazerReport, Status};
 
 use crate::error::HidError;
 use crate::transport::ControlNode;
@@ -49,6 +50,7 @@ struct FakeDevice {
 
 struct FakeState {
     condition: Condition,
+    mode: DeviceMode,
     faults: VecDeque<Fault>,
     writes: Vec<RazerReport>,
     previous_answer: RazerReport,
@@ -61,6 +63,7 @@ impl FakeKeypad {
             device: Arc::new(FakeDevice {
                 state: Mutex::new(FakeState {
                     condition: Condition::Answering,
+                    mode: DeviceMode::Normal,
                     faults: VecDeque::new(),
                     writes: Vec::new(),
                     previous_answer: RazerReport::new(),
@@ -79,6 +82,14 @@ impl FakeKeypad {
 
     pub fn fail_next(&self, faults: impl IntoIterator<Item = Fault>) {
         self.state().faults.extend(faults);
+    }
+
+    pub fn mode(&self) -> DeviceMode {
+        self.state().mode
+    }
+
+    pub fn set_mode(&self, mode: DeviceMode) {
+        self.state().mode = mode;
     }
 
     /// Every command that changed something, oldest first.
@@ -122,8 +133,15 @@ impl ControlNode for FakeKeypad {
             answer.arguments[..FIRMWARE.len()].copy_from_slice(&FIRMWARE);
         } else if *report == device::get_serial() {
             answer.arguments[..SERIAL.len()].copy_from_slice(SERIAL.as_bytes());
+        } else if *report == device::get_device_mode() {
+            answer.arguments[0] = state.mode as u8;
         } else if state.faults.front() != Some(&Fault::Rejected) {
             state.writes.push(report.clone());
+            for mode in [DeviceMode::Normal, DeviceMode::Driver] {
+                if *report == device::set_device_mode(mode) {
+                    state.mode = mode;
+                }
+            }
         }
         answer.update_crc();
         state.previous_answer = std::mem::replace(&mut state.answer, answer);

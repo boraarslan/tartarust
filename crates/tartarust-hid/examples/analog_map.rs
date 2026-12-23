@@ -2,8 +2,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::Result;
-use tartarust_hid::{AnalogReader, HidError};
+use tartarust_hid::{AnalogReader, HidError, KeypadControl, Transport};
 use tartarust_protocol::ANALOG_KEY_COUNT;
+use tartarust_protocol::device::DeviceMode;
 
 const PRESS_THRESHOLD: u8 = 0x10;
 /// Below [`PRESS_THRESHOLD`] so a value hovering near it does not chatter.
@@ -59,11 +60,8 @@ fn main() -> Result<()> {
         Err(error) => return Err(error.into()),
     };
 
-    match reader.device_mode() {
-        Ok(0x03) => {}
-        Ok(mode) => eprintln!("warning: device mode is 0x{mode:02x}, expected 0x03 (DRIVER)"),
-        Err(error) => eprintln!("note: could not read back device mode ({error})"),
-    }
+    // Back to NORMAL when this goes out of scope.
+    let _control = KeypadControl::open(Transport::open, DeviceMode::Driver)?;
 
     println!("DRIVER mode active on {}.", reader.input_path().display());
     println!("Press keypad keys ONE AT A TIME. Each release prints its byte index + peak.");
