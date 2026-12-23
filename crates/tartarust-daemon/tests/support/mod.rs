@@ -1,0 +1,336 @@
+//! Shared by the tests that run the daemon's own threads. No test looks for a real keypad.
+// Every test binary compiles this module and uses only a part of it.
+#![allow(dead_code)]
+
+use std::collections::HashSet;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+
+use evdev::uinput::VirtualDevice;
+use evdev::{AttributeSet, Device, EventType, KeyCode, KeyEvent};
+use tokio::sync::mpsc::UnboundedReceiver;
+
+use tartarust_daemon::analog_source::ClaimedKeys;
+use tartarust_daemon::device::{self, DeviceCommand};
+use tartarust_daemon::engine::Engine;
+use tartarust_daemon::input::{self, DeviceNode};
+use tartarust_daemon::ipc_server::{self, EngineMessage};
+use tartarust_daemon::output::{self, OutputCommand};
+use tartarust_daemon::pipeline::{self, EngineOutputs};
+use tartarust_daemon::services;
+use tartarust_daemon::state::Config;
+use tartarust_hid::Transport;
+use tartarust_hid::fake::FakeKeypad;
+use tartarust_ipc::{DaemonStatus, Request, Response};
+
+/// Set in CI, where a missing uinput has to fail instead of skipping the tests.
+const REQUIRE_UINPUT_VARIABLE: &str = "TARTARUST_REQUIRE_UINPUT";
+
+const NODE_DEADLINE: Duration = Duration::from_secs(2);
+const NODE_RETRY: Duration = Duration::from_millis(5);
+
+pub fn uinput_available() -> bool {
+    let probe =
+        VirtualDevice::builder().and_then(|builder| builder.name("tartarust-uinput-probe").build());
+    if let Err(error) = &probe {
+        assert!(
+            std::env::var_os(REQUIRE_UINPUT_VARIABLE).is_none(),
+            "{REQUIRE_UINPUT_VARIABLE} is set, but /dev/uinput cannot be used: {error}"
+        );
+        eprintln!("SKIPPED: /dev/uinput cannot be used here: {error}");
+    }
+    probe.is_ok()
+}
+
+/// A keyboard whose USB id is 0000:0000.
+pub fn build_keyboard(name: &str) -> VirtualDevice {
+    let keys: AttributeSet<KeyCode> = (KeyCode::KEY_ESC.0..=KeyCode::KEY_F1.0)
+        .map(KeyCode)
+        .collect();
+    VirtualDevice::builder()
+        .and_then(|builder| builder.name(name).with_keys(&keys))
+        .and_then(|builder| builder.build())
+        .expect("uinput keyboard")
+}
+
+pub fn node_path(device: &mut VirtualDevice) -> PathBuf {
+    let deadline = Instant::now() + NODE_DEADLINE;
+    while Instant::now() < deadline {
+        if let Ok(nodes) = device.enumerate_dev_nodes_blocking()
+            && let Some(event_node) = nodes.flatten().next()
+        {
+            return event_node;
+        }
+        std::thread::sleep(NODE_RETRY);
+    }
+    panic!("the event node of the virtual device never appeared in sysfs");
+}
+
+/// A new node belongs to root alone until udev has applied its rules.
+pub fn open_with_retry(path: &Path) -> Device {
+    let deadline = Instant::now() + NODE_DEADLINE;
+    loop {
+        match Device::open(path) {
+            Ok(device) => return device,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::PermissionDenied
+                    && Instant::now() < deadline =>
+            {
+                std::thread::sleep(NODE_RETRY);
+            }
+            Err(error) => panic!("opening {}: {error}", path.display()),
+        }
+    }
+}
+
+pub fn grabbed_node(path: &Path) -> DeviceNode {
+    drop(open_with_retry(path));
+    let mut node = input::open_node(path).expect("open source node");
+    input::grab_unchecked(&mut node).expect("grab source node");
+    node
+}
+
+pub fn no_claimed_keys() -> ClaimedKeys {
+    Arc::new(RwLock::new(HashSet::new()))
+}
+
+pub fn spawn_device(
+    keypad: &FakeKeypad,
+    engine_sender: &Sender<EngineMessage>,
+) -> Sender<DeviceCommand> {
+    let node = keypad.clone();
+    device::spawn(move || Ok(Transport::over(node)), engine_sender.clone())
+}
+
+/// The engine between real uinput devices.
+pub struct Loopback {
+    pub engine_sender: Sender<EngineMessage>,
+    sink: Device,
+}
+
+impl Loopback {
+    pub fn start(config: Config) -> Self {
+        let output_handle = output::spawn().expect("output device");
+        let keys = output_handle.sender();
+        let sink_path = output_handle
+            .node_paths()
+            .first()
+            .cloned()
+            .expect("the output device never appeared in sysfs");
+        // Dropping the handle joins the output thread, which runs as long as the engine
+        // thread holds a sender. A failing test would hang.
+        std::mem::forget(output_handle);
+
+        // Grabbed before the first key, or remapped keys would reach the focused window.
+        let mut sink = open_with_retry(&sink_path);
+        sink.grab().expect("grab the output device");
+        sink.set_nonblocking(true)
+            .expect("non-blocking output device");
+
+        let (engine_sender, engine_receiver) = mpsc::channel();
+        let outputs = EngineOutputs {
+            keys,
+            device: spawn_device(&FakeKeypad::new(Duration::ZERO), &engine_sender),
+            services: tokio::sync::mpsc::unbounded_channel().0,
+        };
+        pipeline::spawn_engine(Engine::new(config), engine_receiver, outputs, "test");
+        Loopback {
+            engine_sender,
+            sink,
+        }
+    }
+
+    /// Returns a keyboard whose keys go through the engine.
+    pub fn attach_keyboard(&self, claimed_keys: &ClaimedKeys) -> VirtualDevice {
+        let mut keyboard = build_keyboard("tartarust-test-source");
+        let node = grabbed_node(&node_path(&mut keyboard));
+        pipeline::spawn_reader(node, self.engine_sender.clone(), claimed_keys.clone());
+        keyboard
+    }
+
+    /// Waits until `expected_count` key events arrived or the time is up.
+    pub fn read_keys(&mut self, expected_count: usize, timeout: Duration) -> Vec<(KeyCode, i32)> {
+        let deadline = Instant::now() + timeout;
+        let mut received = Vec::new();
+        while received.len() < expected_count && Instant::now() < deadline {
+            match self.sink.fetch_events() {
+                Ok(events) => received.extend(
+                    events
+                        .filter(|event| event.event_type() == EventType::KEY)
+                        .map(|event| (KeyCode(event.code()), event.value())),
+                ),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(error) => panic!("reading the output device: {error}"),
+            }
+        }
+        received
+    }
+
+    pub fn expect_keys(&mut self, expected: &[(KeyCode, i32)], what: &str) {
+        let received = self.read_keys(expected.len(), Duration::from_secs(3));
+        assert_eq!(received, expected, "{what}");
+    }
+
+    pub fn expect_silence(&mut self, what: &str) {
+        let received = self.read_keys(1, Duration::from_millis(300));
+        assert!(received.is_empty(), "{what}; got {received:?}");
+    }
+}
+
+pub fn press(keyboard: &mut VirtualDevice, code: KeyCode) {
+    keyboard.emit(&[*KeyEvent::new(code, 1)]).unwrap();
+}
+
+pub fn release(keyboard: &mut VirtualDevice, code: KeyCode) {
+    keyboard.emit(&[*KeyEvent::new(code, 0)]).unwrap();
+}
+
+pub fn tap(keyboard: &mut VirtualDevice, code: KeyCode) {
+    press(keyboard, code);
+    release(keyboard, code);
+}
+
+/// The engine, the services, the IPC server and the device thread, connected as in the
+/// real daemon. Only the keypad's input nodes and the virtual keyboard are missing.
+pub struct TestDaemon {
+    pub engine_sender: Sender<EngineMessage>,
+    pub key_output: Receiver<OutputCommand>,
+    pub quit_receiver: UnboundedReceiver<()>,
+    pub keypad: FakeKeypad,
+    pub client: Client,
+    directory: PathBuf,
+}
+
+impl TestDaemon {
+    pub fn start(test_name: &str, config: Config, keypad: FakeKeypad) -> Self {
+        let directory =
+            std::env::temp_dir().join(format!("tartarust-{}-{test_name}", std::process::id()));
+        std::fs::create_dir_all(&directory).expect("test directory");
+        let config_path = directory.join("config.toml");
+        let socket = directory.join("socket");
+
+        let (engine_sender, engine_receiver) = mpsc::channel();
+        let (key_sender, key_output) = mpsc::channel();
+        let (service_sender, service_receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (quit_sender, quit_receiver) = tokio::sync::mpsc::unbounded_channel();
+        let outputs = EngineOutputs {
+            keys: key_sender,
+            device: spawn_device(&keypad, &engine_sender),
+            services: service_sender,
+        };
+        pipeline::spawn_engine(Engine::new(config), engine_receiver, outputs, "test");
+
+        let (ready_sender, ready_receiver) = mpsc::channel();
+        let server_sender = engine_sender.clone();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("tokio runtime");
+            runtime.block_on(async {
+                tokio::spawn(services::run(
+                    service_receiver,
+                    config_path,
+                    server_sender.clone(),
+                ));
+                let (listener, _lock) = ipc_server::bind(&socket).await.expect("bind socket");
+                ready_sender.send(()).expect("the test waits for this");
+                ipc_server::serve(listener, server_sender, quit_sender).await;
+            });
+        });
+        ready_receiver.recv().expect("the IPC server started");
+        let client = Client {
+            socket: directory.join("socket"),
+        };
+
+        TestDaemon {
+            engine_sender,
+            key_output,
+            quit_receiver,
+            keypad,
+            client,
+            directory,
+        }
+    }
+
+    pub fn config_path(&self) -> PathBuf {
+        self.directory.join("config.toml")
+    }
+
+    /// Presses and releases a key, and returns how long the press took to come out.
+    pub fn key_delay(&self, code: KeyCode) -> Duration {
+        let pressed_at = Instant::now();
+        for value in [1, 0] {
+            self.engine_sender
+                .send(EngineMessage::Input(code.0, value))
+                .expect("the engine runs");
+        }
+
+        let press = self.next_key();
+        let delay = pressed_at.elapsed();
+        assert_eq!([press, self.next_key()], [(code, 1), (code, 0)]);
+        delay
+    }
+
+    fn next_key(&self) -> (KeyCode, i32) {
+        let output = self
+            .key_output
+            .recv_timeout(Duration::from_secs(5))
+            .expect("a key must come out although something else is slow");
+        let OutputCommand::Emit(events) = output else {
+            panic!("expected a key, got a macro");
+        };
+        (KeyCode(events[0].code()), events[0].value())
+    }
+}
+
+impl Drop for TestDaemon {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.directory);
+    }
+}
+
+/// Opens a connection for each request, as the UI does.
+pub struct Client {
+    pub socket: PathBuf,
+}
+
+impl Client {
+    pub fn request(&self, request: &Request) -> Response {
+        let line = serde_json::to_string(request).expect("request serializes");
+        serde_json::from_str(&self.send_line(&line)).expect("reply parses")
+    }
+
+    pub fn send_line(&self, line: &str) -> String {
+        let mut stream = UnixStream::connect(&self.socket).expect("connect");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .expect("read timeout");
+        writeln!(stream, "{line}").expect("send");
+        let mut reply = String::new();
+        BufReader::new(stream).read_line(&mut reply).expect("reply");
+        reply
+    }
+
+    pub fn status(&self) -> DaemonStatus {
+        match self.request(&Request::GetStatus) {
+            Response::Status(status) => status,
+            other => panic!("expected a status, got {other:?}"),
+        }
+    }
+}
+
+/// Polls, because the device thread reports to the engine and not to the test.
+pub fn wait_until(what: &str, condition: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !condition() {
+        assert!(Instant::now() < deadline, "{what} did not happen");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}

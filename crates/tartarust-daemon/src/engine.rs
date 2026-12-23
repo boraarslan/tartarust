@@ -143,8 +143,9 @@ impl Engine {
         }
     }
 
-    pub fn mark_saved(&mut self) {
-        self.saved = self.config_snapshot();
+    /// Takes what was written, because edits can arrive while a save runs.
+    pub fn mark_saved(&mut self, written: Config) {
+        self.saved = written;
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -271,6 +272,12 @@ impl Engine {
             }
         }
         outcome
+    }
+
+    /// The keypad is gone or its nodes were revoked, so no key-up will arrive.
+    pub fn on_input_lost(&mut self) -> Outcome {
+        self.device_info.connected = false;
+        self.release_all()
     }
 
     pub fn release_all(&mut self) -> Outcome {
@@ -413,10 +420,9 @@ impl Engine {
                 self.set_profile_linked_app(name, linked_app)
             }
             Request::SetDefaultProfile { name } => self.set_default_profile(name),
-            // Only acked here: `pipeline::spawn_engine` does the disk write and the
-            // exit after `apply` returns.
-            Request::SaveProfile { .. } => (Response::Ack, vec![]),
-            Request::Shutdown => (Response::Ack, vec![]),
+            // The engine thread passes a save on before it gets here, and the IPC server
+            // ends the daemon once the client has its answer.
+            Request::SaveProfile { .. } | Request::Shutdown => (Response::Ack, vec![]),
             Request::DiscardChanges => self.discard_changes(),
             Request::SetThumbAxisMode { profile, mode } => self.set_thumb_axis_mode(profile, mode),
             Request::ExportProfile { name } => self.export_profile(name),
@@ -2200,6 +2206,24 @@ mod tests {
     }
 
     #[test]
+    fn lost_input_releases_keys_and_reads_as_disconnected() {
+        let mut engine = single_profile_engine();
+        engine.set_device_info(DeviceInfo {
+            firmware: Some("v1.02".into()),
+            serial: None,
+            connected: true,
+        });
+        engine.handle_key(KeyCode::KEY_X, 1);
+
+        let outcome = engine.on_input_lost();
+        assert_eq!(emitted_keys(&outcome), vec![(KeyCode::KEY_X.0, 0)]);
+        let (Response::Status(status), _) = engine.apply(Request::GetStatus, "t") else {
+            panic!("expected status");
+        };
+        assert!(!status.device_connected);
+    }
+
+    #[test]
     fn unsaved_is_a_saved_config_diff_and_manual_revert_clears_it() {
         let mut engine = Engine::new(layered_config(vec![], vec![]));
         let bind = |action: Option<BindAction>| Request::SetBind {
@@ -2234,8 +2258,17 @@ mod tests {
         assert!(commands.is_empty());
         assert!(engine.is_dirty());
 
-        engine.mark_saved();
+        let written = engine.config_snapshot();
+        engine.apply(bind(None), "v");
+        engine.mark_saved(written.clone());
+        assert!(
+            engine.is_dirty(),
+            "an edit made while a save runs is not saved"
+        );
+
+        engine.apply(bind(Some(BindAction::Disable)), "v");
         assert!(!engine.is_dirty());
+        assert_eq!(engine.config_snapshot(), written);
     }
 
     #[test]

@@ -4,11 +4,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, RwLock};
 use std::thread;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use evdev::{Device, EventSummary};
 use tokio::signal::unix::{Signal, SignalKind, signal};
+use tokio::sync::oneshot;
+
+use tartarust_hid::Transport;
 
 use crate::analog_source;
 use crate::appfocus;
@@ -17,11 +21,15 @@ use crate::engine::Engine;
 use crate::input::{self, NodeKind};
 use crate::ipc_server::{self, EngineMessage};
 use crate::output;
-use crate::pipeline;
+use crate::pipeline::{self, EngineOutputs};
+use crate::services::{self, ServiceRequest};
 use crate::state::{Config, InputMode};
 use crate::tray;
 
 const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// How long the exit waits for a save that is still running.
+const FINISH_DEADLINE: Duration = Duration::from_secs(2);
 
 /// Set while the device may be in DRIVER mode. Closing the fd does not leave that
 /// mode, so the panic hook has to send NORMAL before `abort()`.
@@ -89,7 +97,7 @@ fn run(config_path: Option<PathBuf>) -> Result<()> {
     // Do the fallible setup before grabbing or spawning the engine: a later early
     // return would drop `output`, whose Drop joins a thread that is still waiting
     // on the engine's sender, and deadlock while the keypad is grabbed.
-    let runtime = tokio::runtime::Builder::new_multi_thread()
+    let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .context("building tokio runtime")?;
@@ -113,7 +121,6 @@ fn run(config_path: Option<PathBuf>) -> Result<()> {
 
     let output = output::spawn().context("starting output device")?;
     let output_sender = output.sender();
-    let device = device::spawn();
 
     let (engine_sender, engine_receiver) = mpsc::channel::<EngineMessage>();
 
@@ -227,8 +234,9 @@ fn run(config_path: Option<PathBuf>) -> Result<()> {
         }
     };
 
-    let device_info = device.query_info();
-    let _ = engine_sender.send(EngineMessage::DeviceInfo(device_info));
+    // Only now, because the analog source has just used the same control node, and two
+    // conversations at once would mix up their answers.
+    let device_sender = device::spawn(Transport::open, engine_sender.clone());
 
     let tray_enabled = config.tray;
 
@@ -236,20 +244,30 @@ fn run(config_path: Option<PathBuf>) -> Result<()> {
     if let Some((snapshot, update_sender)) = analog_ipc.take() {
         engine.set_analog_ipc(snapshot, update_sender);
     }
-    let (quit_sender, mut quit_receiver) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let (service_sender, service_receiver) = tokio::sync::mpsc::unbounded_channel();
     let _engine_thread = pipeline::spawn_engine(
         engine,
         engine_receiver,
-        output_sender,
-        device,
-        config_path,
+        EngineOutputs {
+            keys: output_sender,
+            device: device_sender,
+            services: service_sender.clone(),
+        },
         DAEMON_VERSION,
-        quit_sender.clone(),
     );
 
+    let (quit_sender, mut quit_receiver) = tokio::sync::mpsc::unbounded_channel::<()>();
     runtime.block_on(async {
-        let server_sender = engine_sender.clone();
-        tokio::spawn(async move { ipc_server::serve(listener, server_sender).await });
+        tokio::spawn(services::run(
+            service_receiver,
+            config_path,
+            engine_sender.clone(),
+        ));
+        tokio::spawn(ipc_server::serve(
+            listener,
+            engine_sender.clone(),
+            quit_sender.clone(),
+        ));
 
         appfocus::spawn(engine_sender.clone());
 
@@ -276,6 +294,14 @@ fn run(config_path: Option<PathBuf>) -> Result<()> {
     if let Some(source) = analog {
         tracing::info!("restoring device to NORMAL mode (joining analog source)");
         source.stop_and_join();
+    }
+
+    let (done_sender, done_receiver) = oneshot::channel();
+    let _ = service_sender.send(ServiceRequest::Finish(done_sender));
+    let finished =
+        runtime.block_on(async { tokio::time::timeout(FINISH_DEADLINE, done_receiver).await });
+    if finished.is_err() {
+        tracing::warn!("a save was still running at exit; the previous config stays on disk");
     }
 
     // The engine thread cannot be joined: reader threads block in `fetch_events`

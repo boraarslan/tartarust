@@ -1,166 +1,177 @@
-use std::sync::mpsc;
-use std::thread;
+//! Requests over a real socket, handled by the daemon's own threads.
 
-use tartarust_daemon::engine::Engine;
-use tartarust_daemon::ipc_server::{self, EngineMessage};
+mod support;
+
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::process::Command;
+use std::time::Duration;
+
+use tartarust_daemon::ipc_server::EngineMessage;
 use tartarust_daemon::state::Config;
-use tartarust_ipc::{Request, Response};
+use tartarust_hid::fake::{Condition, FakeKeypad};
+use tartarust_ipc::{BindAction, Effect, Layer, LightingState, Request, Response};
+use tartarust_protocol::{device, lighting};
 
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
+use support::{TestDaemon, wait_until};
 
-async fn roundtrip(socket: &std::path::Path, line: &str) -> String {
-    let stream = UnixStream::connect(socket).await.expect("connect");
-    let (read_half, mut write_half) = stream.into_split();
-    let mut request_line = line.to_string();
-    request_line.push('\n');
-    write_half
-        .write_all(request_line.as_bytes())
-        .await
-        .expect("write");
-    write_half.flush().await.expect("flush");
-    let mut reader = BufReader::new(read_half).lines();
-    reader.next_line().await.expect("read").expect("a line")
+fn start(test_name: &str) -> TestDaemon {
+    let keypad = FakeKeypad::new(Duration::ZERO);
+    let daemon = TestDaemon::start(test_name, Config::default_single(), keypad);
+    wait_until("the device report", || {
+        daemon.client.status().device_connected
+    });
+    daemon
+}
+
+fn disable_key(key_name: &str) -> Request {
+    Request::SetBind {
+        profile: "default".into(),
+        layer: Layer::Base,
+        key_name: key_name.into(),
+        action: Some(BindAction::Disable),
+    }
+}
+
+/// Opening a named pipe for writing blocks until someone reads it, like a disk that does
+/// not answer. A save writes to this path first.
+fn block_saves(config_path: &Path) {
+    let status = Command::new("mkfifo")
+        .arg(config_path.with_extension("toml.tmp"))
+        .status()
+        .expect("mkfifo");
+    assert!(status.success());
 }
 
 #[test]
-fn ipc_server_handles_requests_over_a_real_socket() {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .unwrap();
+fn requests_are_answered() {
+    let daemon = start("requests");
 
-    let socket =
-        std::env::temp_dir().join(format!("tartarust-ipc-test-{}.sock", std::process::id()));
-    let _ = std::fs::remove_file(&socket);
-    let _ = std::fs::remove_file(socket.with_extension("lock"));
+    assert_eq!(daemon.client.request(&Request::Ping), Response::Pong);
+    let Response::Profiles(listing) = daemon.client.request(&Request::ListProfiles) else {
+        panic!("expected the profiles");
+    };
+    assert_eq!(listing.active, "default");
+    assert_eq!(listing.profiles.len(), 1);
 
-    let (engine_sender, engine_receiver) = mpsc::channel::<EngineMessage>();
-    let mut engine = Engine::new(Config::default_single());
-    let engine_thread = thread::spawn(move || {
-        for message in engine_receiver {
-            if let EngineMessage::Ipc(request, reply) = message {
-                let (response, _commands) = engine.apply(request, "test");
-                let _ = reply.send(response);
-            }
-        }
-    });
-
-    runtime.block_on(async {
-        tokio::time::timeout(std::time::Duration::from_secs(15), async {
-            let (listener, _lock) = ipc_server::bind(&socket).await.expect("bind");
-            let serve_sender = engine_sender.clone();
-            let server =
-                tokio::spawn(async move { ipc_server::serve(listener, serve_sender).await });
-
-            let pong = roundtrip(&socket, r#"{"kind":"ping"}"#).await;
-            assert_eq!(
-                serde_json::from_str::<Response>(&pong).unwrap(),
-                Response::Pong
-            );
-
-            let listing = roundtrip(&socket, r#"{"kind":"list_profiles"}"#).await;
-            match serde_json::from_str::<Response>(&listing).unwrap() {
-                Response::Profiles(profile_list) => {
-                    assert_eq!(profile_list.active, "default");
-                    assert_eq!(profile_list.profiles.len(), 1);
-                }
-                other => panic!("expected Profiles, got {other:?}"),
-            }
-
-            let request = serde_json::to_string(&Request::GetStatus).unwrap();
-            let status = roundtrip(&socket, &request).await;
-            assert!(matches!(
-                serde_json::from_str::<Response>(&status).unwrap(),
-                Response::Status(_)
-            ));
-
-            let rejection = roundtrip(&socket, "{ this is not json").await;
-            assert!(matches!(
-                serde_json::from_str::<Response>(&rejection).unwrap(),
-                Response::Error { .. }
-            ));
-
-            server.abort();
-        })
-        .await
-        .expect("IPC integration timed out (deadlock?)");
-    });
-
-    drop(engine_sender);
-    let _ = engine_thread.join();
-    let _ = std::fs::remove_file(&socket);
-    let _ = std::fs::remove_file(socket.with_extension("lock"));
+    let Response::DeviceInfo(device_info) = daemon.client.request(&Request::GetDeviceInfo) else {
+        panic!("expected the device");
+    };
+    assert_eq!(device_info.firmware.as_deref(), Some("v1.02"));
 }
 
 #[test]
-fn ipc_server_rejects_oversized_request_line() {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .unwrap();
+fn malformed_and_oversized_requests_are_refused() {
+    let daemon = start("refusals");
 
-    let socket = std::env::temp_dir().join(format!(
-        "tartarust-ipc-oversize-{}.sock",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&socket);
-    let _ = std::fs::remove_file(socket.with_extension("lock"));
+    let refusal = daemon.client.send_line("{ this is not json");
+    assert!(refusal.contains("malformed request"), "got {refusal}");
 
-    let (engine_sender, engine_receiver) = mpsc::channel::<EngineMessage>();
-    let mut engine = Engine::new(Config::default_single());
-    let engine_thread = thread::spawn(move || {
-        for message in engine_receiver {
-            if let EngineMessage::Ipc(request, reply) = message {
-                let (response, _commands) = engine.apply(request, "test");
-                let _ = reply.send(response);
-            }
-        }
+    let mut stream = UnixStream::connect(&daemon.client.socket).expect("connect");
+    // The server may close the connection before it has read everything.
+    let _ = stream.write_all(&vec![b'x'; 256 * 1024]);
+    let mut refusal = String::new();
+    let _ = stream.read_to_string(&mut refusal);
+    assert!(refusal.contains("exceeds"), "got {refusal}");
+
+    assert_eq!(daemon.client.request(&Request::Ping), Response::Pong);
+}
+
+#[test]
+fn shutdown_is_answered_before_the_daemon_ends() {
+    let mut daemon = start("shutdown");
+    assert!(daemon.quit_receiver.try_recv().is_err());
+
+    assert_eq!(daemon.client.request(&Request::Shutdown), Response::Ack);
+    assert_eq!(daemon.quit_receiver.blocking_recv(), Some(()));
+}
+
+#[test]
+fn a_save_is_on_disk_when_it_is_answered() {
+    let daemon = start("save");
+    daemon.client.request(&disable_key("KEY_A"));
+    assert!(daemon.client.status().unsaved_changes);
+
+    assert_eq!(
+        daemon.client.request(&Request::SaveProfile { name: None }),
+        Response::Ack
+    );
+    let saved = Config::load(&daemon.config_path()).expect("saved config");
+    assert_eq!(saved.profiles["default"].base["KEY_A"], BindAction::Disable);
+    assert!(!daemon.client.status().unsaved_changes);
+}
+
+#[test]
+fn a_failed_save_says_why_and_stays_unsaved() {
+    let daemon = start("failed-save");
+    std::fs::create_dir(daemon.config_path()).expect("a directory where the file belongs");
+    daemon.client.request(&disable_key("KEY_A"));
+
+    let Response::Error { message } = daemon.client.request(&Request::SaveProfile { name: None })
+    else {
+        panic!("the save must fail");
+    };
+    assert!(message.contains("config.toml"), "got {message}");
+    assert!(daemon.client.status().unsaved_changes);
+}
+
+#[test]
+fn everything_else_goes_on_while_a_save_and_the_device_hang() {
+    let daemon = start("hanging");
+    block_saves(&daemon.config_path());
+    daemon.keypad.set_condition(Condition::Stalled);
+
+    let client = &daemon.client;
+    std::thread::scope(|scope| {
+        let save = scope.spawn(|| client.request(&Request::SaveProfile { name: None }));
+        daemon.client.request(&Request::SetBrightness { level: 7 });
+        assert!(daemon.client.status().unsaved_changes);
+        daemon.key_delay(evdev::KeyCode::KEY_X);
+        assert!(!save.is_finished());
+
+        // Reading the pipe lets the save go on. It fails, because a pipe cannot be synced.
+        let pipe = daemon.config_path().with_extension("toml.tmp");
+        std::fs::read(pipe).expect("read what the save wrote");
+        assert!(matches!(save.join().unwrap(), Response::Error { .. }));
+    });
+    daemon.keypad.set_condition(Condition::Answering);
+}
+
+#[test]
+fn discard_brings_the_saved_light_back() {
+    let daemon = start("discard");
+    let brightness = |level: u8| device::set_brightness(level);
+    wait_until("the light at start", || {
+        daemon.keypad.writes() == [lighting::effect_spectrum(), brightness(255)]
     });
 
-    runtime.block_on(async {
-        tokio::time::timeout(std::time::Duration::from_secs(15), async {
-            let (listener, _lock) = ipc_server::bind(&socket).await.expect("bind");
-            let serve_sender = engine_sender.clone();
-            let server =
-                tokio::spawn(async move { ipc_server::serve(listener, serve_sender).await });
-
-            let stream = UnixStream::connect(&socket).await.expect("connect");
-            let (read_half, mut write_half) = stream.into_split();
-            let flood = vec![b'x'; 256 * 1024];
-            // The server may close mid-flood, so these can fail.
-            let _ = write_half.write_all(&flood).await;
-            let _ = write_half.flush().await;
-
-            let mut reader = BufReader::new(read_half).lines();
-            let line = reader.next_line().await.expect("read");
-            let reply = line
-                .expect("server must reply with an Error before closing the oversized connection");
-            assert!(
-                matches!(
-                    serde_json::from_str::<Response>(&reply).unwrap(),
-                    Response::Error { .. }
-                ),
-                "expected an Error reply for the oversized line, got: {reply}"
-            );
-
-            let pong = roundtrip(&socket, r#"{"kind":"ping"}"#).await;
-            assert_eq!(
-                serde_json::from_str::<Response>(&pong).unwrap(),
-                Response::Pong,
-                "daemon must keep serving after rejecting an oversized line"
-            );
-
-            server.abort();
-        })
-        .await
-        .expect("oversized-line test timed out");
+    daemon.client.request(&Request::SetLighting {
+        profile: Some("default".into()),
+        lighting: LightingState {
+            effect: Effect::None,
+            brightness: 7,
+        },
+    });
+    wait_until("the edited light", || {
+        daemon
+            .keypad
+            .writes()
+            .ends_with(&[lighting::effect_none(), brightness(7)])
     });
 
-    drop(engine_sender);
-    let _ = engine_thread.join();
-    let _ = std::fs::remove_file(&socket);
-    let _ = std::fs::remove_file(socket.with_extension("lock"));
+    daemon.client.request(&Request::DiscardChanges);
+    wait_until("the saved light", || {
+        daemon
+            .keypad
+            .writes()
+            .ends_with(&[lighting::effect_spectrum(), brightness(255)])
+    });
+}
+
+#[test]
+fn a_lost_keypad_reads_as_disconnected() {
+    let daemon = start("lost");
+    daemon.engine_sender.send(EngineMessage::InputLost).unwrap();
+    assert!(!daemon.client.status().device_connected);
 }

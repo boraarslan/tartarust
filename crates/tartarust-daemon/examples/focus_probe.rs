@@ -23,7 +23,7 @@ fn main() {
     println!("watching focus changes — focus other windows, Ctrl-C to stop\n");
 
     let (engine_sender, engine_receiver) = mpsc::channel::<EngineMessage>();
-    let runtime = tokio::runtime::Builder::new_multi_thread()
+    let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .expect("runtime");

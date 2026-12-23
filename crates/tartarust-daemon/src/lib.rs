@@ -10,5 +10,6 @@ pub mod ipc_server;
 pub mod macros;
 pub mod output;
 pub mod pipeline;
+pub mod services;
 pub mod state;
 pub mod tray;

@@ -6,9 +6,12 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
 
 use tartarust_ipc::{Request, Response};
+
+use crate::state::Config;
 
 /// Caps a client that never sends a newline: running out of memory would take
 /// the device grab down with the daemon.
@@ -25,7 +28,12 @@ pub enum EngineMessage {
     FocusedApp(String),
     /// Sent when an input source dies, so keys held at unplug do not stay stuck
     /// on the virtual device.
-    ReleaseAll,
+    InputLost,
+    SaveFinished {
+        /// The config that is now on disk, or why it is not.
+        outcome: Result<Box<Config>, String>,
+        reply_sender: oneshot::Sender<Response>,
+    },
 }
 
 /// Probing, unlinking and binding is check-then-act, so an flock on a sidecar
@@ -79,13 +87,18 @@ pub async fn bind(path: &Path) -> Result<(UnixListener, File)> {
     Ok((listener, lock))
 }
 
-pub async fn serve(listener: UnixListener, engine_sender: StdSender<EngineMessage>) {
+pub async fn serve(
+    listener: UnixListener,
+    engine_sender: StdSender<EngineMessage>,
+    quit_sender: UnboundedSender<()>,
+) {
     loop {
         match listener.accept().await {
             Ok((stream, _address)) => {
-                let connection_sender = engine_sender.clone();
+                let connection =
+                    handle_connection(stream, engine_sender.clone(), quit_sender.clone());
                 tokio::spawn(async move {
-                    if let Err(error) = handle_connection(stream, connection_sender).await {
+                    if let Err(error) = connection.await {
                         tracing::debug!(?error, "IPC connection closed with error");
                     }
                 });
@@ -101,6 +114,7 @@ pub async fn serve(listener: UnixListener, engine_sender: StdSender<EngineMessag
 async fn handle_connection(
     stream: UnixStream,
     engine_sender: StdSender<EngineMessage>,
+    quit_sender: UnboundedSender<()>,
 ) -> Result<()> {
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
@@ -122,13 +136,21 @@ async fn handle_connection(
             continue;
         }
 
-        let response = match serde_json::from_str::<Request>(&text) {
+        let request = serde_json::from_str::<Request>(&text);
+        let is_shutdown = matches!(request, Ok(Request::Shutdown));
+        let response = match request {
             Ok(request) => dispatch(request, &engine_sender).await,
             Err(error) => Response::Error {
                 message: format!("malformed request: {error}"),
             },
         };
-        write_response(&mut write_half, &response).await?;
+        let written = write_response(&mut write_half, &response).await;
+        if is_shutdown {
+            // Only now, so that the client has its answer before the socket goes away.
+            tracing::info!("shutdown requested over IPC");
+            let _ = quit_sender.send(());
+        }
+        written?;
     }
     Ok(())
 }

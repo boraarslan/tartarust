@@ -1,11 +1,13 @@
-use std::sync::mpsc::{Receiver, Sender};
-use std::thread::{self, JoinHandle};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
 use std::time::Duration;
 
-use tartarust_hid::Transport;
+use tartarust_hid::{ControlNode, HidError, Transport};
 use tartarust_ipc::DeviceInfo;
 use tartarust_ipc::model::{Effect, LightingState, Rgb, WaveDirection};
 use tartarust_protocol::{RazerReport, device, lighting};
+
+use crate::ipc_server::EngineMessage;
 
 const EPIPE_RETRY_DELAY: Duration = Duration::from_millis(20);
 
@@ -17,131 +19,85 @@ pub enum DeviceCommand {
     SetBrightness(u8),
 }
 
-pub struct DeviceHandle {
-    job_sender: Sender<Job>,
-    join: Option<JoinHandle<()>>,
+/// One command takes about 16 ms on the keypad, so a slider produces values faster
+/// than they can be written. A newer value replaces one that still waits.
+#[derive(Default)]
+struct WaitingLighting {
+    effect: Option<Effect>,
+    brightness: Option<u8>,
 }
 
-enum Job {
-    Command(DeviceCommand),
-    Query(std::sync::mpsc::Sender<DeviceInfo>),
-}
-
-impl DeviceHandle {
-    pub fn send(&self, command: DeviceCommand) {
-        let _ = self.job_sender.send(Job::Command(command));
-    }
-
-    pub fn query_info(&self) -> DeviceInfo {
-        let (reply_sender, reply_receiver) = std::sync::mpsc::channel();
-        if self.job_sender.send(Job::Query(reply_sender)).is_err() {
-            return DeviceInfo {
-                firmware: None,
-                serial: None,
-                connected: false,
-            };
-        }
-        reply_receiver.recv().unwrap_or(DeviceInfo {
-            firmware: None,
-            serial: None,
-            connected: false,
-        })
-    }
-
-    pub fn shutdown(mut self) {
-        self.stop();
-    }
-
-    fn stop(&mut self) {
-        // Dropping the real sender ends the thread's loop, so the join returns.
-        let (disconnected_sender, _unused_receiver) = std::sync::mpsc::channel();
-        self.job_sender = disconnected_sender;
-        if let Some(thread_handle) = self.join.take() {
-            let _ = thread_handle.join();
+impl WaitingLighting {
+    fn add(&mut self, command: DeviceCommand) {
+        match command {
+            DeviceCommand::ApplyLighting(lighting) => {
+                self.effect = Some(lighting.effect);
+                self.brightness = Some(lighting.brightness);
+            }
+            DeviceCommand::SetBrightness(level) => self.brightness = Some(level),
         }
     }
 }
 
-impl Drop for DeviceHandle {
-    fn drop(&mut self) {
-        self.stop();
-    }
-}
-
-pub fn spawn() -> DeviceHandle {
-    let (job_sender, job_receiver) = std::sync::mpsc::channel::<Job>();
-    let join = thread::Builder::new()
+/// Nothing may wait for this thread: a command can block for seconds. What it learns
+/// about the device goes to the engine as a message.
+pub fn spawn<Node: ControlNode + 'static>(
+    open: impl FnOnce() -> Result<Transport<Node>, HidError> + Send + 'static,
+    engine_sender: Sender<EngineMessage>,
+) -> Sender<DeviceCommand> {
+    let (command_sender, command_receiver) = mpsc::channel();
+    thread::Builder::new()
         .name("tartarust-device".into())
-        .spawn(move || device_loop(job_receiver))
-        .expect("spawning device thread");
-    DeviceHandle {
-        job_sender,
-        join: Some(join),
-    }
-}
-
-fn device_loop(job_receiver: Receiver<Job>) {
-    let mut transport = match Transport::open() {
-        Ok(opened) => {
-            tracing::info!(path = %opened.path().display(), "opened device control interface");
-            Some(opened)
-        }
-        Err(error) => {
-            tracing::warn!(
+        .spawn(move || match open() {
+            Ok(transport) => {
+                let device_info = read_info(&transport);
+                let _ = engine_sender.send(EngineMessage::DeviceInfo(device_info));
+                write_lighting(&transport, &command_receiver);
+            }
+            Err(error) => tracing::warn!(
                 ?error,
                 "device control interface unavailable; lighting disabled"
-            );
-            None
-        }
-    };
+            ),
+        })
+        .expect("spawning device thread");
+    command_sender
+}
 
-    for queued_job in job_receiver {
-        match queued_job {
-            Job::Command(DeviceCommand::ApplyLighting(state)) => {
-                if let Some(open_transport) = transport.as_mut() {
-                    apply_lighting(open_transport, &state);
-                }
+fn write_lighting<Node: ControlNode>(
+    transport: &Transport<Node>,
+    command_receiver: &Receiver<DeviceCommand>,
+) {
+    let mut waiting = WaitingLighting::default();
+    while let Ok(command) = command_receiver.recv() {
+        waiting.add(command);
+
+        while waiting.effect.is_some() || waiting.brightness.is_some() {
+            command_receiver
+                .try_iter()
+                .for_each(|newer| waiting.add(newer));
+            if let Some(effect) = waiting.effect.take() {
+                send(transport, effect_report(&effect), "effect");
             }
-            Job::Command(DeviceCommand::SetBrightness(level)) => {
-                if let Some(open_transport) = transport.as_mut() {
-                    send(open_transport, device::set_brightness(level), "brightness");
-                }
-            }
-            Job::Query(reply) => {
-                let device_info = read_info(transport.as_ref());
-                let _ = reply.send(device_info);
+
+            command_receiver
+                .try_iter()
+                .for_each(|newer| waiting.add(newer));
+            if let Some(level) = waiting.brightness.take() {
+                send(transport, device::set_brightness(level), "brightness");
             }
         }
     }
-    tracing::debug!("device thread exiting; transport closed");
 }
 
-fn apply_lighting(transport: &Transport, state: &LightingState) {
-    send(transport, effect_report(&state.effect), "effect");
-    send(
-        transport,
-        device::set_brightness(state.brightness),
-        "brightness",
-    );
-}
-
-fn read_info(transport: Option<&Transport>) -> DeviceInfo {
-    let Some(open_transport) = transport else {
-        return DeviceInfo {
-            firmware: None,
-            serial: None,
-            connected: false,
-        };
-    };
-
+fn read_info<Node: ControlNode>(transport: &Transport<Node>) -> DeviceInfo {
     // An unplugged device keeps its fd open, so `connected` has to come from a
     // command that succeeds now.
-    let firmware = open_transport
+    let firmware = transport
         .command(&device::get_firmware_version())
         .ok()
         .map(|response| device::parse_firmware_version(&response).to_string());
     let connected = firmware.is_some();
-    let serial = open_transport
+    let serial = transport
         .command(&device::get_serial())
         .ok()
         .and_then(|response| device::parse_serial(&response).ok());
@@ -197,7 +153,7 @@ fn to_protocol_direction(direction: WaveDirection) -> lighting::WaveDirection {
 
 /// `Transport::command` does not retry an `EPIPE` stall in the send phase, which
 /// USB contention (such as the OpenRazer kernel module) can cause.
-fn send(transport: &Transport, report: RazerReport, what: &str) {
+fn send<Node: ControlNode>(transport: &Transport<Node>, report: RazerReport, what: &str) {
     match transport.command(&report) {
         Ok(_) => {}
         Err(error) if error.is_epipe_stall() => {

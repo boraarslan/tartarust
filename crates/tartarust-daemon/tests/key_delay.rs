@@ -1,0 +1,114 @@
+//! A key press must not wait for anything else the daemon does. These are the loads that
+//! once delayed keys by hundreds of milliseconds.
+
+mod support;
+
+use std::sync::Mutex;
+use std::sync::mpsc;
+use std::time::Duration;
+
+use evdev::KeyCode;
+
+use tartarust_daemon::state::Config;
+use tartarust_hid::fake::FakeKeypad;
+use tartarust_ipc::{BindAction, Request};
+use tartarust_protocol::device;
+
+use support::{TestDaemon, wait_until};
+
+/// What one USB command takes on the real keypad.
+const COMMAND_DURATION: Duration = Duration::from_millis(16);
+/// A press takes about 0.03 ms. Waiting for a single USB command would take 16 ms.
+const MEDIAN_LIMIT: Duration = Duration::from_millis(1);
+
+const DRAG_STEPS: u8 = 60;
+const FRAME: Duration = Duration::from_micros(16_667);
+/// The UI sends from a pool with one thread per CPU.
+const UI_WORKERS: usize = 16;
+
+/// Sends `requests` of every step as the UI does while a slider moves: each on its own
+/// connection, followed by a status request, without waiting for the one before.
+fn median_delay_while_dragging(
+    test_name: &str,
+    requests: impl Fn(u8) -> Vec<Request>,
+) -> (TestDaemon, Duration) {
+    let mut config = Config::default_single();
+    let profile = config.profiles.get_mut("default").unwrap();
+    for code in KeyCode::KEY_1.0..KeyCode::KEY_F1.0 {
+        profile
+            .base
+            .insert(format!("{:?}", KeyCode(code)), BindAction::Passthrough);
+    }
+    let daemon = TestDaemon::start(test_name, config, FakeKeypad::new(COMMAND_DURATION));
+
+    let (request_sender, request_receiver) = mpsc::channel::<Request>();
+    let request_queue = Mutex::new(request_receiver);
+    let client = &daemon.client;
+    let mut delays = std::thread::scope(|scope| {
+        for _ in 0..UI_WORKERS {
+            scope.spawn(|| {
+                loop {
+                    let next = request_queue.lock().unwrap().recv();
+                    let Ok(request) = next else { return };
+                    client.request(&request);
+                    client.status();
+                }
+            });
+        }
+
+        let mut delays = Vec::new();
+        for step in 0..DRAG_STEPS {
+            for request in requests(step) {
+                request_sender.send(request).unwrap();
+            }
+            delays.push(daemon.key_delay(KeyCode::KEY_X));
+            std::thread::sleep(FRAME);
+        }
+        drop(request_sender);
+        delays
+    });
+
+    delays.sort();
+    let median = delays[delays.len() / 2];
+    eprintln!(
+        "{test_name}: median {median:?}, slowest {:?}",
+        delays[delays.len() - 1]
+    );
+    (daemon, median)
+}
+
+#[test]
+fn dragging_the_brightness_does_not_delay_keys() {
+    let (daemon, median) = median_delay_while_dragging("drag-brightness", |step| {
+        vec![Request::SetBrightness { level: step }]
+    });
+    assert!(median < MEDIAN_LIMIT, "median {median:?}");
+
+    let last_value = device::set_brightness(DRAG_STEPS - 1);
+    wait_until("the last value", || {
+        daemon.keypad.writes().last() == Some(&last_value)
+    });
+}
+
+#[test]
+fn dragging_the_actuation_of_all_keys_does_not_delay_keys() {
+    let (_, median) = median_delay_while_dragging("drag-actuation", |step| {
+        (0..20)
+            .map(|index| Request::SetActuation {
+                index,
+                actuation_point: 60 + step,
+                release_point: 40,
+                second_actuation_point: None,
+                second_action: None,
+            })
+            .collect()
+    });
+    assert!(median < MEDIAN_LIMIT, "median {median:?}");
+}
+
+#[test]
+fn saving_does_not_delay_keys() {
+    let (_, median) =
+        median_delay_while_dragging("saving", |_| vec![Request::SaveProfile { name: None }]);
+    assert!(median < MEDIAN_LIMIT, "median {median:?}");
+}

@@ -481,7 +481,7 @@ fn run_loop(
                 for (code, value) in releases {
                     let _ = engine_sender.send(EngineMessage::Input(code.0, value));
                 }
-                let _ = engine_sender.send(EngineMessage::ReleaseAll);
+                let _ = engine_sender.send(EngineMessage::InputLost);
                 return;
             }
         }
