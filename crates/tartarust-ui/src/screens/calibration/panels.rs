@@ -189,7 +189,8 @@ fn selection_buttons(context: &Context<Calibration>) -> Div {
 }
 
 fn key_title(key: GridKey) -> String {
-    title_case_key(ControlId::Grid(key).factory_key())
+    let name = ControlId::Grid(key).factory_key();
+    title_case_key(name.expect("every grid key sends one"))
 }
 
 fn panel_title(title: String) -> Div {

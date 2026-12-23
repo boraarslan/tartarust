@@ -6,9 +6,9 @@ use std::time::Instant;
 use evdev::{InputEvent, KeyCode, KeyEvent};
 
 use tartarust_ipc::config::{Config, SecondStep};
-use tartarust_ipc::model::{BindAction, Macro, Profile, ThumbAxisMode};
+use tartarust_ipc::model::{BindAction, Macro, NagaProfile, Profile, ThumbAxisMode};
 use tartarust_ipc::names::{MacroName, ProfileName};
-use tartarust_protocol::control::{ControlId, ThumbDirection};
+use tartarust_protocol::control::{ControlId, RemappedDevice, ThumbDirection};
 
 use crate::controls::{ControlEvent, HoldKey, LinkKind, Stage, own_key};
 use crate::macros::{MacroEvent, Playback, Progress};
@@ -19,7 +19,8 @@ pub type Frame = Vec<InputEvent>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeyCommand {
-    SwitchProfile(ProfileName),
+    /// Of the device whose control was pressed.
+    SwitchProfile(RemappedDevice, ProfileName),
     LaunchProgram(Vec<String>),
 }
 
@@ -34,28 +35,39 @@ pub struct KeyOutcome {
 /// What the controls do now.
 #[derive(Clone, Copy)]
 pub struct Keymap<'config> {
-    profile: &'config Profile,
+    keypad: &'config Profile,
+    naga: &'config NagaProfile,
     macros: &'config BTreeMap<MacroName, Macro>,
 }
 
 impl<'config> Keymap<'config> {
-    pub fn new(config: &'config Config, active_profile: &ProfileName) -> Self {
+    /// With the active profile of each device.
+    pub fn new(
+        config: &'config Config,
+        keypad_profile: &ProfileName,
+        naga_profile: &ProfileName,
+    ) -> Self {
         Keymap {
-            profile: &config.tartarus.profiles[active_profile],
+            keypad: &config.tartarus.profiles[keypad_profile],
+            naga: &config.naga.profiles[naga_profile],
             macros: &config.macros,
         }
     }
 
     fn bind(&self, control: ControlId, is_hypershift_held: bool) -> Option<&'config BindAction> {
-        let hypershift = self.profile.hypershift.get(&control);
+        let (base, hypershift) = match control.device() {
+            RemappedDevice::Tartarus => (&self.keypad.base, &self.keypad.hypershift),
+            RemappedDevice::Naga => (&self.naga.base, &self.naga.hypershift),
+        };
         hypershift
+            .get(&control)
             .filter(|_| is_hypershift_held)
-            .or_else(|| self.profile.base.get(&control))
+            .or_else(|| base.get(&control))
     }
 
     fn second_step(&self, control: ControlId) -> Option<SecondStep> {
         match control {
-            ControlId::Grid(key) => self.profile.actuation_of(key).second_step,
+            ControlId::Grid(key) => self.keypad.actuation_of(key).second_step,
             _ => None,
         }
     }
@@ -143,7 +155,7 @@ impl KeyMachine {
     }
 
     fn bound_diagonals(&self, keymap: Keymap) -> Vec<ThumbDirection> {
-        if keymap.profile.thumb_axis_mode == ThumbAxisMode::Four {
+        if keymap.keypad.thumb_axis_mode == ThumbAxisMode::Four {
             return Vec::new();
         }
         let is_bound = |direction: &ThumbDirection| {
@@ -234,9 +246,10 @@ impl KeyMachine {
                 None => tracing::warn!(%name, "bind references undefined macro"),
             },
             Some(BindAction::SwitchProfile { name }) => {
-                outcome
-                    .commands
-                    .push(KeyCommand::SwitchProfile(name.clone()));
+                outcome.commands.push(KeyCommand::SwitchProfile(
+                    key.control.device(),
+                    name.clone(),
+                ));
             }
             Some(BindAction::LaunchProgram { command }) => {
                 outcome
@@ -244,7 +257,7 @@ impl KeyMachine {
                     .push(KeyCommand::LaunchProgram(command.clone()));
             }
             Some(BindAction::Disable) => {}
-            Some(BindAction::Passthrough) | None => pressed.push(own_key(key.control)),
+            Some(BindAction::Passthrough) | None => pressed.extend(own_key(key.control)),
         }
 
         for code in &pressed {
@@ -309,7 +322,7 @@ mod tests {
     #[test]
     fn links_share_no_holds() {
         let config = Config::default_single();
-        let keymap = Keymap::new(&config, &"default".into());
+        let keymap = Keymap::new(&config, &"default".into(), &"default".into());
         let mut keys = KeyMachine::default();
         let now = Instant::now();
         let on_keypad = HoldKey::keypad(ControlId::Grid(GridKey::at(0).unwrap()));

@@ -5,7 +5,7 @@ mod transfer;
 
 use gpui::prelude::*;
 use gpui::{App, Context, Div, Entity, Window, div};
-use tartarust_ipc::{Edit, ProfileName, WindowClass};
+use tartarust_ipc::{Edit, ProfileChange, ProfileName, WindowClass};
 
 use self::dialog::TransferDialog;
 use self::inline_edit::{EditedField, InlineEdit};
@@ -65,23 +65,20 @@ impl Profiles {
         self.commit_inline_edit(context);
         self.close_menu(context);
         let name = self.free_name("New Profile", context);
-        store::edit(&self.store, Edit::CreateProfile { name }, context);
+        store::change_profiles(&self.store, ProfileChange::Create { name }, context);
     }
 
     fn duplicate_profile(&mut self, source: ProfileName, context: &mut Context<Self>) {
         self.commit_inline_edit(context);
         self.close_menu(context);
         let new_name = self.free_name(&format!("{source} (copy)"), context);
-        store::edit(
-            &self.store,
-            Edit::DuplicateProfile { source, new_name },
-            context,
-        );
+        let duplicate = ProfileChange::Duplicate { source, new_name };
+        store::change_profiles(&self.store, duplicate, context);
     }
 
     fn delete_profile(&mut self, name: ProfileName, context: &mut Context<Self>) {
         self.close_menu(context);
-        store::edit(&self.store, Edit::DeleteProfile { name }, context);
+        store::change_profiles(&self.store, ProfileChange::Delete { name }, context);
     }
 
     fn activate_profile(&mut self, name: ProfileName, context: &mut Context<Self>) {
@@ -90,22 +87,18 @@ impl Profiles {
         store::switch_profile(&self.store, name, context);
     }
 
-    fn set_default_profile(&mut self, profile: ProfileName, context: &mut Context<Self>) {
+    fn set_default_profile(&mut self, name: ProfileName, context: &mut Context<Self>) {
         self.close_menu(context);
-        store::edit(&self.store, Edit::SetStartProfile { profile }, context);
+        store::change_profiles(&self.store, ProfileChange::UseAtStart { name }, context);
     }
 
     fn link_app(
         &mut self,
-        profile: ProfileName,
-        linked_app: Option<WindowClass>,
+        name: ProfileName,
+        app: Option<WindowClass>,
         context: &mut Context<Self>,
     ) {
-        let edit = Edit::SetLinkedApp {
-            profile,
-            linked_app,
-        };
-        store::edit(&self.store, edit, context);
+        store::change_profiles(&self.store, ProfileChange::LinkApp { name, app }, context);
     }
 
     /// Call before opening another editor, a menu or a dialog: the blur of the old field
@@ -123,11 +116,11 @@ impl Profiles {
         }
         match (edit.field, entered) {
             (EditedField::Name, Some(new_name)) => {
-                let rename = Edit::RenameProfile {
+                let rename = ProfileChange::Rename {
                     name: edit.profile,
                     new_name: new_name.into(),
                 };
-                store::edit(&self.store, rename, context);
+                store::change_profiles(&self.store, rename, context);
             }
             (EditedField::Name, None) => {}
             (EditedField::LinkedApp, linked_app) => {

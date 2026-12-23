@@ -3,9 +3,11 @@
 
 use tartarust_ipc::config::Config;
 use tartarust_ipc::names::ProfileName;
-use tartarust_ipc::{FocusState, UI_WINDOW_CLASS};
+use tartarust_ipc::{FocusState, RemappedDevice, UI_WINDOW_CLASS};
 
+/// Each device has its own.
 pub struct ProfileSelection {
+    device: RemappedDevice,
     focus: FocusState,
     chosen: ProfileName,
     /// Chosen while an app with a linked profile had the focus.
@@ -13,10 +15,11 @@ pub struct ProfileSelection {
 }
 
 impl ProfileSelection {
-    pub fn new(chosen: ProfileName) -> Self {
+    pub fn new(device: RemappedDevice, config: &Config) -> Self {
         ProfileSelection {
+            device,
             focus: FocusState::default(),
-            chosen,
+            chosen: config.default_profile(device).clone(),
             until_focus_moves: None,
         }
     }
@@ -41,15 +44,12 @@ impl ProfileSelection {
     }
 
     fn linked_profile<'config>(&self, config: &'config Config) -> Option<&'config ProfileName> {
-        let FocusState::Watching { last_window } = &self.focus else {
-            return None;
-        };
-        if !config.auto_switch || last_window.is_none() {
-            return None;
+        match &self.focus {
+            FocusState::Watching {
+                last_window: Some(app),
+            } if config.auto_switch => config.linked_profile(self.device, app),
+            _ => None,
         }
-        let mut profiles = config.tartarus.profiles.iter();
-        let (name, _) = profiles.find(|(_, profile)| profile.linked_app == *last_window)?;
-        Some(name)
     }
 
     /// The driver's own window does not count, so that a game keeps its profile while the user
@@ -81,19 +81,20 @@ impl ProfileSelection {
 
     /// Otherwise a new profile with the name of a deleted one would be active at once.
     pub fn forget_deleted(&mut self, config: &Config) {
-        let profiles = &config.tartarus.profiles;
-        if !profiles.contains_key(&self.chosen) {
-            self.chosen = config.tartarus.default_profile.clone();
+        if !config.has_profile(self.device, &self.chosen) {
+            self.chosen = config.default_profile(self.device).clone();
         }
         self.until_focus_moves
-            .take_if(|name| !profiles.contains_key(name));
+            .take_if(|name| !config.has_profile(self.device, name));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tartarust_ipc::Edit;
+    use tartarust_ipc::{Edit, ProfileChange};
+
+    const DEVICES: [RemappedDevice; 2] = [RemappedDevice::Tartarus, RemappedDevice::Naga];
 
     enum Step {
         Focus(&'static str),
@@ -108,28 +109,40 @@ mod tests {
     use Step::*;
 
     /// “fps” is linked to the app “game”.
-    fn config() -> Config {
+    fn config(device: RemappedDevice) -> Config {
         let mut config = Config::default_single();
-        for name in ["desk", "fps", "music"] {
-            let create = Edit::CreateProfile { name: name.into() };
-            config.apply(create).unwrap();
+        let create = |name: &str| ProfileChange::Create { name: name.into() };
+        let changes = [
+            create("desk"),
+            create("fps"),
+            create("music"),
+            link("fps", "game"),
+        ];
+        for change in changes {
+            config.apply(Edit::Profile { device, change }).unwrap();
         }
-        config.apply(link("fps", "game")).unwrap();
         config
     }
 
-    fn link(profile: &str, app: &str) -> Edit {
-        Edit::SetLinkedApp {
-            profile: profile.into(),
-            linked_app: Some(app.into()),
+    fn link(profile: &str, app: &str) -> ProfileChange {
+        ProfileChange::LinkApp {
+            name: profile.into(),
+            app: Some(app.into()),
         }
     }
 
+    /// Takes the steps on both devices, with the profile that each has to lead to.
     fn check(description: &str, steps: &[(Step, &str)]) {
-        let mut config = config();
-        let mut selection = ProfileSelection::new("default".into());
+        for device in DEVICES {
+            check_device(device, description, steps);
+        }
+    }
+
+    fn check_device(device: RemappedDevice, description: &str, steps: &[(Step, &str)]) {
+        let mut config = config(device);
+        let mut selection = ProfileSelection::new(device, &config);
         for (index, (step, expected)) in steps.iter().enumerate() {
-            let mut edit = |edit| config.apply(edit).unwrap();
+            let mut change = |change| config.apply(Edit::Profile { device, change }).unwrap();
             match step {
                 Focus(class) => selection.on_focus(FocusState::Watching {
                     last_window: Some((*class).into()),
@@ -137,20 +150,21 @@ mod tests {
                 NoWindow => selection.on_focus(FocusState::Watching { last_window: None }),
                 WatcherLost => selection.on_focus(FocusState::Unavailable),
                 Choose(name) => selection.choose((*name).into(), &config),
-                AutoSwitch(enabled) => edit(Edit::SetAutoSwitch { enabled: *enabled }),
-                Link(profile, app) => edit(link(profile, app)),
+                AutoSwitch(enabled) => config.auto_switch = *enabled,
+                Link(profile, app) => change(link(profile, app)),
                 Rename(name, new_name) => {
                     let (name, new_name) = (ProfileName::from(*name), ProfileName::from(*new_name));
                     selection.rename(&name, &new_name);
-                    edit(Edit::RenameProfile { name, new_name });
+                    change(ProfileChange::Rename { name, new_name });
                 }
-                Delete(name) => edit(Edit::DeleteProfile {
+                Delete(name) => change(ProfileChange::Delete {
                     name: (*name).into(),
                 }),
             }
             selection.forget_deleted(&config);
             let active = selection.active_profile(&config);
-            assert_eq!(active, *expected, "{description}, step {}", index + 1);
+            let step = index + 1;
+            assert_eq!(active, *expected, "{device:?}, {description}, step {step}");
         }
     }
 
@@ -208,7 +222,8 @@ mod tests {
             ],
         );
 
-        let mut selection = ProfileSelection::new("default".into());
+        let config = Config::default_single();
+        let mut selection = ProfileSelection::new(RemappedDevice::Naga, &config);
         selection.on_focus(FocusState::Watching {
             last_window: Some(UI_WINDOW_CLASS.into()),
         });

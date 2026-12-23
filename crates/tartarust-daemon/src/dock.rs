@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
 use tartarust_hid::{ControlNode, DockControl, HidError, open_dock_notices};
-use tartarust_ipc::config::DockConfig;
+use tartarust_ipc::config::LiveLight;
 use tartarust_ipc::{MouseProduct, PairedMouse, Pairing, Problem, Refusal};
 use tartarust_protocol::dock::{self, LightSetting, Notice, Store};
 use tartarust_protocol::{RazerReport, device as keypad};
@@ -28,9 +28,9 @@ const NOTICE_BUFFER_LENGTH: usize = 64;
 
 pub enum DockMessage {
     /// The answer to [`DockEvent::Attached`].
-    Start(DockConfig),
+    Start(LiveLight),
     /// Only what has changed is written.
-    Light(DockConfig),
+    Light(LiveLight),
     /// The dock may have lost its live light with the power.
     Resumed,
     Pair(Reply),
@@ -126,7 +126,7 @@ struct LightSettings {
 struct Owner<Node: ControlNode> {
     control: DockControl<Node>,
     engine_sender: Sender<EngineMessage>,
-    wanted: DockConfig,
+    wanted: LiveLight,
     has_to_write: LightSettings,
     is_mouse_linked: bool,
     pairing: Pairing,
@@ -139,7 +139,7 @@ impl<Node: ControlNode> Owner<Node> {
         Owner {
             control,
             engine_sender,
-            wanted: DockConfig::default(),
+            wanted: LiveLight::default(),
             has_to_write: LightSettings::default(),
             is_mouse_linked: false,
             pairing: Pairing::Idle,
@@ -293,7 +293,7 @@ impl<Node: ControlNode> Owner<Node> {
     }
 
     /// Finds out what has to be written at the start.
-    fn start(&mut self, wanted: DockConfig) {
+    fn start(&mut self, wanted: LiveLight) {
         self.wanted = wanted;
         // The dock shows the charge of the mouse, and tells when that ends.
         let is_charging = self.is_mouse_linked
@@ -402,8 +402,8 @@ mod tests {
         (Owner::new(control, engine_sender), engine_receiver)
     }
 
-    fn green(brightness: Option<u8>) -> DockConfig {
-        DockConfig {
+    fn green(brightness: Option<u8>) -> LiveLight {
+        LiveLight {
             effect: Some(Effect::Static {
                 color: Rgb::new(0, 255, 0),
             }),
@@ -435,10 +435,10 @@ mod tests {
         let dock = FakeDock::new();
         let (mut owner, _events) = owner_of(&dock);
         let messages = [
-            DockMessage::Start(DockConfig::default()),
+            DockMessage::Start(LiveLight::default()),
             DockMessage::Resumed,
             DockMessage::Notice(Notice::ChargingEnded),
-            DockMessage::Light(DockConfig::default()),
+            DockMessage::Light(LiveLight::default()),
         ];
         for message in messages {
             assert_eq!(writes_after(&mut owner, &dock, message), 0);
@@ -457,7 +457,7 @@ mod tests {
         assert_eq!(writes(DockMessage::Resumed), 2);
 
         // As after Discard.
-        assert_eq!(writes(DockMessage::Light(DockConfig::default())), 2);
+        assert_eq!(writes(DockMessage::Light(LiveLight::default())), 2);
         assert_eq!(dock.light(), (SPECTRUM, 0xFF));
         assert!(dock.has_stored_light());
     }
@@ -469,7 +469,7 @@ mod tests {
         writes_after(&mut owner, &dock, DockMessage::Light(green(Some(40))));
 
         let (mut owner, _events) = owner_of(&dock);
-        let start = DockMessage::Start(DockConfig::default());
+        let start = DockMessage::Start(LiveLight::default());
         assert_eq!(writes_after(&mut owner, &dock, start), 2);
         assert_eq!(dock.light(), (SPECTRUM, 0xFF));
     }
@@ -478,7 +478,7 @@ mod tests {
     fn the_charge_is_shown_until_the_mouse_leaves_the_dock() {
         let dock = FakeDock::new();
         dock.charge();
-        for (wanted, expected) in [(DockConfig::default(), SPECTRUM), (green(None), STATIC)] {
+        for (wanted, expected) in [(LiveLight::default(), SPECTRUM), (green(None), STATIC)] {
             dock.charge();
             let (mut owner, _events) = owner_of(&dock);
             owner.read_slots();

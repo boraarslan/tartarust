@@ -95,8 +95,8 @@ pub fn spawn_engine(
                         let outcome = engine.edit(edit);
                         outputs.finish_change(&engine, outcome, reply_sender);
                     }
-                    EngineMessage::SelectProfile(profile, reply_sender) => {
-                        let outcome = engine.select_profile(&profile);
+                    EngineMessage::SelectProfile(device, profile, reply_sender) => {
+                        let outcome = engine.select_profile(device, &profile);
                         outputs.finish_change(&engine, outcome, reply_sender);
                     }
                     EngineMessage::Discard(reply_sender) => {

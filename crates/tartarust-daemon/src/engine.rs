@@ -6,7 +6,8 @@ use tartarust_ipc::config::{Config, InputMode};
 use tartarust_ipc::model::Profile;
 use tartarust_ipc::names::ProfileName;
 use tartarust_ipc::{
-    DaemonState, DockState, Edit, FocusState, KeypadPresence, KeypadState, Problem, Refusal,
+    DaemonState, DockState, Edit, FocusState, KeypadPresence, KeypadState, NagaPresence, NagaState,
+    Problem, ProfileChange, Refusal, RemappedDevice,
 };
 use tartarust_protocol::control::GridKey;
 
@@ -33,12 +34,43 @@ pub struct Outcome {
     pub commands: Vec<Command>,
 }
 
+struct ActiveProfile {
+    selection: ProfileSelection,
+    /// What `selection` led to last.
+    name: ProfileName,
+}
+
+impl ActiveProfile {
+    fn new(device: RemappedDevice, config: &Config) -> Self {
+        ActiveProfile {
+            selection: ProfileSelection::new(device, config),
+            name: config.default_profile(device).clone(),
+        }
+    }
+
+    fn rename(&mut self, name: &ProfileName, new_name: &ProfileName) {
+        self.selection.rename(name, new_name);
+        if self.name == *name {
+            self.name = new_name.clone();
+        }
+    }
+
+    /// Has to be called after every change of the settings, the focus or the choice. Returns whether
+    /// another profile is active now.
+    fn follow_selection(&mut self, config: &Config) -> bool {
+        self.selection.forget_deleted(config);
+        let name = self.selection.active_profile(config);
+        let has_switched = name != self.name;
+        self.name = name;
+        has_switched
+    }
+}
+
 pub struct Engine {
     pub settings: SettingsStore,
     keys: KeyMachine,
-    selection: ProfileSelection,
-    /// What `selection` led to last.
-    active_profile: ProfileName,
+    keypad_profile: ActiveProfile,
+    naga_profile: ActiveProfile,
 
     keypad: KeypadState,
     analog_link: Option<AnalogLink>,
@@ -50,8 +82,8 @@ pub struct Engine {
 impl Engine {
     pub fn new(config: Config) -> Self {
         Engine {
-            selection: ProfileSelection::new(config.tartarus.default_profile.clone()),
-            active_profile: config.tartarus.default_profile.clone(),
+            keypad_profile: ActiveProfile::new(RemappedDevice::Tartarus, &config),
+            naga_profile: ActiveProfile::new(RemappedDevice::Naga, &config),
             settings: SettingsStore::new(config),
             keys: KeyMachine::default(),
             keypad: KeypadState::default(),
@@ -129,12 +161,22 @@ impl Engine {
         }
     }
 
-    pub fn active_profile(&self) -> &ProfileName {
-        &self.active_profile
+    pub fn active_profile(&self, device: RemappedDevice) -> &ProfileName {
+        match device {
+            RemappedDevice::Tartarus => &self.keypad_profile.name,
+            RemappedDevice::Naga => &self.naga_profile.name,
+        }
+    }
+
+    fn active_profile_mut(&mut self, device: RemappedDevice) -> &mut ActiveProfile {
+        match device {
+            RemappedDevice::Tartarus => &mut self.keypad_profile,
+            RemappedDevice::Naga => &mut self.naga_profile,
+        }
     }
 
     fn profile(&self) -> &Profile {
-        &self.settings.live().tartarus.profiles[&self.active_profile]
+        &self.settings.live().tartarus.profiles[&self.keypad_profile.name]
     }
 
     pub fn active_lighting_command(&self) -> DeviceCommand {
@@ -142,7 +184,11 @@ impl Engine {
     }
 
     pub fn on_control(&mut self, event: ControlEvent, now: Instant) -> Outcome {
-        let keymap = Keymap::new(self.settings.live(), &self.active_profile);
+        let keymap = Keymap::new(
+            self.settings.live(),
+            &self.keypad_profile.name,
+            &self.naga_profile.name,
+        );
         let outcome = self.keys.on_control(event, now, keymap);
         self.run_key_commands(outcome)
     }
@@ -153,7 +199,11 @@ impl Engine {
     }
 
     pub fn run_due(&mut self, now: Instant) -> Outcome {
-        let keymap = Keymap::new(self.settings.live(), &self.active_profile);
+        let keymap = Keymap::new(
+            self.settings.live(),
+            &self.keypad_profile.name,
+            &self.naga_profile.name,
+        );
         let outcome = self.keys.run_due(now, keymap);
         self.run_key_commands(outcome)
     }
@@ -162,9 +212,9 @@ impl Engine {
         let mut commands = Vec::new();
         for command in outcome.commands {
             match command {
-                KeyCommand::SwitchProfile(name) => {
-                    if self.settings.live().tartarus.profiles.contains_key(&name) {
-                        let device_commands = self.choose_profile(&name);
+                KeyCommand::SwitchProfile(device, name) => {
+                    if self.settings.live().has_profile(device, &name) {
+                        let device_commands = self.choose_profile(device, &name);
                         commands.extend(device_commands.into_iter().map(Command::DeviceCommand));
                     }
                 }
@@ -179,30 +229,37 @@ impl Engine {
         }
     }
 
-    fn choose_profile(&mut self, name: &ProfileName) -> Vec<DeviceCommand> {
+    fn choose_profile(&mut self, device: RemappedDevice, name: &ProfileName) -> Vec<DeviceCommand> {
         let previous = self.profile().clone();
-        self.selection.choose(name.clone(), self.settings.live());
-        self.follow_selection(&previous)
+        let active = match device {
+            RemappedDevice::Tartarus => &mut self.keypad_profile,
+            RemappedDevice::Naga => &mut self.naga_profile,
+        };
+        active.selection.choose(name.clone(), self.settings.live());
+        self.follow_selections(&previous)
     }
 
     pub fn on_focus(&mut self, focus: FocusState) -> Vec<DeviceCommand> {
         let previous = self.profile().clone();
-        self.selection.on_focus(focus);
-        let device_commands = self.follow_selection(&previous);
+        self.keypad_profile.selection.on_focus(focus.clone());
+        self.naga_profile.selection.on_focus(focus);
+        let device_commands = self.follow_selections(&previous);
         if !device_commands.is_empty() {
-            tracing::info!(focus = ?self.selection.focus(), profile = %self.active_profile, "the focus has changed the profile");
+            tracing::info!(
+                focus = ?self.keypad_profile.selection.focus(),
+                profile = %self.keypad_profile.name,
+                "the focus has changed the profile"
+            );
         }
         device_commands
     }
 
-    /// Has to be called after every change of the settings, the focus or the choice. `previous` is
-    /// the active profile as it was before. The light is only set if another one is active now.
-    fn follow_selection(&mut self, previous: &Profile) -> Vec<DeviceCommand> {
+    /// `previous` is the active profile of the keypad as it was before the change. Its light is only
+    /// set if another profile is active now.
+    fn follow_selections(&mut self, previous: &Profile) -> Vec<DeviceCommand> {
         let config = self.settings.live();
-        self.selection.forget_deleted(config);
-        let active_profile = self.selection.active_profile(config);
-        let has_switched = active_profile != self.active_profile;
-        self.active_profile = active_profile;
+        self.naga_profile.follow_selection(config);
+        let has_switched = self.keypad_profile.follow_selection(config);
         self.send_actuation_points(Some(previous));
         match has_switched {
             true => vec![self.active_lighting_command()],
@@ -213,14 +270,20 @@ impl Engine {
     /// A refused edit changes nothing.
     pub fn edit(&mut self, edit: Edit) -> Result<Vec<DeviceCommand>, Refusal> {
         self.settings.check()?;
-        let active = &self.active_profile;
         let mut renamed = None;
+        let active = &self.keypad_profile.name;
         let sets_light = match &edit {
-            Edit::DeleteProfile { name } if name == active => {
+            Edit::Profile {
+                device,
+                change: ProfileChange::Delete { name },
+            } if name == self.active_profile(*device) => {
                 return Err(Refusal::ActiveProfile { name: name.clone() });
             }
-            Edit::RenameProfile { name, new_name } => {
-                renamed = Some((name.clone(), new_name.clone()));
+            Edit::Profile {
+                device,
+                change: ProfileChange::Rename { name, new_name },
+            } => {
+                renamed = Some((*device, name.clone(), new_name.clone()));
                 false
             }
             Edit::SetEffect { profile, .. } | Edit::SetBrightness { profile, .. } => {
@@ -231,14 +294,11 @@ impl Engine {
         };
 
         let previous = self.settings.edit(edit)?;
-        let previous = &previous.tartarus.profiles[&self.active_profile];
-        if let Some((name, new_name)) = renamed {
-            self.selection.rename(&name, &new_name);
-            if self.active_profile == name {
-                self.active_profile = new_name;
-            }
+        let previous = &previous.tartarus.profiles[&self.keypad_profile.name];
+        if let Some((device, name, new_name)) = renamed {
+            self.active_profile_mut(device).rename(&name, &new_name);
         }
-        let device_commands = self.follow_selection(previous);
+        let device_commands = self.follow_selections(previous);
         if !sets_light || !device_commands.is_empty() {
             return Ok(device_commands);
         }
@@ -252,19 +312,23 @@ impl Engine {
         Ok(vec![command])
     }
 
-    pub fn select_profile(&mut self, name: &ProfileName) -> Result<Vec<DeviceCommand>, Refusal> {
+    pub fn select_profile(
+        &mut self,
+        device: RemappedDevice,
+        name: &ProfileName,
+    ) -> Result<Vec<DeviceCommand>, Refusal> {
         self.settings.check()?;
-        if !self.settings.live().tartarus.profiles.contains_key(name) {
+        if !self.settings.live().has_profile(device, name) {
             return Err(Refusal::NoSuchProfile { name: name.clone() });
         }
-        Ok(self.choose_profile(name))
+        Ok(self.choose_profile(device, name))
     }
 
     /// Back to the last saved config.
     pub fn discard(&mut self) -> Result<Vec<DeviceCommand>, Refusal> {
         let previous = self.settings.discard()?;
-        let previous = &previous.tartarus.profiles[&self.active_profile];
-        self.follow_selection(previous);
+        let previous = &previous.tartarus.profiles[&self.keypad_profile.name];
+        self.follow_selections(previous);
         // The keypad may still show a discarded colour.
         Ok(vec![self.active_lighting_command()])
     }
@@ -281,11 +345,16 @@ impl Engine {
         DaemonState {
             settings: self.settings.state(),
             unsaved: self.settings.is_unsaved(),
-            active_profile: self.active_profile.clone(),
-            focus: self.selection.focus().clone(),
+            active_profile: self.keypad_profile.name.clone(),
+            focus: self.keypad_profile.selection.focus().clone(),
             keypad: KeypadState {
                 has_pressure,
                 ..self.keypad.clone()
+            },
+            naga: NagaState {
+                active_profile: self.naga_profile.name.clone(),
+                presence: NagaPresence::Absent,
+                mouse: None,
             },
             dock: self.dock.clone(),
             problems,
@@ -359,8 +428,8 @@ mod tests {
 
     /// The control that types the key of this name by itself.
     fn control(key_name: &str) -> ControlId {
-        ControlId::all()
-            .find(|control| control.factory_key() == key_name)
+        ControlId::all_of(RemappedDevice::Tartarus)
+            .find(|control| control.factory_key() == Some(key_name))
             .expect("a key of the keypad")
     }
 
@@ -514,7 +583,7 @@ mod tests {
         engine.key(KeyCode::KEY_LEFTALT, 1);
         assert!(engine.keys.is_hypershift_held());
         engine.key(KeyCode::KEY_S, 1);
-        assert_eq!(engine.active_profile(), "p2");
+        assert_eq!(engine.active_profile(RemappedDevice::Tartarus), "p2");
         engine.key(KeyCode::KEY_S, 0);
         engine.key(KeyCode::KEY_LEFTALT, 0);
         assert!(
@@ -566,7 +635,7 @@ mod tests {
             vec![("p1", first_profile), ("p2", second_profile)],
         ));
         let outcome = engine.key(KeyCode::KEY_A, 1);
-        assert_eq!(engine.active_profile(), "p2");
+        assert_eq!(engine.active_profile(RemappedDevice::Tartarus), "p2");
         assert!(outcome.commands.iter().any(|command| matches!(
             command,
             Command::DeviceCommand(DeviceCommand::ApplyLighting(lighting)) if lighting.brightness == 100
@@ -639,11 +708,11 @@ mod tests {
         engine.edit(create("other")).unwrap();
         let start = Instant::now();
         engine.key_at(KeyCode::KEY_UP, 1, start);
-        assert_eq!(engine.active_profile(), "default");
+        assert_eq!(engine.active_profile(RemappedDevice::Tartarus), "default");
 
         let deadline = engine.next_deadline().unwrap();
         assert_eq!(engine.run_due(deadline).commands.len(), 1);
-        assert_eq!(engine.active_profile(), "other");
+        assert_eq!(engine.active_profile(RemappedDevice::Tartarus), "other");
         assert_eq!(engine.next_deadline(), None);
     }
 
@@ -675,18 +744,24 @@ mod tests {
         let auto_switch = |enabled| Edit::SetAutoSwitch { enabled };
         assert_eq!(focus(&mut engine, "game"), 0);
         assert_eq!(engine.edit(auto_switch(true)).unwrap().len(), 1);
-        assert_eq!(engine.active_profile(), "fps");
+        assert_eq!(engine.active_profile(RemappedDevice::Tartarus), "fps");
         assert_eq!(focus(&mut engine, "game"), 0);
-        assert_eq!(engine.select_profile(&"fps".into()).unwrap().len(), 0);
+        assert_eq!(
+            engine
+                .select_profile(RemappedDevice::Tartarus, &"fps".into())
+                .unwrap()
+                .len(),
+            0
+        );
 
-        let rename = Edit::RenameProfile {
+        let rename = of_keypad(ProfileChange::Rename {
             name: "fps".into(),
             new_name: "shooter".into(),
-        };
+        });
         assert_eq!(engine.edit(rename).unwrap().len(), 0);
-        assert_eq!(engine.active_profile(), "shooter");
+        assert_eq!(engine.active_profile(RemappedDevice::Tartarus), "shooter");
         assert_eq!(focus(&mut engine, "terminal"), 1);
-        assert_eq!(engine.active_profile(), "default");
+        assert_eq!(engine.active_profile(RemappedDevice::Tartarus), "default");
         assert_eq!(focus(&mut engine, "editor"), 0);
     }
 
@@ -699,8 +774,15 @@ mod tests {
         assert_eq!(emitted_keys(&press), vec![(KeyCode::KEY_UP.0, 1)]);
     }
 
+    fn of_keypad(change: ProfileChange) -> Edit {
+        Edit::Profile {
+            device: RemappedDevice::Tartarus,
+            change,
+        }
+    }
+
     fn create(name: &str) -> Edit {
-        Edit::CreateProfile { name: name.into() }
+        of_keypad(ProfileChange::Create { name: name.into() })
     }
 
     fn set_bind(key_name: &str, action: Option<BindAction>) -> Edit {
@@ -747,8 +829,10 @@ mod tests {
             emitted_keys(&engine.key(KeyCode::KEY_A, 1)),
             vec![(KeyCode::KEY_1.0, 1)]
         );
-        engine.select_profile(&"p2".into()).unwrap();
-        assert_eq!(engine.active_profile(), "p2");
+        engine
+            .select_profile(RemappedDevice::Tartarus, &"p2".into())
+            .unwrap();
+        assert_eq!(engine.active_profile(RemappedDevice::Tartarus), "p2");
         assert_eq!(
             emitted_keys(&engine.key(KeyCode::KEY_A, 0)),
             vec![(KeyCode::KEY_1.0, 0)]
@@ -855,22 +939,28 @@ mod tests {
     fn the_active_profile_keeps_its_place() {
         let mut engine = single_profile_engine();
         engine.edit(create("other")).unwrap();
-        engine.select_profile(&"other".into()).unwrap();
+        engine
+            .select_profile(RemappedDevice::Tartarus, &"other".into())
+            .unwrap();
         assert_eq!(
-            engine.edit(Edit::DeleteProfile {
+            engine.edit(of_keypad(ProfileChange::Delete {
                 name: "other".into()
-            }),
+            })),
             Err(Refusal::ActiveProfile {
                 name: "other".into()
             })
         );
-        let rename = Edit::RenameProfile {
+        let rename = of_keypad(ProfileChange::Rename {
             name: "other".into(),
             new_name: "new".into(),
-        };
+        });
         engine.edit(rename).unwrap();
-        assert_eq!(engine.active_profile(), "new");
-        assert!(engine.select_profile(&"other".into()).is_err());
+        assert_eq!(engine.active_profile(RemappedDevice::Tartarus), "new");
+        assert!(
+            engine
+                .select_profile(RemappedDevice::Tartarus, &"other".into())
+                .is_err()
+        );
     }
 
     /// Calibration belongs to the profile, so a switch changes it, too.
@@ -908,7 +998,9 @@ mod tests {
         engine.edit(create("other")).unwrap();
         engine.edit(set("other", 0xA0)).unwrap();
         assert_eq!(input_receiver.messages.try_iter().count(), 0);
-        engine.select_profile(&"other".into()).unwrap();
+        engine
+            .select_profile(RemappedDevice::Tartarus, &"other".into())
+            .unwrap();
         expect_update(deep(0xA0));
         engine.discard().unwrap();
         expect_update(KeyActuation::default());
@@ -926,7 +1018,9 @@ mod tests {
             std::slice::from_ref(&saved_light)
         );
         engine.edit(create("scratch")).unwrap();
-        engine.select_profile(&"scratch".into()).unwrap();
+        engine
+            .select_profile(RemappedDevice::Tartarus, &"scratch".into())
+            .unwrap();
         assert!(engine.state().unsaved);
         assert_eq!(engine.discard().unwrap(), [saved_light]);
         assert_eq!(engine.state(), before);
@@ -1112,7 +1206,9 @@ mod tests {
         engine.key_at(KeyCode::KEY_1, 1, start);
         engine.key_at(KeyCode::KEY_1, 0, start);
         engine.run_due(start + milliseconds(100));
-        engine.select_profile(&"other".into()).unwrap();
+        engine
+            .select_profile(RemappedDevice::Tartarus, &"other".into())
+            .unwrap();
 
         let stopped = engine.key_at(KeyCode::KEY_1, 1, start + milliseconds(150));
         assert_eq!(
@@ -1253,7 +1349,9 @@ mod tests {
                 let profile = ProfileName::from(["default", "other"][pick(2)]);
                 match pick(20) {
                     0 => {
-                        engine.select_profile(&profile).unwrap();
+                        engine
+                            .select_profile(RemappedDevice::Tartarus, &profile)
+                            .unwrap();
                     }
                     1 => {
                         let bind = Edit::SetBind {

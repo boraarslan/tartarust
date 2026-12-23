@@ -15,8 +15,8 @@ use tokio::sync::{oneshot, watch};
 use tartarust_ipc::config::Config;
 use tartarust_ipc::{
     BUILD_VERSION, DaemonState, Edit, FocusState, Greeting, GreetingReply, KeyDelays,
-    MAX_LINE_BYTES, MouseProduct, PROTOCOL_VERSION, Problem, ProfileName, Refusal, Request,
-    ServerMessage,
+    MAX_LINE_BYTES, MouseProduct, PROTOCOL_VERSION, Problem, ProfileName, Refusal, RemappedDevice,
+    Request, ServerMessage,
 };
 use tartarust_protocol::ANALOG_KEY_COUNT;
 
@@ -41,7 +41,7 @@ pub enum EngineMessage {
         read_at: Instant,
     },
     Edit(Edit, Reply),
-    SelectProfile(ProfileName, Reply),
+    SelectProfile(RemappedDevice, ProfileName, Reply),
     Save(Reply),
     Discard(Reply),
     GetKeyDelays(oneshot::Sender<KeyDelays>),
@@ -286,8 +286,8 @@ impl Connection {
                     .ask_engine(|reply| EngineMessage::Edit(edit, reply))
                     .await);
             }
-            Request::SelectProfile { profile } => {
-                let message = |reply| EngineMessage::SelectProfile(profile, reply);
+            Request::SelectProfile { device, profile } => {
+                let message = |reply| EngineMessage::SelectProfile(device, profile, reply);
                 return Ok(self.ask_engine(message).await);
             }
             Request::PairMouse => return Ok(self.ask_engine(EngineMessage::PairMouse).await),

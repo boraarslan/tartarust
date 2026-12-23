@@ -140,11 +140,14 @@ tartarust profile switch "MMO Grind"
 tartarust brightness 200
 tartarust lighting set static --color 00ff00
 tartarust auto-switch on
+tartarust bind key-01 KEY_LEFTCTRL KEY_C       # in the active profile; lasts until
+tartarust unbind key-01                        # a restart without `profile save`
+tartarust profile save
 
 # The Mouse Dock Pro: its light, and the mice paired to it
 tartarust lighting set static --color 00ff00 --device dock
 tartarust brightness 120 --device dock
-tartarust dock reset-light    # show the light that the dock has stored
+tartarust lighting reset --device dock     # show the light that the dock has stored
 tartarust dock pair           # with the mouse on 2.4 GHz and one of its buttons held
 tartarust dock unpair
 

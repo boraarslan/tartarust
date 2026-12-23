@@ -5,11 +5,48 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
+/// The devices whose controls can be bound. Each has profiles of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemappedDevice {
+    Tartarus,
+    Naga,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ControlId {
     Grid(GridKey),
     ThumbButton,
     Thumb(ThumbDirection),
+    Naga(NagaControl),
+}
+
+/// The left, right and wheel button, scrolling and the plate with two buttons are not here: they
+/// share a USB interface with the pointer, which stays with the desktop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum NagaControl {
+    DpiUp,
+    DpiDown,
+    ScrollMode,
+    AiPrompt,
+    /// Razer calls it the Hypershift button.
+    RingFinger,
+    /// Underneath the mouse.
+    ProfileButton,
+    TiltLeft,
+    TiltRight,
+    TwelvePlate(PlateKey),
+    SixPlate(PlateKey),
+}
+
+/// A button of a side plate, by the number that is printed on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct PlateKey(u8);
+
+impl PlateKey {
+    pub fn number(self) -> u8 {
+        self.0
+    }
 }
 
 /// One of the keys that report their pressure. The last one is the thumb's space key.
@@ -73,6 +110,14 @@ const fn grid(index: u8) -> ControlId {
     ControlId::Grid(GridKey(index))
 }
 
+const fn twelve_plate(number: u8) -> ControlId {
+    ControlId::Naga(NagaControl::TwelvePlate(PlateKey(number)))
+}
+
+const fn six_plate(number: u8) -> ControlId {
+    ControlId::Naga(NagaControl::SixPlate(PlateKey(number)))
+}
+
 /// Every control of the keypad, its text form, and the evdev name of the key that it sends by itself
 /// (recorded with firmware v1.02). The diagonals send none of theirs, which only name them in binds.
 #[rustfmt::skip]
@@ -108,21 +153,74 @@ const CONTROLS: [(ControlId, &str, &str); 29] = [
     (ControlId::Thumb(ThumbDirection::UpLeft), "thumb-up-left", "KEY_HOME"),
 ];
 
+/// The same for the Naga V3 Pro (recorded with firmware 1.00.09). The first eight send no key: what
+/// they do, the mouse does itself.
+#[rustfmt::skip]
+const NAGA_CONTROLS: [(ControlId, &str, Option<&str>); 26] = [
+    (ControlId::Naga(NagaControl::DpiUp), "dpi-up", None),
+    (ControlId::Naga(NagaControl::DpiDown), "dpi-down", None),
+    (ControlId::Naga(NagaControl::ScrollMode), "scroll-mode", None),
+    (ControlId::Naga(NagaControl::AiPrompt), "ai-prompt", None),
+    (ControlId::Naga(NagaControl::RingFinger), "ring-finger", None),
+    (ControlId::Naga(NagaControl::ProfileButton), "profile-button", None),
+    (ControlId::Naga(NagaControl::TiltLeft), "tilt-left", None),
+    (ControlId::Naga(NagaControl::TiltRight), "tilt-right", None),
+    (twelve_plate(1), "plate12-01", Some("KEY_1")),
+    (twelve_plate(2), "plate12-02", Some("KEY_2")),
+    (twelve_plate(3), "plate12-03", Some("KEY_3")),
+    (twelve_plate(4), "plate12-04", Some("KEY_4")),
+    (twelve_plate(5), "plate12-05", Some("KEY_5")),
+    (twelve_plate(6), "plate12-06", Some("KEY_6")),
+    (twelve_plate(7), "plate12-07", Some("KEY_7")),
+    (twelve_plate(8), "plate12-08", Some("KEY_8")),
+    (twelve_plate(9), "plate12-09", Some("KEY_9")),
+    (twelve_plate(10), "plate12-10", Some("KEY_0")),
+    (twelve_plate(11), "plate12-11", Some("KEY_MINUS")),
+    (twelve_plate(12), "plate12-12", Some("KEY_EQUAL")),
+    (six_plate(1), "plate6-01", Some("KEY_1")),
+    (six_plate(2), "plate6-02", Some("KEY_2")),
+    (six_plate(3), "plate6-03", Some("KEY_3")),
+    (six_plate(4), "plate6-04", Some("KEY_4")),
+    (six_plate(5), "plate6-05", Some("KEY_5")),
+    (six_plate(6), "plate6-06", Some("KEY_6")),
+];
+
 impl ControlId {
-    pub fn all() -> impl Iterator<Item = Self> {
-        CONTROLS.iter().map(|(control, _, _)| *control)
+    pub fn all_of(device: RemappedDevice) -> impl Iterator<Item = Self> {
+        rows()
+            .map(|(control, _, _)| control)
+            .filter(move |control| control.device() == device)
     }
 
-    /// The evdev name of the key that the control stands for while nothing is bound to it.
-    pub fn factory_key(self) -> &'static str {
+    pub fn device(self) -> RemappedDevice {
+        match self {
+            ControlId::Grid(_) | ControlId::ThumbButton | ControlId::Thumb(_) => {
+                RemappedDevice::Tartarus
+            }
+            ControlId::Naga(_) => RemappedDevice::Naga,
+        }
+    }
+
+    /// The evdev name of the key that the control stands for while nothing is bound to it. `None` if
+    /// the mouse does something else then.
+    pub fn factory_key(self) -> Option<&'static str> {
         self.row().2
     }
 
-    fn row(self) -> &'static (ControlId, &'static str, &'static str) {
-        let mut rows = CONTROLS.iter();
-        rows.find(|(control, _, _)| *control == self)
-            .expect("the table has every control")
+    fn row(self) -> Row {
+        rows()
+            .find(|(control, _, _)| *control == self)
+            .expect("the tables have every control")
     }
+}
+
+type Row = (ControlId, &'static str, Option<&'static str>);
+
+fn rows() -> impl Iterator<Item = Row> {
+    let keypad = CONTROLS.iter();
+    keypad
+        .map(|(control, name, key)| (*control, *name, Some(*key)))
+        .chain(NAGA_CONTROLS)
 }
 
 impl fmt::Display for ControlId {
@@ -136,7 +234,7 @@ pub struct UnknownControl(String);
 
 impl fmt::Display for UnknownControl {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "the keypad has no control “{}”", self.0)
+        write!(formatter, "there is no control “{}”", self.0)
     }
 }
 
@@ -146,9 +244,9 @@ impl FromStr for ControlId {
     type Err = UnknownControl;
 
     fn from_str(name: &str) -> Result<Self, UnknownControl> {
-        let mut rows = CONTROLS.iter();
-        rows.find(|(_, own_name, _)| *own_name == name)
-            .map(|(control, _, _)| *control)
+        rows()
+            .find(|(_, own_name, _)| *own_name == name)
+            .map(|(control, _, _)| control)
             .ok_or_else(|| UnknownControl(name.into()))
     }
 }
@@ -195,6 +293,26 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
+    fn the_controls_of_the_mouse_have_names_of_their_own() {
+        let controls: Vec<ControlId> = ControlId::all_of(RemappedDevice::Naga).collect();
+        let names: HashSet<String> = [RemappedDevice::Tartarus, RemappedDevice::Naga]
+            .into_iter()
+            .flat_map(ControlId::all_of)
+            .map(|control| control.to_string())
+            .collect();
+        assert_eq!(names.len(), CONTROLS.len() + controls.len());
+        for control in controls {
+            assert_eq!(control.to_string().parse(), Ok(control));
+            assert_eq!(control.device(), RemappedDevice::Naga);
+            let is_on_plate = matches!(
+                control,
+                ControlId::Naga(NagaControl::TwelvePlate(_) | NagaControl::SixPlate(_))
+            );
+            assert_eq!(control.factory_key().is_some(), is_on_plate, "{control}");
+        }
+    }
+
+    #[test]
     fn the_table_has_every_control_once() {
         let directions = ThumbDirection::DIAGONALS
             .into_iter()
@@ -212,16 +330,21 @@ mod tests {
             .chain([ControlId::ThumbButton])
             .chain(directions)
             .collect();
-        assert_eq!(ControlId::all().collect::<HashSet<_>>(), expected);
+        assert_eq!(
+            ControlId::all_of(RemappedDevice::Tartarus).collect::<HashSet<_>>(),
+            expected
+        );
         assert_eq!(expected.len(), CONTROLS.len());
-        for control in ControlId::all() {
+        for control in ControlId::all_of(RemappedDevice::Tartarus) {
             assert_eq!(control.to_string().parse(), Ok(control));
         }
 
-        let names: HashSet<String> = ControlId::all()
+        let names: HashSet<String> = ControlId::all_of(RemappedDevice::Tartarus)
             .map(|control| control.to_string())
             .collect();
-        let keys: HashSet<&str> = ControlId::all().map(ControlId::factory_key).collect();
+        let keys: HashSet<&str> = ControlId::all_of(RemappedDevice::Tartarus)
+            .filter_map(ControlId::factory_key)
+            .collect();
         assert_eq!((names.len(), keys.len()), (CONTROLS.len(), CONTROLS.len()));
     }
 }

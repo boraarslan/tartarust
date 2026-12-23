@@ -5,9 +5,9 @@ mod support;
 
 use evdev::KeyCode;
 
-use tartarust_ipc::ControlId;
 use tartarust_ipc::config::Config;
 use tartarust_ipc::model::{BindAction, Macro, MacroStep, Profile, ThumbAxisMode};
+use tartarust_ipc::{ControlId, RemappedDevice};
 
 use support::{
     Loopback, build_keyboard, node_path, open_with_retry, press, release, source_node, tap,
@@ -22,8 +22,8 @@ fn key(name: &str) -> BindAction {
 
 /// The control that types the key of this name by itself.
 fn control(key_name: &str) -> ControlId {
-    ControlId::all()
-        .find(|control| control.factory_key() == key_name)
+    ControlId::all_of(RemappedDevice::Tartarus)
+        .find(|control| control.factory_key() == Some(key_name))
         .expect("a key of the keypad")
 }
 

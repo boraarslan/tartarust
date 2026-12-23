@@ -12,6 +12,7 @@ pub mod device;
 pub mod dock;
 pub mod error;
 pub mod lighting;
+pub mod naga;
 pub mod report;
 
 pub use analog::{ANALOG_FRAME_LENGTH, ANALOG_KEY_COUNT, ANALOG_REPORT_ID, AnalogFrame};

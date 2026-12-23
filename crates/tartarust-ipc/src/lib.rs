@@ -22,7 +22,7 @@ pub mod service;
 pub use config::{
     Config, DEFAULT_ACTUATION_POINT, DEFAULT_RELEASE_POINT, KeyActuation, SecondStep,
 };
-pub use edit::{Edit, Refusal};
+pub use edit::{Edit, LiveLightTarget, ProfileChange, Refusal};
 pub use evdev::KeyCode;
 pub use key::{OutputKey, UnknownKey};
 pub use model::{
@@ -30,14 +30,17 @@ pub use model::{
     WaveDirection,
 };
 pub use names::{MacroName, ProfileName, WindowClass};
-pub use tartarust_protocol::control::{ControlId, GridKey, ThumbDirection};
+pub use tartarust_protocol::control::{
+    ControlId, GridKey, NagaControl, RemappedDevice, ThumbDirection,
+};
 pub use tartarust_protocol::dock::{MouseProduct, PairedMouse};
+pub use tartarust_protocol::naga::SidePlate;
 
 /// The version and the commit it was built from.
 pub const BUILD_VERSION: &str = env!("TARTARUST_BUILD_VERSION");
 
 /// Raise it with every change to a message. `samples/` has one file per number.
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
 
 /// What the desktop calls the window of the UI.
 pub const UI_WINDOW_CLASS: &str = "tartarust-ui";
@@ -92,6 +95,7 @@ pub enum Request {
     GetState,
     GetKeyDelays,
     SelectProfile {
+        device: RemappedDevice,
         profile: ProfileName,
     },
     Edit(Edit),
@@ -126,9 +130,11 @@ pub struct DaemonState {
     pub settings: Settings,
     /// The settings differ from the config file.
     pub unsaved: bool,
+    /// Of the keypad.
     pub active_profile: ProfileName,
     pub focus: FocusState,
     pub keypad: KeypadState,
+    pub naga: NagaState,
     /// `None` while no dock is plugged in.
     pub dock: Option<DockState>,
     pub problems: Vec<Problem>,
@@ -177,6 +183,44 @@ pub enum KeypadPresence {
     Attached,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NagaState {
+    pub active_profile: ProfileName,
+    pub presence: NagaPresence,
+    /// What the mouse told when it was online last.
+    pub mouse: Option<MouseState>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum NagaPresence {
+    /// Nothing is plugged in through which the mouse could be reached.
+    #[default]
+    Absent,
+    /// It sleeps, is switched off or out of reach.
+    Asleep,
+    Online {
+        link: MouseLink,
+    },
+}
+
+/// Through what the computer reaches the mouse. The first one is used if there are several.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MouseLink {
+    Cable,
+    Dongle,
+    Dock,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MouseState {
+    pub firmware: Option<String>,
+    pub battery_percent: Option<u8>,
+    pub is_charging: bool,
+    pub side_plate: Option<SidePlate>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct DockState {
     pub firmware: Option<String>,
@@ -218,6 +262,11 @@ pub enum Problem {
     DockUnusable {
         reason: String,
     },
+    /// The mouse is connected through this link, but the daemon cannot use it.
+    MouseUnusable {
+        link: MouseLink,
+        reason: String,
+    },
     /// Analog mode is on, but the keypad does not stay in the mode it needs.
     NoPressure,
     ProgramNotFound {
@@ -236,6 +285,14 @@ impl std::fmt::Display for Problem {
                 write!(formatter, "cannot use the keypad: {reason}")
             }
             Problem::DockUnusable { reason } => write!(formatter, "cannot use the dock: {reason}"),
+            Problem::MouseUnusable { link, reason } => {
+                let link = match link {
+                    MouseLink::Cable => "cable",
+                    MouseLink::Dongle => "dongle",
+                    MouseLink::Dock => "dock",
+                };
+                write!(formatter, "cannot use the mouse over its {link}: {reason}")
+            }
             Problem::NoPressure => formatter.write_str(
                 "the keypad does not stay in analog mode, so its grid works without pressure",
             ),
@@ -302,20 +359,6 @@ mod tests {
         let keys = BTreeMap::from([(GridKey::at(5).unwrap(), deep_key)]);
         let color = Rgb::new(1, 2, 3);
         let mut edits = vec![
-            Edit::CreateProfile {
-                name: profile.clone(),
-            },
-            Edit::DuplicateProfile {
-                source: profile.clone(),
-                new_name: "copy".into(),
-            },
-            Edit::RenameProfile {
-                name: profile.clone(),
-                new_name: "play".into(),
-            },
-            Edit::DeleteProfile {
-                name: profile.clone(),
-            },
             Edit::ImportProfile {
                 name: "new".into(),
                 profile: Profile {
@@ -330,13 +373,6 @@ mod tests {
                 )]),
                 overwrite: false,
             },
-            Edit::SetLinkedApp {
-                profile: profile.clone(),
-                linked_app: Some("cs2".into()),
-            },
-            Edit::SetStartProfile {
-                profile: profile.clone(),
-            },
             Edit::SetAutoSwitch { enabled: true },
             Edit::SetThumbAxisMode {
                 profile: profile.clone(),
@@ -350,11 +386,18 @@ mod tests {
                 name: name.clone(),
                 steps,
             },
-            Edit::SetDockEffect { effect: None },
-            Edit::SetDockEffect {
+            Edit::SetLiveEffect {
+                target: LiveLightTarget::Dock,
+                effect: None,
+            },
+            Edit::SetLiveEffect {
+                target: LiveLightTarget::Naga {
+                    profile: profile.clone(),
+                },
                 effect: Some(Effect::Static { color }),
             },
-            Edit::SetDockBrightness {
+            Edit::SetLiveBrightness {
+                target: LiveLightTarget::Dock,
                 brightness: Some(9),
             },
             Edit::RenameMacro {
@@ -367,6 +410,33 @@ mod tests {
                 keys,
             },
         ];
+        let changes = [
+            ProfileChange::Create {
+                name: profile.clone(),
+            },
+            ProfileChange::Duplicate {
+                source: profile.clone(),
+                new_name: "copy".into(),
+            },
+            ProfileChange::Rename {
+                name: profile.clone(),
+                new_name: "play".into(),
+            },
+            ProfileChange::Delete {
+                name: profile.clone(),
+            },
+            ProfileChange::LinkApp {
+                name: profile.clone(),
+                app: Some("cs2".into()),
+            },
+            ProfileChange::UseAtStart {
+                name: profile.clone(),
+            },
+        ];
+        edits.extend(changes.map(|change| Edit::Profile {
+            device: RemappedDevice::Naga,
+            change,
+        }));
         let actions = [
             None,
             Some(BindAction::Key {
@@ -442,6 +512,9 @@ mod tests {
                 key: GridKey::at(9).unwrap(),
             },
             Refusal::NothingToLaunch,
+            Refusal::ControlOfOtherDevice {
+                control: ControlId::Naga(NagaControl::DpiUp),
+            },
             Refusal::NoDock,
             Refusal::NoSuchMouse { mouse: mouse() },
             Refusal::DockFailed {
@@ -465,6 +538,18 @@ mod tests {
                 pairing,
             })
         };
+        let naga = NagaState {
+            active_profile: "default".into(),
+            presence: NagaPresence::Online {
+                link: MouseLink::Dock,
+            },
+            mouse: Some(MouseState {
+                firmware: Some("v1.00".into()),
+                battery_percent: Some(87),
+                is_charging: true,
+                side_plate: Some(SidePlate::Twelve),
+            }),
+        };
         let state = |settings, presence, dock, problems| {
             ServerMessage::State(Box::new(DaemonState {
                 settings,
@@ -479,6 +564,7 @@ mod tests {
                     serial: None,
                     has_pressure: true,
                 },
+                naga: naga.clone(),
                 dock,
                 problems,
             }))
@@ -493,6 +579,10 @@ mod tests {
                         reason: detail.clone(),
                     },
                     Problem::DockUnusable {
+                        reason: detail.clone(),
+                    },
+                    Problem::MouseUnusable {
+                        link: MouseLink::Cable,
                         reason: detail.clone(),
                     },
                     Problem::KeypadUnusable {
@@ -534,10 +624,30 @@ mod tests {
             Pairing::NotFound,
             Pairing::Failed { mouse: mouse() },
         ];
-        messages.extend(pairings.map(|pairing| {
-            let settings = Settings::Loaded(Box::new(Config::default_single()));
-            state(settings, KeypadPresence::Absent, dock(pairing), vec![])
-        }));
+        let presences = [
+            NagaPresence::Absent,
+            NagaPresence::Asleep,
+            NagaPresence::Online {
+                link: MouseLink::Cable,
+            },
+            NagaPresence::Online {
+                link: MouseLink::Dongle,
+            },
+        ];
+        messages.extend(
+            pairings
+                .into_iter()
+                .zip(presences)
+                .map(|(pairing, presence)| {
+                    let settings = Settings::Loaded(Box::new(Config::default_single()));
+                    let mut message =
+                        state(settings, KeypadPresence::Absent, dock(pairing), vec![]);
+                    if let ServerMessage::State(state) = &mut message {
+                        state.naga.presence = presence;
+                    }
+                    message
+                }),
+        );
         messages.extend(refusals.map(|refusal| ServerMessage::Refused { refusal }));
         messages
     }
@@ -553,6 +663,7 @@ mod tests {
             Request::GetState,
             Request::GetKeyDelays,
             Request::SelectProfile {
+                device: RemappedDevice::Tartarus,
                 profile: "game".into(),
             },
             Request::PairMouse,
@@ -594,7 +705,7 @@ mod tests {
     #[test]
     fn unknown_fields_are_refused() {
         let lines = [
-            r#"{"kind":"select_profile","profile":"a","device":"naga"}"#,
+            r#"{"kind":"select_profile","profile":"a","device":"naga","extra":1}"#,
             r#"{"kind":"edit","edit":"set_auto_switch","enabled":true,"extra":1}"#,
         ];
         for line in lines {

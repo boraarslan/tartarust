@@ -123,6 +123,7 @@ impl KeyId {
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+    use tartarust_ipc::RemappedDevice;
 
     #[test]
     fn analog_keys_are_the_grid_and_the_spacebar() {
@@ -153,6 +154,9 @@ mod tests {
             .chain([KeyId::ThumbButton])
             .filter_map(KeyId::control)
             .collect();
-        assert_eq!(places, ControlId::all().collect());
+        assert_eq!(
+            places,
+            ControlId::all_of(RemappedDevice::Tartarus).collect()
+        );
     }
 }

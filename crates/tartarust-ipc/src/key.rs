@@ -10,6 +10,10 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 pub struct OutputKey(KeyCode);
 
 impl OutputKey {
+    pub fn is_mouse_button(self) -> bool {
+        (KeyCode::BTN_LEFT..=KeyCode::BTN_TASK).contains(&self.0)
+    }
+
     pub const fn new(code: KeyCode) -> Self {
         Self(code)
     }

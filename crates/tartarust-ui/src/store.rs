@@ -11,7 +11,9 @@ use async_channel::{Receiver, RecvError};
 use gpui::{App, AsyncApp, Context, Entity};
 use tartarust_ipc::client::{Client, ConnectError, REPLY_TIMEOUT};
 use tartarust_ipc::service::{self, ServiceAction};
-use tartarust_ipc::{Edit, ProfileName, Refusal, Request, ServerMessage, socket_path};
+use tartarust_ipc::{
+    Edit, ProfileChange, ProfileName, Refusal, RemappedDevice, Request, ServerMessage, socket_path,
+};
 
 use crate::desktop;
 use crate::model::{AppState, Link, Reply};
@@ -157,6 +159,12 @@ pub fn edit(store: &Entity<AppState>, edit: Edit, app_context: &mut App) -> bool
     submit(store, Request::Edit(edit), None, app_context)
 }
 
+/// Of the keypad.
+pub fn change_profiles(store: &Entity<AppState>, change: ProfileChange, app_context: &mut App) {
+    let device = RemappedDevice::Tartarus;
+    edit(store, Edit::Profile { device, change }, app_context);
+}
+
 /// Like [`edit`], but waits for the daemon's answer. Fails if the connection ends before it.
 pub async fn edit_and_wait(
     store: &Entity<AppState>,
@@ -172,6 +180,7 @@ pub async fn edit_and_wait(
 /// Opens the profile and makes the keypad use it.
 pub fn switch_profile(store: &Entity<AppState>, name: ProfileName, app_context: &mut App) {
     let request = Request::SelectProfile {
+        device: RemappedDevice::Tartarus,
         profile: name.clone(),
     };
     if submit(store, request, None, app_context) {

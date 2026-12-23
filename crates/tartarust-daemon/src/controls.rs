@@ -5,7 +5,7 @@ use std::sync::LazyLock;
 
 use evdev::KeyCode;
 
-use tartarust_protocol::control::{ControlId, ThumbDirection};
+use tartarust_protocol::control::{ControlId, RemappedDevice, ThumbDirection};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LinkKind {
@@ -51,16 +51,16 @@ pub fn keypad_control(code: KeyCode) -> Option<ControlId> {
             ControlId::Thumb(direction) => !ThumbDirection::DIAGONALS.contains(direction),
             _ => true,
         };
-        ControlId::all()
+        ControlId::all_of(RemappedDevice::Tartarus)
             .filter(is_sent)
-            .map(|control| (own_key(control), control))
+            .filter_map(|control| Some((own_key(control)?, control)))
             .collect()
     });
     CONTROLS.get(&code).copied()
 }
 
 /// What the control types while nothing is bound to it.
-pub fn own_key(control: ControlId) -> KeyCode {
-    let name = control.factory_key();
-    name.parse().expect("evdev knows the name")
+pub fn own_key(control: ControlId) -> Option<KeyCode> {
+    let name = control.factory_key()?;
+    Some(name.parse().expect("evdev knows the name"))
 }

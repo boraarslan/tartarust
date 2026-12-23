@@ -1,6 +1,6 @@
 use tartarust_ipc::{
     Config, DaemonState, Effect, FocusState, KeypadPresence, KeypadState, LightingState, Macro,
-    MacroStep, Profile, Settings,
+    MacroStep, NagaPresence, NagaState, Profile, Settings,
 };
 
 /// For the screenshot harness.
@@ -62,6 +62,11 @@ pub fn sample_state() -> DaemonState {
             firmware: Some("v1.02".into()),
             serial: Some("PM2148E000000".into()),
             has_pressure: true,
+        },
+        naga: NagaState {
+            active_profile: "default".into(),
+            presence: NagaPresence::Absent,
+            mouse: None,
         },
         dock: None,
         problems: Vec::new(),

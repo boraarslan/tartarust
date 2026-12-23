@@ -5,12 +5,13 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
-use tartarust_protocol::control::{ControlId, GridKey};
+use tartarust_protocol::control::{ControlId, GridKey, RemappedDevice};
 use tartarust_protocol::dock::MouseProduct;
 
-use crate::config::{Config, KeyActuation};
+use crate::config::{Config, KeyActuation, LiveLight};
 use crate::model::{
-    BindAction, Effect, Layer, MAX_MACRO_DELAY_MS, Macro, MacroStep, Profile, ThumbAxisMode,
+    BindAction, DeviceProfile, Effect, Layer, MAX_MACRO_DELAY_MS, Macro, MacroStep, NagaProfile,
+    Profile, ThumbAxisMode,
 };
 use crate::names::{MacroName, ProfileName, WindowClass};
 
@@ -18,37 +19,17 @@ use crate::names::{MacroName, ProfileName, WindowClass};
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "edit", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Edit {
-    CreateProfile {
-        name: ProfileName,
+    Profile {
+        device: RemappedDevice,
+        change: ProfileChange,
     },
-    /// The app link is not copied: two profiles linked to one app would make auto-switch ambiguous.
-    DuplicateProfile {
-        source: ProfileName,
-        new_name: ProfileName,
-    },
-    /// Binds that switch to the profile follow the new name.
-    RenameProfile {
-        name: ProfileName,
-        new_name: ProfileName,
-    },
-    /// Also removes the binds that switch to it. The active profile and the one for the start stay.
-    DeleteProfile {
-        name: ProfileName,
-    },
-    /// Without `overwrite` an existing profile or a macro with other steps is refused.
+    /// Only for the keypad. Without `overwrite` an existing profile or a macro with other steps is
+    /// refused.
     ImportProfile {
         name: ProfileName,
         profile: Profile,
         macros: BTreeMap<MacroName, Macro>,
         overwrite: bool,
-    },
-    SetLinkedApp {
-        profile: ProfileName,
-        linked_app: Option<WindowClass>,
-    },
-    /// The profile that is active after the daemon has started.
-    SetStartProfile {
-        profile: ProfileName,
     },
     SetAutoSwitch {
         enabled: bool,
@@ -57,11 +38,12 @@ pub enum Edit {
         profile: ProfileName,
         mode: ThumbAxisMode,
     },
+    /// The control tells the device whose profile it is.
     SetBind {
         profile: ProfileName,
         layer: Layer,
         control: ControlId,
-        /// `None` removes the bind, so the control types its own key.
+        /// `None` removes the bind, so the control does what it does by itself.
         action: Option<BindAction>,
     },
     SetActuation {
@@ -76,12 +58,14 @@ pub enum Edit {
         profile: ProfileName,
         brightness: u8,
     },
-    /// `None` leaves the effect to the dock, which shows the one it has stored.
-    SetDockEffect {
+    /// `None` leaves the effect to the device, which shows the one it has stored.
+    SetLiveEffect {
+        target: LiveLightTarget,
         effect: Option<Effect>,
     },
-    /// `None` leaves the brightness to the dock.
-    SetDockBrightness {
+    /// `None` leaves the brightness to the device.
+    SetLiveBrightness {
+        target: LiveLightTarget,
         brightness: Option<u8>,
     },
     /// Creates the macro or replaces its steps.
@@ -98,6 +82,44 @@ pub enum Edit {
     DeleteMacro {
         name: MacroName,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "change", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ProfileChange {
+    Create {
+        name: ProfileName,
+    },
+    /// The app link is not copied: two profiles linked to one app would make auto-switch ambiguous.
+    Duplicate {
+        source: ProfileName,
+        new_name: ProfileName,
+    },
+    /// Binds that switch to the profile follow the new name.
+    Rename {
+        name: ProfileName,
+        new_name: ProfileName,
+    },
+    /// Also removes the binds that switch to it. The active profile and the one for the start stay.
+    Delete {
+        name: ProfileName,
+    },
+    LinkApp {
+        name: ProfileName,
+        app: Option<WindowClass>,
+    },
+    /// The profile that is active after the daemon has started.
+    UseAtStart {
+        name: ProfileName,
+    },
+}
+
+/// A device that has stored a light itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "device", rename_all = "snake_case", deny_unknown_fields)]
+pub enum LiveLightTarget {
+    Dock,
+    Naga { profile: ProfileName },
 }
 
 /// Why the daemon did not do what it was asked for.
@@ -140,6 +162,10 @@ pub enum Refusal {
         key: GridKey,
     },
     NothingToLaunch,
+    /// A profile of one device has a bind for a control of another.
+    ControlOfOtherDevice {
+        control: ControlId,
+    },
     NoDock,
     /// The dock does not remember this mouse.
     NoSuchMouse {
@@ -191,6 +217,9 @@ impl fmt::Display for Refusal {
                  needs more"
             ),
             Refusal::NothingToLaunch => formatter.write_str("the command to launch is empty"),
+            Refusal::ControlOfOtherDevice { control } => {
+                write!(formatter, "{control} belongs to another device")
+            }
             Refusal::NoDock => formatter.write_str("no dock is plugged in"),
             Refusal::NoSuchMouse { mouse } => {
                 write!(formatter, "the dock has no mouse {mouse} paired")
@@ -216,53 +245,19 @@ impl Config {
 
     fn change(&mut self, edit: Edit) -> Result<(), Refusal> {
         match edit {
-            Edit::CreateProfile { name } => self.add_profile(name, Profile::default())?,
-            Edit::DuplicateProfile { source, new_name } => {
-                let copy = Profile {
-                    linked_app: None,
-                    ..self.profile_mut(&source)?.clone()
-                };
-                self.add_profile(new_name, copy)?;
-            }
-            Edit::RenameProfile { name, new_name } => {
-                let profile = self.profile_mut(&name)?.clone();
-                self.add_profile(new_name.clone(), profile)?;
-                self.tartarus.profiles.remove(&name);
-                if self.tartarus.default_profile == name {
-                    self.tartarus.default_profile = new_name.clone();
-                }
-                self.change_binds(|action| match action {
-                    BindAction::SwitchProfile { name: target } if *target == name => {
-                        *target = new_name.clone();
-                        true
-                    }
-                    _ => true,
-                });
-            }
-            Edit::DeleteProfile { name } => {
-                self.profile_mut(&name)?;
-                if self.tartarus.default_profile == name {
-                    return Err(Refusal::StartProfile { name });
-                }
-                self.tartarus.profiles.remove(&name);
-                self.change_binds(
-                    |action| !matches!(action, BindAction::SwitchProfile { name: target } if *target == name),
-                );
-            }
+            Edit::Profile { device, change } => match device {
+                RemappedDevice::Tartarus => self.keypad_profiles().apply(change)?,
+                RemappedDevice::Naga => self.naga_profiles().apply(change)?,
+            },
             Edit::ImportProfile {
                 name,
                 profile,
                 macros,
                 overwrite,
             } => self.import(name, profile, macros, overwrite)?,
-            Edit::SetLinkedApp {
-                profile,
-                linked_app,
-            } => self.profile_mut(&profile)?.linked_app = linked_app,
-            Edit::SetStartProfile { profile } => self.tartarus.default_profile = profile,
             Edit::SetAutoSwitch { enabled } => self.auto_switch = enabled,
             Edit::SetThumbAxisMode { profile, mode } => {
-                self.profile_mut(&profile)?.thumb_axis_mode = mode;
+                find(&mut self.tartarus.profiles, &profile)?.thumb_axis_mode = mode;
             }
             Edit::SetBind {
                 profile,
@@ -270,26 +265,39 @@ impl Config {
                 control,
                 action,
             } => {
-                let binds = self.profile_mut(&profile)?.layer_mut(layer);
+                let binds = match control.device() {
+                    RemappedDevice::Tartarus => {
+                        find(&mut self.tartarus.profiles, &profile)?.layer_mut(layer)
+                    }
+                    RemappedDevice::Naga => {
+                        find(&mut self.naga.profiles, &profile)?.layer_mut(layer)
+                    }
+                };
                 match action {
                     Some(action) => binds.insert(control, action),
                     None => binds.remove(&control),
                 };
             }
             Edit::SetActuation { profile, keys } => {
-                let actuation = &mut self.profile_mut(&profile)?.actuation;
+                let actuation = &mut find(&mut self.tartarus.profiles, &profile)?.actuation;
                 actuation.extend(keys);
                 actuation.retain(|_, settings| *settings != KeyActuation::default());
             }
             Edit::SetEffect { profile, effect } => {
-                self.profile_mut(&profile)?.lighting.effect = effect;
+                find(&mut self.tartarus.profiles, &profile)?.lighting.effect = effect;
             }
             Edit::SetBrightness {
                 profile,
                 brightness,
-            } => self.profile_mut(&profile)?.lighting.brightness = brightness,
-            Edit::SetDockEffect { effect } => self.dock.effect = effect,
-            Edit::SetDockBrightness { brightness } => self.dock.brightness = brightness,
+            } => {
+                find(&mut self.tartarus.profiles, &profile)?
+                    .lighting
+                    .brightness = brightness
+            }
+            Edit::SetLiveEffect { target, effect } => self.live_light(&target)?.effect = effect,
+            Edit::SetLiveBrightness { target, brightness } => {
+                self.live_light(&target)?.brightness = brightness;
+            }
             Edit::SetMacro { name, steps } => {
                 self.macros.insert(name, Macro { steps });
             }
@@ -321,28 +329,33 @@ impl Config {
         Ok(())
     }
 
-    fn profile_mut(&mut self, name: &ProfileName) -> Result<&mut Profile, Refusal> {
-        self.tartarus
-            .profiles
-            .get_mut(name)
-            .ok_or_else(|| Refusal::NoSuchProfile { name: name.clone() })
+    fn keypad_profiles(&mut self) -> Profiles<'_, Profile> {
+        Profiles {
+            default_profile: &mut self.tartarus.default_profile,
+            profiles: &mut self.tartarus.profiles,
+        }
     }
 
-    fn add_profile(&mut self, name: ProfileName, profile: Profile) -> Result<(), Refusal> {
-        if self.tartarus.profiles.contains_key(&name) {
-            return Err(Refusal::ProfileExists { name });
+    fn naga_profiles(&mut self) -> Profiles<'_, NagaProfile> {
+        Profiles {
+            default_profile: &mut self.naga.default_profile,
+            profiles: &mut self.naga.profiles,
         }
-        self.tartarus.profiles.insert(name, profile);
-        Ok(())
+    }
+
+    fn live_light(&mut self, target: &LiveLightTarget) -> Result<&mut LiveLight, Refusal> {
+        match target {
+            LiveLightTarget::Dock => Ok(&mut self.dock),
+            LiveLightTarget::Naga { profile } => {
+                Ok(&mut find(&mut self.naga.profiles, profile)?.lighting)
+            }
+        }
     }
 
     /// Calls `keep` for every bind, which may change it, and removes it if the answer is false.
     fn change_binds(&mut self, mut keep: impl FnMut(&mut BindAction) -> bool) {
-        for profile in self.tartarus.profiles.values_mut() {
-            for layer in [Layer::Base, Layer::Hypershift] {
-                profile.layer_mut(layer).retain(|_, action| keep(action));
-            }
-        }
+        self.keypad_profiles().change_binds(&mut keep);
+        self.naga_profiles().change_binds(&mut keep);
     }
 
     fn import(
@@ -369,8 +382,84 @@ impl Config {
             profile.linked_app = None;
         }
         self.macros.extend(macros);
-        self.add_profile(name, profile)
+        self.keypad_profiles().add(name, profile)
     }
+}
+
+/// The profiles of one device.
+struct Profiles<'config, Profile> {
+    default_profile: &'config mut ProfileName,
+    profiles: &'config mut BTreeMap<ProfileName, Profile>,
+}
+
+impl<Profile: DeviceProfile> Profiles<'_, Profile> {
+    fn apply(&mut self, change: ProfileChange) -> Result<(), Refusal> {
+        match change {
+            ProfileChange::Create { name } => self.add(name, Profile::default())?,
+            ProfileChange::Duplicate { source, new_name } => {
+                let mut copy = self.get(&source)?.clone();
+                *copy.linked_app_mut() = None;
+                self.add(new_name, copy)?;
+            }
+            ProfileChange::Rename { name, new_name } => {
+                let profile = self.get(&name)?.clone();
+                self.add(new_name.clone(), profile)?;
+                self.profiles.remove(&name);
+                if *self.default_profile == name {
+                    *self.default_profile = new_name.clone();
+                }
+                self.change_binds(&mut |action| match action {
+                    BindAction::SwitchProfile { name: target } if *target == name => {
+                        *target = new_name.clone();
+                        true
+                    }
+                    _ => true,
+                });
+            }
+            ProfileChange::Delete { name } => {
+                self.get(&name)?;
+                if *self.default_profile == name {
+                    return Err(Refusal::StartProfile { name });
+                }
+                self.profiles.remove(&name);
+                self.change_binds(
+                    &mut |action| !matches!(action, BindAction::SwitchProfile { name: target } if *target == name),
+                );
+            }
+            ProfileChange::LinkApp { name, app } => *self.get(&name)?.linked_app_mut() = app,
+            ProfileChange::UseAtStart { name } => *self.default_profile = name,
+        }
+        Ok(())
+    }
+
+    fn get(&mut self, name: &ProfileName) -> Result<&mut Profile, Refusal> {
+        find(self.profiles, name)
+    }
+
+    fn add(&mut self, name: ProfileName, profile: Profile) -> Result<(), Refusal> {
+        if self.profiles.contains_key(&name) {
+            return Err(Refusal::ProfileExists { name });
+        }
+        self.profiles.insert(name, profile);
+        Ok(())
+    }
+
+    fn change_binds(&mut self, keep: &mut impl FnMut(&mut BindAction) -> bool) {
+        for profile in self.profiles.values_mut() {
+            for layer in [Layer::Base, Layer::Hypershift] {
+                profile.layer_mut(layer).retain(|_, action| keep(action));
+            }
+        }
+    }
+}
+
+fn find<'config, Profile>(
+    profiles: &'config mut BTreeMap<ProfileName, Profile>,
+    name: &ProfileName,
+) -> Result<&'config mut Profile, Refusal> {
+    profiles
+        .get_mut(name)
+        .ok_or_else(|| Refusal::NoSuchProfile { name: name.clone() })
 }
 
 #[cfg(test)]
@@ -406,8 +495,15 @@ mod tests {
         config
     }
 
+    fn of_keypad(change: ProfileChange) -> Edit {
+        Edit::Profile {
+            device: RemappedDevice::Tartarus,
+            change,
+        }
+    }
+
     fn create(name: &str) -> Edit {
-        Edit::CreateProfile { name: name.into() }
+        of_keypad(ProfileChange::Create { name: name.into() })
     }
 
     fn set_macro(name: &str, milliseconds: u64) -> Edit {
@@ -434,10 +530,10 @@ mod tests {
         };
         config.apply(rename_macro).unwrap();
         for (name, new_name) in [("game", "play"), ("default", "desk")] {
-            let rename = Edit::RenameProfile {
+            let rename = of_keypad(ProfileChange::Rename {
                 name: name.into(),
                 new_name: new_name.into(),
-            };
+            });
             config.apply(rename).unwrap();
         }
 
@@ -464,9 +560,9 @@ mod tests {
     fn binds_go_with_what_they_name() {
         let mut config = config();
         let delete_macro = Edit::DeleteMacro { name: "hi".into() };
-        let delete_profile = Edit::DeleteProfile {
+        let delete_profile = of_keypad(ProfileChange::Delete {
             name: "game".into(),
-        };
+        });
         config.apply(delete_macro).unwrap();
         config.apply(delete_profile).unwrap();
         assert!(config.tartarus.profiles["default"].hypershift.is_empty());
@@ -483,9 +579,9 @@ mod tests {
             }
         );
         assert_eq!(
-            refusal(Edit::DeleteProfile {
+            refusal(of_keypad(ProfileChange::Delete {
                 name: "default".into()
-            }),
+            })),
             Refusal::StartProfile {
                 name: "default".into()
             }
@@ -498,9 +594,9 @@ mod tests {
             brightness: 1,
         };
         assert_eq!(refusal(brightness), gone);
-        let start = Edit::SetStartProfile {
-            profile: "gone".into(),
-        };
+        let start = of_keypad(ProfileChange::UseAtStart {
+            name: "gone".into(),
+        });
         assert_eq!(refusal(start), gone);
         assert_eq!(
             refusal(set_macro("long", MAX_MACRO_DELAY_MS + 1)),

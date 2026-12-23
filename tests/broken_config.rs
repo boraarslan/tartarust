@@ -61,6 +61,7 @@ fn the_daemon_says_what_is_wrong_and_leaves_the_file_alone() {
     let requests = [
         Request::Edit(Edit::SetAutoSwitch { enabled: false }),
         Request::SelectProfile {
+            device: tartarust_ipc::RemappedDevice::Tartarus,
             profile: "default".into(),
         },
         Request::Save,

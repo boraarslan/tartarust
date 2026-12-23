@@ -5,7 +5,7 @@ pub use tartarust_protocol::lighting::{Rgb, WaveDirection};
 
 use tartarust_protocol::control::{ControlId, GridKey};
 
-use crate::config::KeyActuation;
+use crate::config::{KeyActuation, LiveLight};
 use crate::key::OutputKey;
 use crate::names::{MacroName, ProfileName, WindowClass};
 
@@ -151,8 +151,47 @@ impl Profile {
             Layer::Hypershift => &self.hypershift,
         }
     }
+}
 
-    pub fn layer_mut(&mut self, layer: Layer) -> &mut BTreeMap<ControlId, BindAction> {
+/// A profile of the Naga V3 Pro.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NagaProfile {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub linked_app: Option<WindowClass>,
+    #[serde(skip_serializing_if = "LiveLight::is_empty")]
+    pub lighting: LiveLight,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub base: BTreeMap<ControlId, BindAction>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub hypershift: BTreeMap<ControlId, BindAction>,
+}
+
+/// What the profiles of all devices have in common.
+pub trait DeviceProfile: Clone + Default {
+    fn linked_app_mut(&mut self) -> &mut Option<WindowClass>;
+    fn layer_mut(&mut self, layer: Layer) -> &mut BTreeMap<ControlId, BindAction>;
+}
+
+impl DeviceProfile for Profile {
+    fn linked_app_mut(&mut self) -> &mut Option<WindowClass> {
+        &mut self.linked_app
+    }
+
+    fn layer_mut(&mut self, layer: Layer) -> &mut BTreeMap<ControlId, BindAction> {
+        match layer {
+            Layer::Base => &mut self.base,
+            Layer::Hypershift => &mut self.hypershift,
+        }
+    }
+}
+
+impl DeviceProfile for NagaProfile {
+    fn linked_app_mut(&mut self) -> &mut Option<WindowClass> {
+        &mut self.linked_app
+    }
+
+    fn layer_mut(&mut self, layer: Layer) -> &mut BTreeMap<ControlId, BindAction> {
         match layer {
             Layer::Base => &mut self.base,
             Layer::Hypershift => &mut self.hypershift,

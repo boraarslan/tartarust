@@ -16,8 +16,9 @@ use tartarust_hid::{DockControl, Transport};
 use tartarust_ipc::client::Client;
 use tartarust_ipc::config::Config;
 use tartarust_ipc::{
-    BindAction, ControlId, Edit, Effect, GreetingReply, Layer, MAX_LINE_BYTES, PROTOCOL_VERSION,
-    Pairing, Refusal, Request, ServerMessage, Settings,
+    BindAction, ControlId, Edit, Effect, GreetingReply, Layer, LiveLightTarget, MAX_LINE_BYTES,
+    PROTOCOL_VERSION, Pairing, ProfileChange, Refusal, RemappedDevice, Request, ServerMessage,
+    Settings,
 };
 use tartarust_protocol::{device, lighting};
 
@@ -133,8 +134,11 @@ fn a_subscriber_hears_of_every_change_before_the_reply() {
     };
     assert!(state.unsaved);
 
-    let edit = Edit::CreateProfile {
-        name: "other".into(),
+    let edit = Edit::Profile {
+        device: RemappedDevice::Tartarus,
+        change: ProfileChange::Create {
+            name: "other".into(),
+        },
     };
     ask(&daemon.socket, &Request::Edit(edit)).unwrap();
     let ServerMessage::State(state) = subscriber.reader.read().unwrap() else {
@@ -306,7 +310,10 @@ fn a_client_sets_the_light_of_the_dock_and_takes_it_back() {
     });
 
     let effect = Some(Effect::None);
-    let edit = Request::Edit(Edit::SetDockEffect { effect });
+    let edit = Request::Edit(Edit::SetLiveEffect {
+        target: LiveLightTarget::Dock,
+        effect,
+    });
     ask(&daemon.socket, &edit).unwrap();
     assert!(state(&daemon.socket).unsaved);
     wait_until("no light", || fake_dock.light() == (0, 0xFF));

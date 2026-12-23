@@ -4,7 +4,9 @@
 use std::collections::VecDeque;
 
 use async_channel::Sender;
-use tartarust_ipc::{DaemonState, Edit, Refusal, Request, ServerMessage, Settings};
+use tartarust_ipc::{
+    DaemonState, Edit, ProfileChange, Refusal, RemappedDevice, Request, ServerMessage, Settings,
+};
 
 use super::AppState;
 
@@ -87,7 +89,10 @@ impl AppState {
                 return false;
             }
             match edit {
-                Edit::RenameProfile { name, new_name } if *name == self.opened_profile => {
+                Edit::Profile {
+                    device: RemappedDevice::Tartarus,
+                    change: ProfileChange::Rename { name, new_name },
+                } if *name == self.opened_profile => {
                     self.opened_profile = new_name.clone();
                 }
                 Edit::RenameMacro { name, new_name }
@@ -216,14 +221,20 @@ impl AppState {
                     self.unsaved = true;
                     // Refused if the daemon's state already contains it, which is fine.
                     let is_new = self.config.apply(edit.clone()).is_ok();
-                    if let Edit::RenameProfile { name, new_name } = edit
+                    if let Edit::Profile {
+                        device: RemappedDevice::Tartarus,
+                        change: ProfileChange::Rename { name, new_name },
+                    } = edit
                         && is_new
                         && *name == self.active_profile
                     {
                         self.active_profile = new_name.clone();
                     }
                 }
-                Request::SelectProfile { profile } => self.active_profile = profile.clone(),
+                Request::SelectProfile {
+                    device: RemappedDevice::Tartarus,
+                    profile,
+                } => self.active_profile = profile.clone(),
                 _ => {}
             }
         }
@@ -247,7 +258,7 @@ impl AppState {
                 let _ = config.apply(edit);
                 sample.unsaved = true;
             }
-            (Request::SelectProfile { profile }, _) => sample.active_profile = profile,
+            (Request::SelectProfile { profile, .. }, _) => sample.active_profile = profile,
             (Request::Save | Request::Discard, _) => sample.unsaved = false,
             _ => {}
         }
@@ -286,14 +297,23 @@ fn replaces(request: &Request, earlier: &Request) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tartarust_ipc::{Config, FocusState, GridKey, KeyActuation, KeypadState};
+    use tartarust_ipc::{
+        Config, FocusState, GridKey, KeyActuation, KeypadState, NagaPresence, NagaState,
+    };
+
+    fn of_keypad(change: ProfileChange) -> Edit {
+        Edit::Profile {
+            device: RemappedDevice::Tartarus,
+            change,
+        }
+    }
 
     fn daemon_state(profile_names: &[&str], active_profile: &str) -> DaemonState {
         let mut config = Config::default_single();
         for name in profile_names {
-            let edit = Edit::CreateProfile {
+            let edit = of_keypad(ProfileChange::Create {
                 name: (*name).into(),
-            };
+            });
             config.apply(edit).unwrap();
         }
         DaemonState {
@@ -302,6 +322,11 @@ mod tests {
             active_profile: active_profile.into(),
             focus: FocusState::default(),
             keypad: KeypadState::default(),
+            naga: NagaState {
+                active_profile: "default".into(),
+                presence: NagaPresence::Absent,
+                mouse: None,
+            },
             dock: None,
             problems: Vec::new(),
         }
@@ -379,9 +404,9 @@ mod tests {
         state.receive(ServerMessage::Done);
         assert_eq!(state.refusal, None);
 
-        let taken = Request::Edit(Edit::CreateProfile {
+        let taken = Request::Edit(of_keypad(ProfileChange::Create {
             name: "game".into(),
-        });
+        }));
         assert!(!state.submit(taken, None), "refused without the daemon");
         assert_eq!(sent(&mut state), None);
         assert!(matches!(state.refusal, Some(Refusal::ProfileExists { .. })));
@@ -468,10 +493,10 @@ mod tests {
     #[test]
     fn renamed_things_stay_open() {
         let mut state = connected("default");
-        let rename = Request::Edit(Edit::RenameProfile {
+        let rename = Request::Edit(of_keypad(ProfileChange::Rename {
             name: "default".into(),
             new_name: "desk".into(),
-        });
+        }));
         state.submit(rename, None);
         assert_eq!(state.opened_profile, "desk");
         assert_eq!(state.active_profile, "desk");

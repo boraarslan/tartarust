@@ -2,15 +2,19 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
+use tartarust_protocol::control::{ControlId, RemappedDevice};
 use tartarust_protocol::lighting::MATRIX_COLUMNS;
 use toml_edit::{Item, Table};
 
 use crate::edit::Refusal;
 use crate::key::OutputKey;
-use crate::model::{BindAction, Effect, MAX_MACRO_DELAY_MS, Macro, MacroStep, Profile};
-use crate::names::{MacroName, ProfileName};
+use crate::model::{
+    BindAction, Effect, MAX_MACRO_DELAY_MS, Macro, MacroStep, NagaProfile, Profile,
+};
+use crate::names::{MacroName, ProfileName, WindowClass};
 
 /// Raise it when an older file would be read wrongly.
 pub const CONFIG_VERSION: u32 = 2;
@@ -24,14 +28,20 @@ pub struct Config {
     #[serde(default = "enabled")]
     pub tray: bool,
     pub tartarus: TartarusConfig,
-    #[serde(default, skip_serializing_if = "DockConfig::is_empty")]
-    pub dock: DockConfig,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub naga: NagaConfig,
+    #[serde(default, skip_serializing_if = "LiveLight::is_empty")]
+    pub dock: LiveLight,
     #[serde(default)]
     pub macros: BTreeMap<MacroName, Macro>,
 }
 
 fn enabled() -> bool {
     true
+}
+
+fn is_default<Value: Default + PartialEq>(value: &Value) -> bool {
+    *value == Value::default()
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -44,19 +54,39 @@ pub struct TartarusConfig {
     pub profiles: BTreeMap<ProfileName, Profile>,
 }
 
-/// The light of the Mouse Dock Pro. Without a value here, the dock shows what it has stored.
+/// The profiles of the Naga V3 Pro.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NagaConfig {
+    /// The profile that is active after the daemon has started.
+    pub default_profile: ProfileName,
+    pub profiles: BTreeMap<ProfileName, NagaProfile>,
+}
+
+impl Default for NagaConfig {
+    fn default() -> Self {
+        let name = ProfileName::from("default");
+        NagaConfig {
+            default_profile: name.clone(),
+            profiles: BTreeMap::from([(name, NagaProfile::default())]),
+        }
+    }
+}
+
+/// The light of a device that has stored one itself. That one shows where nothing is given here, and
+/// the driver never changes it.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct DockConfig {
+pub struct LiveLight {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effect: Option<Effect>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub brightness: Option<u8>,
 }
 
-impl DockConfig {
+impl LiveLight {
     pub fn is_empty(&self) -> bool {
-        *self == DockConfig::default()
+        is_default(self)
     }
 }
 
@@ -166,7 +196,8 @@ impl Config {
                 default_profile: name.clone(),
                 profiles: BTreeMap::from([(name, Profile::default())]),
             },
-            dock: DockConfig::default(),
+            naga: NagaConfig::default(),
+            dock: LiveLight::default(),
             macros: BTreeMap::new(),
         }
     }
@@ -199,6 +230,45 @@ impl Config {
         write_toml(self, 4)
     }
 
+    pub fn default_profile(&self, device: RemappedDevice) -> &ProfileName {
+        match device {
+            RemappedDevice::Tartarus => &self.tartarus.default_profile,
+            RemappedDevice::Naga => &self.naga.default_profile,
+        }
+    }
+
+    pub fn has_profile(&self, device: RemappedDevice, name: &ProfileName) -> bool {
+        match device {
+            RemappedDevice::Tartarus => self.tartarus.profiles.contains_key(name),
+            RemappedDevice::Naga => self.naga.profiles.contains_key(name),
+        }
+    }
+
+    pub fn linked_profile(
+        &self,
+        device: RemappedDevice,
+        app: &WindowClass,
+    ) -> Option<&ProfileName> {
+        /// The first profile with the app.
+        fn find<'config, Profile>(
+            profiles: &'config BTreeMap<ProfileName, Profile>,
+            app: &WindowClass,
+            linked_app: fn(&Profile) -> &Option<WindowClass>,
+        ) -> Option<&'config ProfileName> {
+            let mut profiles = profiles.iter();
+            let (name, _) =
+                profiles.find(|(_, profile)| linked_app(profile).as_ref() == Some(app))?;
+            Some(name)
+        }
+
+        match device {
+            RemappedDevice::Tartarus => {
+                find(&self.tartarus.profiles, app, |profile| &profile.linked_app)
+            }
+            RemappedDevice::Naga => find(&self.naga.profiles, app, |profile| &profile.linked_app),
+        }
+    }
+
     /// The one check for the file, for edits and for imports. A bind may name a macro or a profile
     /// that does not exist: it does nothing, and an import can bring the missing one later.
     pub fn check(&self) -> Result<(), Refusal> {
@@ -216,18 +286,37 @@ impl Config {
                 return Err(Refusal::EmptyName);
             }
             check_profile(profile)?;
+            check_binds(
+                RemappedDevice::Tartarus,
+                [&profile.base, &profile.hypershift],
+            )?;
         }
-        let is_dock_effect = match &self.dock.effect {
-            None | Some(Effect::None | Effect::Static { .. } | Effect::Spectrum) => true,
-            Some(Effect::Wave { .. }) => true,
-            Some(Effect::Breathing { colors }) => colors.len() <= 2,
-            Some(Effect::Reactive { .. } | Effect::Starlight { .. } | Effect::Custom { .. }) => {
-                false
+
+        if !self.naga.profiles.contains_key(&self.naga.default_profile) {
+            let name = self.naga.default_profile.clone();
+            return Err(Refusal::NoSuchProfile { name });
+        }
+        for (name, profile) in &self.naga.profiles {
+            if name.is_empty() {
+                return Err(Refusal::EmptyName);
             }
-        };
-        if !is_dock_effect {
+            if let Some(Effect::Starlight { .. } | Effect::Custom { .. }) = profile.lighting.effect
+            {
+                return Err(Refusal::BadEffect);
+            }
+            profile
+                .lighting
+                .effect
+                .as_ref()
+                .map_or(Ok(()), check_effect)?;
+            check_binds(RemappedDevice::Naga, [&profile.base, &profile.hypershift])?;
+        }
+        if let Some(Effect::Reactive { .. } | Effect::Starlight { .. } | Effect::Custom { .. }) =
+            self.dock.effect
+        {
             return Err(Refusal::BadEffect);
         }
+        self.dock.effect.as_ref().map_or(Ok(()), check_effect)?;
 
         for (name, definition) in &self.macros {
             if name.is_empty() {
@@ -240,6 +329,22 @@ impl Config {
             }
         }
         Ok(())
+    }
+}
+
+/// Reads the inline table that the config file has for a bind.
+impl FromStr for BindAction {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        #[derive(Deserialize)]
+        struct Line {
+            action: BindAction,
+        }
+
+        let line: Result<Line, _> = toml::from_str(&format!("action = {text}"));
+        line.map(|line| line.action)
+            .map_err(|error| error.message().to_string())
     }
 }
 
@@ -269,8 +374,8 @@ fn spread(table: &mut Table, header_depth: usize) {
         *item = match std::mem::take(item).into_table() {
             Ok(mut inner) => {
                 spread(&mut inner, header_depth - 1);
-                // No header for a table that only contains others.
-                inner.set_implicit(true);
+                // No header for a table that only contains others. An empty one would be lost without.
+                inner.set_implicit(!inner.is_empty());
                 Item::Table(inner)
             }
             Err(other) => other,
@@ -278,18 +383,22 @@ fn spread(table: &mut Table, header_depth: usize) {
     }
 }
 
-fn check_profile(profile: &Profile) -> Result<(), Refusal> {
-    let has_known_values = match &profile.lighting.effect {
+fn check_effect(effect: &Effect) -> Result<(), Refusal> {
+    let has_known_values = match effect {
         Effect::None | Effect::Static { .. } | Effect::Spectrum | Effect::Wave { .. } => true,
         Effect::Breathing { colors } => colors.len() <= 2,
         Effect::Reactive { speed, .. } => (1..=4).contains(speed),
         Effect::Starlight { speed, colors } => (1..=3).contains(speed) && colors.len() <= 2,
         Effect::Custom { frame } => frame.len() <= MATRIX_COLUMNS,
     };
-    if !has_known_values {
-        return Err(Refusal::BadEffect);
+    match has_known_values {
+        true => Ok(()),
+        false => Err(Refusal::BadEffect),
     }
+}
 
+fn check_profile(profile: &Profile) -> Result<(), Refusal> {
+    check_effect(&profile.lighting.effect)?;
     for (key, actuation) in &profile.actuation {
         let is_ordered = actuation.release_point < actuation.actuation_point
             && actuation
@@ -300,20 +409,30 @@ fn check_profile(profile: &Profile) -> Result<(), Refusal> {
         }
     }
 
-    let mut binds = profile.base.values().chain(profile.hypershift.values());
-    let launches_nothing = |action: &BindAction| matches!(action, BindAction::LaunchProgram { command } if command.is_empty());
-    match binds.any(launches_nothing) {
-        true => Err(Refusal::NothingToLaunch),
-        false => Ok(()),
+    Ok(())
+}
+
+fn check_binds(
+    device: RemappedDevice,
+    layers: [&BTreeMap<ControlId, BindAction>; 2],
+) -> Result<(), Refusal> {
+    for (control, action) in layers.into_iter().flatten() {
+        if control.device() != device {
+            return Err(Refusal::ControlOfOtherDevice { control: *control });
+        }
+        if matches!(action, BindAction::LaunchProgram { command } if command.is_empty()) {
+            return Err(Refusal::NothingToLaunch);
+        }
     }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::KeyCode;
-    use crate::edit::Edit;
-    use crate::model::{LightingState, Rgb, ThumbAxisMode};
+    use crate::edit::{Edit, LiveLightTarget};
+    use crate::model::{Layer, LightingState, Rgb, ThumbAxisMode};
     use tartarust_protocol::control::{ControlId, GridKey};
 
     /// Everything that a file can hold.
@@ -342,7 +461,7 @@ mod tests {
                 brightness: 9,
             },
             base: BTreeMap::from([(ControlId::ThumbButton, BindAction::Hypershift)]),
-            hypershift: ControlId::all()
+            hypershift: ControlId::all_of(RemappedDevice::Tartarus)
                 .map(|control| (control, key(KeyCode::KEY_F1)))
                 .chain([(ControlId::ThumbButton, launch)])
                 .collect(),
@@ -350,10 +469,19 @@ mod tests {
         };
 
         let mut config = Config::default_single();
-        config.dock = DockConfig {
+        config.dock = LiveLight {
             effect: Some(Effect::Spectrum),
             brightness: Some(0),
         };
+        let naga_profile = NagaProfile {
+            linked_app: Some("game".into()),
+            lighting: config.dock.clone(),
+            base: ControlId::all_of(RemappedDevice::Naga)
+                .map(|control| (control, key(KeyCode::KEY_F2)))
+                .collect(),
+            hypershift: BTreeMap::new(),
+        };
+        config.naga.profiles.insert("game".into(), naga_profile);
         config.tartarus.input_mode = InputMode::Analog;
         config
             .tartarus
@@ -386,6 +514,8 @@ mod tests {
              { actuation_point = 200, key = \"KEY_LEFTSHIFT\" } }",
             "effect = { effect = \"static\", color = { r = 1, g = 2, b = 3 } }",
             "thumb-button = { type = \"hypershift\" }",
+            "[naga.profiles.game.base]",
+            "plate12-10 = { type = \"key\", keys = [\"KEY_F2\"] }",
             "[dock]",
             "[macros.hi]",
             "    { step = \"delay\", ms = 5 },",
@@ -445,6 +575,44 @@ key-02 = { second_step = { actuation_point = 0xC0, key = "KEY_LEFTSHIFT" } }
                 "{what}: {result:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_bind_can_be_read_alone() {
+        let action = r#"{ type = "macro", name = "hi" }"#.parse();
+        assert_eq!(action, Ok(BindAction::Macro { name: "hi".into() }));
+        assert!("disable".parse::<BindAction>().is_err());
+    }
+
+    #[test]
+    fn a_control_belongs_to_one_device() {
+        let dpi_up: ControlId = "dpi-up".parse().unwrap();
+        let key_01: ControlId = "key-01".parse().unwrap();
+        for control in [dpi_up, key_01] {
+            let mut config = Config::default_single();
+            let bind = Edit::SetBind {
+                profile: "default".into(),
+                layer: Layer::Base,
+                control,
+                action: Some(BindAction::Disable),
+            };
+            config.apply(bind).unwrap();
+            let has_bind = |binds: &BTreeMap<ControlId, BindAction>| binds.contains_key(&control);
+            let is_of_naga = control.device() == RemappedDevice::Naga;
+            assert_eq!(has_bind(&config.naga.profiles["default"].base), is_of_naga);
+            assert_eq!(
+                has_bind(&config.tartarus.profiles["default"].base),
+                !is_of_naga
+            );
+        }
+
+        let mut config = Config::default_single();
+        let profile = config.naga.profiles.get_mut("default").unwrap();
+        profile.base.insert(key_01, BindAction::Disable);
+        assert_eq!(
+            config.check(),
+            Err(Refusal::ControlOfOtherDevice { control: key_01 })
+        );
     }
 
     #[test]
@@ -529,7 +697,10 @@ key-02 = { second_step = { actuation_point = 0xC0, key = "KEY_LEFTSHIFT" } }
     fn the_dock_knows_fewer_effects() {
         let set = |effect| {
             let mut config = Config::default_single();
-            let edit = Edit::SetDockEffect { effect };
+            let edit = Edit::SetLiveEffect {
+                target: LiveLightTarget::Dock,
+                effect,
+            };
             config.apply(edit).map(|()| config.dock.is_empty())
         };
         let color = Rgb::new(1, 2, 3);

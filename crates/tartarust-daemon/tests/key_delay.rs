@@ -12,7 +12,8 @@ use evdev::KeyCode;
 use tartarust_hid::fake::FakeKeypad;
 use tartarust_ipc::config::Config;
 use tartarust_ipc::{
-    BindAction, ControlId, Edit, GridKey, KeyActuation, Macro, MacroName, MacroStep, Request,
+    BindAction, ControlId, Edit, GridKey, KeyActuation, Macro, MacroName, MacroStep,
+    RemappedDevice, Request,
 };
 use tartarust_protocol::device;
 
@@ -36,7 +37,7 @@ fn median_delay_while_dragging(
 ) -> (TestDaemon, Duration) {
     let mut config = Config::default_single();
     let profile = config.tartarus.profiles.get_mut("default").unwrap();
-    for control in ControlId::all() {
+    for control in ControlId::all_of(RemappedDevice::Tartarus) {
         profile.base.insert(control, BindAction::Passthrough);
     }
     let daemon = TestDaemon::start(test_name, config, FakeKeypad::new(COMMAND_DURATION));

@@ -5,15 +5,16 @@ use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
 
 use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 use serde_json::json;
 
 use tartarust_ipc::bundle::{self, Bundle};
 use tartarust_ipc::client::Client;
 use tartarust_ipc::{
-    Config, DaemonState, Edit, Effect, MacroName, MouseProduct, Pairing, Problem, ProfileName,
-    Refusal, Request, Rgb, ServerMessage, Settings,
+    BindAction, Config, ControlId, DaemonState, Edit, Effect, Layer, LiveLightTarget, MacroName,
+    MouseProduct, OutputKey, Pairing, Problem, ProfileChange, ProfileName, Refusal, RemappedDevice,
+    Request, Rgb, ServerMessage, Settings, WindowClass,
 };
 
 use crate::service::ServiceCommand;
@@ -73,6 +74,22 @@ enum CliCommand {
         #[command(subcommand)]
         operation: DockOperation,
     },
+    /// Give a control something to do.
+    Bind {
+        #[command(flatten)]
+        place: BindPlace,
+        /// Keys that are pressed together, or one mouse button: KEY_LEFTCTRL KEY_C.
+        #[arg(required_unless_present = "action")]
+        keys: Vec<OutputKey>,
+        /// Anything else, as in the config file: '{ type = "macro", name = "hello" }'.
+        #[arg(long, conflicts_with = "keys")]
+        action: Option<BindAction>,
+    },
+    /// Let a control do again what it does by itself.
+    Unbind {
+        #[command(flatten)]
+        place: BindPlace,
+    },
     /// Enable or disable per-application auto-switch.
     AutoSwitch {
         /// `on` or `off`.
@@ -89,13 +106,31 @@ enum CliCommand {
 #[derive(Debug, Subcommand)]
 enum ProfileOperation {
     /// List all profiles and which is active.
-    List,
+    List {
+        #[arg(long, value_enum, default_value_t)]
+        device: BoundDevice,
+    },
     /// Switch the active profile.
     Switch {
         /// Profile name.
         name: ProfileName,
+        #[arg(long, value_enum, default_value_t)]
+        device: BoundDevice,
     },
-    /// Export a profile (and the macros it references) as portable TOML.
+    /// Create a profile without any binds.
+    Create {
+        name: ProfileName,
+        #[arg(long, value_enum, default_value_t)]
+        device: BoundDevice,
+    },
+    /// Make a profile active while a window of this class has the focus. Without a class, end that.
+    Link {
+        name: ProfileName,
+        class: Option<WindowClass>,
+        #[arg(long, value_enum, default_value_t)]
+        device: BoundDevice,
+    },
+    /// Export a keypad profile (and the macros it references) as portable TOML.
     Export {
         /// Profile name.
         name: ProfileName,
@@ -141,8 +176,8 @@ enum LightingOperation {
     },
     /// Set the lighting effect of the active profile or the dock.
     Set {
-        /// Effect: none, static, spectrum, wave, reactive, breathing, starlight. The dock does not know
-        /// reactive and starlight.
+        /// Effect: none, static, spectrum, wave, reactive, breathing, starlight. The mouse does not know
+        /// starlight, and the dock neither starlight nor reactive.
         effect: String,
         #[arg(long, value_enum, default_value_t)]
         device: LitDevice,
@@ -150,13 +185,49 @@ enum LightingOperation {
         #[arg(long)]
         color: Option<String>,
     },
+    /// Leave the light to the mouse or the dock, which then shows the one it has stored.
+    Reset {
+        #[arg(long, value_enum)]
+        device: LitDevice,
+    },
 }
 
 #[derive(Debug, Clone, Copy, Default, ValueEnum)]
 enum LitDevice {
     #[default]
     Keypad,
+    /// The Naga V3 Pro.
+    Mouse,
     Dock,
+}
+
+#[derive(Debug, Clone, Copy, Default, ValueEnum)]
+enum BoundDevice {
+    #[default]
+    Keypad,
+    /// The Naga V3 Pro.
+    Mouse,
+}
+
+impl From<BoundDevice> for RemappedDevice {
+    fn from(device: BoundDevice) -> Self {
+        match device {
+            BoundDevice::Keypad => RemappedDevice::Tartarus,
+            BoundDevice::Mouse => RemappedDevice::Naga,
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+struct BindPlace {
+    /// Such as key-01, thumb-up or, on the mouse, plate12-01 and dpi-up.
+    control: ControlId,
+    /// Only while a Hypershift key is held.
+    #[arg(long)]
+    hypershift: bool,
+    /// The active profile if not given.
+    #[arg(long)]
+    profile: Option<ProfileName>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -168,8 +239,6 @@ enum DockOperation {
         /// Its number from `tartarust info`. Not needed for the only one.
         mouse: Option<MouseProduct>,
     },
-    /// Leave the light to the dock, which shows the one it has stored.
-    ResetLight,
 }
 
 pub fn main() -> Result<()> {
@@ -195,11 +264,13 @@ pub fn main() -> Result<()> {
         CliCommand::Profile { operation } => profile_command(operation),
         CliCommand::Lighting { operation } => match operation {
             LightingOperation::Get { device } => {
-                let mut daemon = Daemon::connect()?;
-                let (config, state) = daemon.settings()?;
+                let (config, state) = Daemon::connect()?.settings()?;
                 match device {
                     LitDevice::Keypad => {
                         print_json(&config.tartarus.profiles[&state.active_profile].lighting)
+                    }
+                    LitDevice::Mouse => {
+                        print_json(&config.naga.profiles[&state.naga.active_profile].lighting)
                     }
                     LitDevice::Dock => print_json(&config.dock),
                 }
@@ -211,16 +282,31 @@ pub fn main() -> Result<()> {
             } => {
                 let effect = build_effect(&effect, color.as_deref())?;
                 let mut daemon = Daemon::connect()?;
-                let edit = match device {
-                    LitDevice::Keypad => Edit::SetEffect {
+                let edit = match daemon.live_light(device)? {
+                    None => Edit::SetEffect {
                         profile: daemon.state()?.active_profile,
                         effect,
                     },
-                    LitDevice::Dock => Edit::SetDockEffect {
+                    Some(target) => Edit::SetLiveEffect {
+                        target,
                         effect: Some(effect),
                     },
                 };
                 daemon.edit(edit)
+            }
+            LightingOperation::Reset { device } => {
+                let mut daemon = Daemon::connect()?;
+                let Some(target) = daemon.live_light(device)? else {
+                    bail!("the keypad has stored no light of its own");
+                };
+                daemon.edit(Edit::SetLiveEffect {
+                    target: target.clone(),
+                    effect: None,
+                })?;
+                daemon.edit(Edit::SetLiveBrightness {
+                    target,
+                    brightness: None,
+                })
             }
         },
         CliCommand::Brightness {
@@ -228,25 +314,36 @@ pub fn main() -> Result<()> {
             device,
         } => {
             let mut daemon = Daemon::connect()?;
-            let edit = match device {
-                LitDevice::Keypad => Edit::SetBrightness {
+            let edit = match daemon.live_light(device)? {
+                None => Edit::SetBrightness {
                     profile: daemon.state()?.active_profile,
                     brightness,
                 },
-                LitDevice::Dock => Edit::SetDockBrightness {
+                Some(target) => Edit::SetLiveBrightness {
+                    target,
                     brightness: Some(brightness),
                 },
             };
             daemon.edit(edit)
         }
+        CliCommand::Bind {
+            place,
+            keys,
+            action,
+        } => {
+            let action = match (&keys[..], action) {
+                (_, Some(action)) => action,
+                ([button], None) if button.is_mouse_button() => {
+                    BindAction::MouseButton { button: *button }
+                }
+                _ => BindAction::Key { keys },
+            };
+            set_bind(place, Some(action))
+        }
+        CliCommand::Unbind { place } => set_bind(place, None),
         CliCommand::Dock { operation } => match operation {
             DockOperation::Pair => pair_mouse(),
             DockOperation::Unpair { mouse } => unpair_mouse(mouse),
-            DockOperation::ResetLight => {
-                let mut daemon = Daemon::connect()?;
-                daemon.edit(Edit::SetDockEffect { effect: None })?;
-                daemon.edit(Edit::SetDockBrightness { brightness: None })
-            }
         },
         CliCommand::AutoSwitch { state } => {
             let enabled = state == "on";
@@ -280,6 +377,17 @@ impl Daemon {
 
     fn edit(&mut self, edit: Edit) -> Result<()> {
         self.request(&Request::Edit(edit)).map(drop)
+    }
+
+    /// `None` for the keypad, whose light the driver always sets.
+    fn live_light(&mut self, device: LitDevice) -> Result<Option<LiveLightTarget>> {
+        Ok(match device {
+            LitDevice::Keypad => None,
+            LitDevice::Mouse => Some(LiveLightTarget::Naga {
+                profile: self.state()?.naga.active_profile,
+            }),
+            LitDevice::Dock => Some(LiveLightTarget::Dock),
+        })
     }
 
     fn state(&mut self) -> Result<DaemonState> {
@@ -326,6 +434,7 @@ fn print_info() -> Result<()> {
     print_json(&json!({
         "daemon": daemon.0.daemon_build,
         "keypad": state.keypad,
+        "naga": state.naga,
         "dock": state.dock,
         "active_profile": state.active_profile,
         "focus": state.focus,
@@ -394,25 +503,66 @@ fn unpair_mouse(mouse: Option<MouseProduct>) -> Result<()> {
     Ok(())
 }
 
+fn set_bind(place: BindPlace, action: Option<BindAction>) -> Result<()> {
+    let mut daemon = Daemon::connect()?;
+    let state = daemon.state()?;
+    let active_profile = match place.control.device() {
+        RemappedDevice::Tartarus => state.active_profile,
+        RemappedDevice::Naga => state.naga.active_profile,
+    };
+    daemon.edit(Edit::SetBind {
+        profile: place.profile.unwrap_or(active_profile),
+        layer: match place.hypershift {
+            true => Layer::Hypershift,
+            false => Layer::Base,
+        },
+        control: place.control,
+        action,
+    })
+}
+
 fn profile_command(operation: ProfileOperation) -> Result<()> {
     match operation {
-        ProfileOperation::List => {
+        ProfileOperation::List { device } => {
             let (config, state) = Daemon::connect()?.settings()?;
-            let profiles: Vec<_> = config
-                .tartarus
-                .profiles
-                .iter()
-                .map(|(name, profile)| json!({ "name": name, "linked_app": profile.linked_app }))
-                .collect();
+            let to_json = |(name, linked_app): (&ProfileName, &Option<WindowClass>)| json!({ "name": name, "linked_app": linked_app });
+            let (active, profiles): (_, Vec<_>) = match device {
+                BoundDevice::Keypad => {
+                    let profiles = config.tartarus.profiles.iter();
+                    let profiles = profiles.map(|(name, profile)| (name, &profile.linked_app));
+                    (state.active_profile, profiles.map(to_json).collect())
+                }
+                BoundDevice::Mouse => {
+                    let profiles = config.naga.profiles.iter();
+                    let profiles = profiles.map(|(name, profile)| (name, &profile.linked_app));
+                    (state.naga.active_profile, profiles.map(to_json).collect())
+                }
+            };
             print_json(&json!({
-                "active": state.active_profile,
-                "default": config.tartarus.default_profile,
+                "active": active,
+                "default": config.default_profile(device.into()),
                 "profiles": profiles,
             }))
         }
-        ProfileOperation::Switch { name: profile } => Daemon::connect()?
-            .request(&Request::SelectProfile { profile })
-            .map(drop),
+        ProfileOperation::Switch { name, device } => {
+            let request = Request::SelectProfile {
+                device: device.into(),
+                profile: name,
+            };
+            Daemon::connect()?.request(&request).map(drop)
+        }
+        ProfileOperation::Create { name, device } => Daemon::connect()?.edit(Edit::Profile {
+            device: device.into(),
+            change: ProfileChange::Create { name },
+        }),
+        ProfileOperation::Link {
+            name,
+            class,
+            device,
+        } => Daemon::connect()?.edit(Edit::Profile {
+            device: device.into(),
+            change: ProfileChange::LinkApp { name, app: class },
+        }),
         ProfileOperation::Export { name, output } => export_profile(&name, output),
         ProfileOperation::Save => Daemon::connect()?.request(&Request::Save).map(drop),
         ProfileOperation::Import {
