@@ -228,7 +228,12 @@ impl AppState {
             }
         }
 
-        if !self.config.profiles.contains_key(&self.opened_profile) {
+        if !self
+            .config
+            .tartarus
+            .profiles
+            .contains_key(&self.opened_profile)
+        {
             self.opened_profile = self.active_profile.clone();
         }
     }
@@ -267,9 +272,13 @@ fn replaces(request: &Request, earlier: &Request) -> bool {
                 profile: earlier, ..
             },
         ) => profile == earlier,
-        (Edit::SetActuation { keys }, Edit::SetActuation { keys: earlier }) => earlier
-            .iter()
-            .all(|earlier| keys.iter().any(|key| key.index == earlier.index)),
+        (
+            Edit::SetActuation { profile, keys },
+            Edit::SetActuation {
+                profile: earlier,
+                keys: earlier_keys,
+            },
+        ) => profile == earlier && earlier_keys.keys().all(|key| keys.contains_key(key)),
         _ => false,
     }
 }
@@ -277,7 +286,7 @@ fn replaces(request: &Request, earlier: &Request) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tartarust_ipc::{Actuation, Config, KeypadState};
+    use tartarust_ipc::{Config, GridKey, KeyActuation, KeypadState};
 
     fn daemon_state(profile_names: &[&str], active_profile: &str) -> DaemonState {
         let mut config = Config::default_single();
@@ -347,7 +356,7 @@ mod tests {
         // Someone else's change arrives before the answer.
         receive_state(&mut state, daemon_state(&["game", "other"], "default"));
         assert_eq!(shown_brightness(&state), 7);
-        assert!(state.config.profiles.contains_key("other"));
+        assert!(state.config.tartarus.profiles.contains_key("other"));
     }
 
     #[test]
@@ -409,7 +418,7 @@ mod tests {
         let Settings::Loaded(config) = &mut without_default.settings else {
             unreachable!()
         };
-        config.profiles.remove("default");
+        config.tartarus.profiles.remove("default");
         receive_state(&mut state, without_default);
         assert_eq!(state.opened_profile, "game");
     }
@@ -442,18 +451,16 @@ mod tests {
 
     #[test]
     fn a_calibration_step_replaces_only_one_with_the_same_keys() {
-        let step = |indices: &[u8], actuation_point| {
-            let key = |&index: &u8| Actuation {
-                index,
-                actuation_point,
-                release_point: 1,
-                second_step: None,
-            };
-            let keys = indices.iter().map(key).collect();
-            Request::Edit(Edit::SetActuation { keys })
+        let step = |profile: &str, indices: &[usize]| {
+            let key = |&index: &usize| (GridKey::at(index).unwrap(), KeyActuation::default());
+            Request::Edit(Edit::SetActuation {
+                profile: profile.into(),
+                keys: indices.iter().map(key).collect(),
+            })
         };
-        assert!(replaces(&step(&[1, 2], 9), &step(&[1, 2], 8)));
-        assert!(!replaces(&step(&[1], 9), &step(&[1, 2], 8)));
+        assert!(replaces(&step("game", &[1, 2]), &step("game", &[1, 2])));
+        assert!(!replaces(&step("game", &[1]), &step("game", &[1, 2])));
+        assert!(!replaces(&step("other", &[1]), &step("game", &[1])));
     }
 
     #[test]
@@ -466,7 +473,7 @@ mod tests {
         state.submit(rename, None);
         assert_eq!(state.opened_profile, "desk");
         assert_eq!(state.active_profile, "desk");
-        assert_eq!(state.profile().name, "desk");
+        assert!(state.config.tartarus.profiles.contains_key("desk"));
     }
 
     #[test]

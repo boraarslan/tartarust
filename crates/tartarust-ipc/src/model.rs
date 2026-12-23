@@ -3,7 +3,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 pub use tartarust_protocol::lighting::{Rgb, WaveDirection};
 
-use crate::edit::Refusal;
+use tartarust_protocol::control::{ControlId, GridKey};
+
+use crate::config::KeyActuation;
 use crate::key::OutputKey;
 use crate::names::{MacroName, ProfileName, WindowClass};
 
@@ -24,7 +26,7 @@ pub enum ThumbAxisMode {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum BindAction {
     Key {
         /// A chord, pressed in order and released in reverse.
@@ -50,7 +52,7 @@ pub enum BindAction {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(tag = "effect", rename_all = "snake_case")]
+#[serde(tag = "effect", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Effect {
     None,
     Static {
@@ -82,6 +84,7 @@ pub enum Effect {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LightingState {
     pub effect: Effect,
     pub brightness: u8,
@@ -97,7 +100,7 @@ impl Default for LightingState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "step", rename_all = "snake_case")]
+#[serde(tag = "step", rename_all = "snake_case", deny_unknown_fields)]
 pub enum MacroStep {
     Press {
         key: OutputKey,
@@ -115,67 +118,41 @@ pub enum MacroStep {
 /// would be accepted as JSON over IPC and then make every later config save fail.
 pub const MAX_MACRO_DELAY_MS: u64 = 86_400_000;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Macro {
-    /// May be omitted in a hand-written table: map-keyed consumers overwrite it with the table key.
-    #[serde(default)]
-    pub name: MacroName,
     pub steps: Vec<MacroStep>,
 }
 
-impl Macro {
-    pub fn validate(&self) -> Result<(), Refusal> {
-        if self.name.is_empty() {
-            return Err(Refusal::EmptyName);
-        }
-        let is_too_long = |step: &MacroStep| matches!(step, MacroStep::Delay { milliseconds } if *milliseconds > MAX_MACRO_DELAY_MS);
-        if self.steps.iter().any(is_too_long) {
-            return Err(Refusal::DelayTooLong {
-                macro_name: self.name.clone(),
-            });
-        }
-        Ok(())
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct Profile {
-    /// May be omitted in a hand-written table: config load and bundle parse overwrite it with the
-    /// map key.
-    #[serde(default)]
-    pub name: ProfileName,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub linked_app: Option<WindowClass>,
-    #[serde(default)]
-    pub base: BTreeMap<String, BindAction>,
-    #[serde(default)]
-    pub hypershift: BTreeMap<String, BindAction>,
-    #[serde(default)]
-    pub lighting: LightingState,
-    #[serde(default)]
     pub thumb_axis_mode: ThumbAxisMode,
+    pub lighting: LightingState,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub base: BTreeMap<ControlId, BindAction>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub hypershift: BTreeMap<ControlId, BindAction>,
+    /// The keys that differ from the default.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub actuation: BTreeMap<GridKey, KeyActuation>,
 }
 
 impl Profile {
-    pub fn new(name: impl Into<ProfileName>) -> Self {
-        Profile {
-            name: name.into(),
-            linked_app: None,
-            base: BTreeMap::new(),
-            hypershift: BTreeMap::new(),
-            lighting: LightingState::default(),
-            thumb_axis_mode: ThumbAxisMode::default(),
-        }
+    pub fn actuation_of(&self, key: GridKey) -> KeyActuation {
+        self.actuation.get(&key).copied().unwrap_or_default()
     }
 
-    pub fn layer(&self, layer: Layer) -> &BTreeMap<String, BindAction> {
+    pub fn layer(&self, layer: Layer) -> &BTreeMap<ControlId, BindAction> {
         match layer {
             Layer::Base => &self.base,
             Layer::Hypershift => &self.hypershift,
         }
     }
 
-    pub fn layer_mut(&mut self, layer: Layer) -> &mut BTreeMap<String, BindAction> {
+    pub fn layer_mut(&mut self, layer: Layer) -> &mut BTreeMap<ControlId, BindAction> {
         match layer {
             Layer::Base => &mut self.base,
             Layer::Hypershift => &mut self.hypershift,
@@ -183,52 +160,6 @@ impl Profile {
     }
 }
 
-pub const PROFILE_EXPORT_FORMAT: &str = "tartarust-profile";
-/// Bump when the bundle shape changes.
-pub const PROFILE_EXPORT_VERSION: u32 = 1;
-
-/// Field order matters: TOML needs the scalar fields before the tables.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ProfileExport {
-    pub format: String,
-    pub version: u32,
-    pub profile: Profile,
-    #[serde(default)]
-    pub macros: Vec<Macro>,
-}
-
-impl ProfileExport {
-    pub fn new(profile: Profile, macros: Vec<Macro>) -> Self {
-        ProfileExport {
-            format: PROFILE_EXPORT_FORMAT.to_string(),
-            version: PROFILE_EXPORT_VERSION,
-            profile,
-            macros,
-        }
-    }
-
-    pub fn validate(&self) -> Result<(), String> {
-        Self::check_envelope(&self.format, self.version)
-    }
-
-    /// Separate from `validate` so it can run before a full parse: a bundle from a newer build may
-    /// not deserialize at all.
-    pub fn check_envelope(format: &str, version: u32) -> Result<(), String> {
-        if format != PROFILE_EXPORT_FORMAT {
-            return Err(format!(
-                "not a {PROFILE_EXPORT_FORMAT} bundle (format = \"{format}\")"
-            ));
-        }
-        if version > PROFILE_EXPORT_VERSION {
-            return Err(format!(
-                "bundle version {version} is newer than this build supports ({PROFILE_EXPORT_VERSION}) — upgrade tartarust"
-            ));
-        }
-        Ok(())
-    }
-}
-
-/// Sorted, so exports are deterministic.
 pub fn referenced_macro_names(profile: &Profile) -> BTreeSet<MacroName> {
     profile
         .base
@@ -239,28 +170,4 @@ pub fn referenced_macro_names(profile: &Profile) -> BTreeSet<MacroName> {
             _ => None,
         })
         .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn macro_validate_caps_delay() {
-        let mut macro_definition = Macro {
-            name: "m".into(),
-            steps: vec![MacroStep::Delay {
-                milliseconds: MAX_MACRO_DELAY_MS,
-            }],
-        };
-        assert_eq!(macro_definition.validate(), Ok(()));
-        macro_definition.steps.push(MacroStep::Delay {
-            milliseconds: MAX_MACRO_DELAY_MS + 1,
-        });
-        let macro_name = "m".into();
-        assert_eq!(
-            macro_definition.validate(),
-            Err(Refusal::DelayTooLong { macro_name })
-        );
-    }
 }

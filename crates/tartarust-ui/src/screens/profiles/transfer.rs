@@ -6,10 +6,10 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use gpui::{AsyncApp, Entity};
-use tartarust_ipc::bundle::{self, ImportSource};
+use tartarust_ipc::bundle::{self, Bundle};
 use tartarust_ipc::{Edit, ProfileName};
 
-use crate::model::{AppState, Macro, Profile};
+use crate::model::AppState;
 use crate::store;
 
 pub const OVERWRITE_FILE_LABEL: &str = "Overwrite an existing file";
@@ -32,10 +32,10 @@ pub async fn export_profile(
 ) -> Result<String, String> {
     let path = parse_path(file_path).ok_or("enter a destination path")?;
     let exported = store
-        .read_with(context, |state, _| bundle::export(&state.config, &name))
+        .read_with(context, |state, _| Bundle::of(&state.config, &name))
         .map_err(|error| error.to_string())?
         .map_err(|refusal| refusal.to_string())?;
-    let contents = bundle::to_toml(&exported)?;
+    let contents = exported.to_toml();
 
     let target = path.clone();
     run_file_operation("writing the bundle", context, move || {
@@ -63,19 +63,14 @@ pub async fn import_profiles(
     .await?
     .map_err(|error| format!("reading {}: {error}", path.display()))?;
 
-    let entries = match bundle::parse(&contents)? {
-        ImportSource::Bundle(mut bundle) => {
-            if let Some(new_name) = options.rename {
-                bundle.profile.name = new_name;
-            }
-            vec![(bundle.profile, bundle.macros)]
-        }
-        ImportSource::Config(_) if options.rename.is_some() => {
-            return Err("a rename only applies to single-profile bundle files".into());
-        }
-        ImportSource::Config(entries) => entries,
-    };
-    let imported = send_imports(store, entries, options.overwrite, context).await?;
+    let mut bundles = bundle::parse(&contents)?;
+    if let Some(new_name) = options.rename {
+        let [bundle] = &mut bundles[..] else {
+            return Err("another name needs a file with a single profile".into());
+        };
+        bundle.name = new_name;
+    }
+    let imported = send_imports(store, bundles, options.overwrite, context).await?;
     Ok(format!(
         "Imported {imported} profile(s) — press Save to keep"
     ))
@@ -84,17 +79,18 @@ pub async fn import_profiles(
 /// A refused profile does not stop the ones after it. Returns how many were imported.
 async fn send_imports(
     store: &Entity<AppState>,
-    entries: Vec<(Profile, Vec<Macro>)>,
+    bundles: Vec<Bundle>,
     overwrite: bool,
     context: &mut AsyncApp,
 ) -> Result<usize, String> {
     let mut imported = 0;
     let mut failures = Vec::new();
-    for (profile, macros) in entries {
-        let name = profile.name.clone();
+    for bundle in bundles {
+        let name = bundle.name.clone();
         let import = Edit::ImportProfile {
-            profile,
-            macros,
+            name: bundle.name,
+            profile: bundle.profile,
+            macros: bundle.macros,
             overwrite,
         };
         match store::edit_and_wait(store, import, context).await {

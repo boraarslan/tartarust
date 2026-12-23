@@ -11,7 +11,9 @@ use evdev::KeyCode;
 
 use tartarust_hid::fake::FakeKeypad;
 use tartarust_ipc::config::Config;
-use tartarust_ipc::{Actuation, BindAction, Edit, Macro, MacroName, MacroStep, Request};
+use tartarust_ipc::{
+    BindAction, ControlId, Edit, GridKey, KeyActuation, Macro, MacroName, MacroStep, Request,
+};
 use tartarust_protocol::device;
 
 use support::{TestDaemon, ask, state, wait_until};
@@ -33,11 +35,9 @@ fn median_delay_while_dragging(
     requests: impl Fn(u8) -> Vec<Request>,
 ) -> (TestDaemon, Duration) {
     let mut config = Config::default_single();
-    let profile = config.profiles.get_mut("default").unwrap();
-    for code in KeyCode::KEY_1.0..KeyCode::KEY_F1.0 {
-        profile
-            .base
-            .insert(format!("{:?}", KeyCode(code)), BindAction::Passthrough);
+    let profile = config.tartarus.profiles.get_mut("default").unwrap();
+    for control in ControlId::all() {
+        profile.base.insert(control, BindAction::Passthrough);
     }
     let daemon = TestDaemon::start(test_name, config, FakeKeypad::new(COMMAND_DURATION));
 
@@ -96,15 +96,15 @@ fn dragging_the_brightness_does_not_delay_keys() {
 #[test]
 fn dragging_the_actuation_of_all_keys_does_not_delay_keys() {
     let (_, median) = median_delay_while_dragging("drag-actuation", |step| {
-        let keys = (0..20)
-            .map(|index| Actuation {
-                index,
-                actuation_point: 60 + step,
-                release_point: 40,
-                second_step: None,
-            })
-            .collect();
-        vec![Request::Edit(Edit::SetActuation { keys })]
+        let settings = KeyActuation {
+            actuation_point: 60 + step,
+            release_point: 40,
+            second_step: None,
+        };
+        vec![Request::Edit(Edit::SetActuation {
+            profile: "default".into(),
+            keys: GridKey::all().map(|key| (key, settings)).collect(),
+        })]
     });
     assert!(median < MEDIAN_LIMIT, "median {median:?}");
 }
@@ -131,11 +131,12 @@ fn a_waiting_macro_does_not_delay_keys() {
         },
     ];
     let name = MacroName::from("wait");
-    let profile = config.profiles.get_mut("default").unwrap();
+    let key_05 = ControlId::Grid(GridKey::at(4).unwrap());
+    let profile = config.tartarus.profiles.get_mut("default").unwrap();
     profile
         .base
-        .insert("KEY_5".into(), BindAction::Macro { name: name.clone() });
-    config.macros.insert(name.clone(), Macro { name, steps });
+        .insert(key_05, BindAction::Macro { name: name.clone() });
+    config.macros.insert(name, Macro { steps });
     let daemon = TestDaemon::start("macro", config, FakeKeypad::new(COMMAND_DURATION));
 
     let started_at = Instant::now();

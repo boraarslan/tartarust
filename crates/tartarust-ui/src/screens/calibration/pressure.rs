@@ -1,6 +1,6 @@
 use gpui::prelude::*;
 use gpui::{App, Div, Rgba, Window, div, linear_color_stop, linear_gradient, relative};
-use tartarust_ipc::config::AnalogKey;
+use tartarust_ipc::GridKey;
 
 use crate::elements::{InstrumentStyle, column, field_label, mono_note};
 use crate::keypad::Pressures;
@@ -41,22 +41,16 @@ impl PressureAnimation {
         moving
     }
 
-    pub fn level(&self, index: u8) -> u8 {
-        let level = self.levels.get(usize::from(index));
+    pub fn level(&self, key: GridKey) -> u8 {
+        let level = self.levels.get(key.index());
         level.map_or(0, |level| level.round() as u8)
     }
 
-    pub fn for_keypad<'app>(
-        &self,
-        analog_keys: impl Iterator<Item = (u8, &'app AnalogKey)>,
-    ) -> Pressures {
+    pub fn for_keypad(&self) -> Pressures {
         let mut pressures = Pressures::default();
-        if self.levels.is_empty() {
-            return pressures;
-        }
-        for (index, settings) in analog_keys {
-            if let Some(key_id) = KeyId::from_analog_name(&settings.key_name) {
-                pressures.set(key_id, self.level(index));
+        if !self.levels.is_empty() {
+            for key in GridKey::all() {
+                pressures.set(KeyId::from_grid_key(key), self.level(key));
             }
         }
         pressures
@@ -114,11 +108,11 @@ mod tests {
         let mut animation = PressureAnimation::default();
         assert!(!animation.advance(&[0]));
         assert!(animation.advance(&[200]));
-        assert_eq!(animation.level(0), 70);
+        assert_eq!(animation.level(GridKey::at(0).unwrap()), 70);
 
         let frames = (0..100).take_while(|_| animation.advance(&[200])).count();
         assert!(frames < 20, "still moving after {frames} frames");
-        assert_eq!(animation.level(0), 200);
+        assert_eq!(animation.level(GridKey::at(0).unwrap()), 200);
     }
 
     #[test]
@@ -126,6 +120,6 @@ mod tests {
         let mut animation = PressureAnimation::default();
         animation.advance(&[200]);
         animation.advance(&[]);
-        assert_eq!(animation.level(0), 0);
+        assert_eq!(animation.level(GridKey::at(0).unwrap()), 0);
     }
 }

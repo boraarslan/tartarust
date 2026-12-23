@@ -1,12 +1,7 @@
 //! The config that runs now and the one on disk.
 
-use std::collections::BTreeMap;
-
 use tartarust_ipc::config::Config;
-use tartarust_ipc::model::Layer;
 use tartarust_ipc::{Edit, Refusal, Settings};
-
-use crate::controls::{key_name, parse_key};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InvalidSettings {
@@ -23,15 +18,7 @@ pub struct SettingsStore {
 }
 
 impl SettingsStore {
-    /// The map keys are the names of profiles and macros, since a hand-written config may
-    /// omit or mistype the inline `name`.
-    pub fn new(mut config: Config) -> Self {
-        for (profile_name, profile) in &mut config.profiles {
-            profile.name = profile_name.clone();
-        }
-        for (macro_name, definition) in &mut config.macros {
-            definition.name = macro_name.clone();
-        }
+    pub fn new(config: Config) -> Self {
         SettingsStore {
             saved: config.clone(),
             live: config,
@@ -50,7 +37,6 @@ impl SettingsStore {
     /// Returns the config before the edit. A refused edit changes nothing.
     pub fn edit(&mut self, edit: Edit) -> Result<Config, Refusal> {
         self.check()?;
-        let edit = check_key_names(edit)?;
         let previous = self.live.clone();
         self.live.apply(edit)?;
         Ok(previous)
@@ -88,34 +74,4 @@ impl SettingsStore {
             None => Settings::Loaded(Box::new(self.live.clone())),
         }
     }
-}
-
-/// Binds are stored under the name that a pressed key is looked up by, because evdev has aliases.
-fn check_key_names(mut edit: Edit) -> Result<Edit, Refusal> {
-    let canonical_name = |name: &str| match parse_key(name) {
-        Some(code) => Ok(key_name(code)),
-        None => Err(Refusal::UnknownKey { name: name.into() }),
-    };
-
-    match &mut edit {
-        Edit::SetBind { key_name, .. } => *key_name = canonical_name(key_name)?,
-        Edit::ImportProfile { profile, .. } => {
-            for layer in [Layer::Base, Layer::Hypershift] {
-                // Two spellings of one key would silently drop one of the actions.
-                let mut spellings = BTreeMap::new();
-                for (spelling, action) in std::mem::take(profile.layer_mut(layer)) {
-                    let name = canonical_name(&spelling)?;
-                    if let Some(first) = spellings.insert(name.clone(), spelling.clone()) {
-                        return Err(Refusal::AmbiguousKey {
-                            first,
-                            second: spelling,
-                        });
-                    }
-                    profile.layer_mut(layer).insert(name, action);
-                }
-            }
-        }
-        _ => {}
-    }
-    Ok(edit)
 }

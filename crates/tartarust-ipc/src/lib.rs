@@ -10,7 +10,6 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-#[cfg(feature = "bundle")]
 pub mod bundle;
 pub mod client;
 pub mod config;
@@ -20,22 +19,24 @@ pub mod model;
 pub mod names;
 pub mod service;
 
-pub use config::{Config, DEFAULT_ACTUATION_POINT, DEFAULT_RELEASE_POINT};
-pub use edit::{Actuation, Edit, Refusal, SecondStep};
+pub use config::{
+    Config, DEFAULT_ACTUATION_POINT, DEFAULT_RELEASE_POINT, KeyActuation, SecondStep,
+};
+pub use edit::{Edit, Refusal};
 pub use evdev::KeyCode;
 pub use key::{OutputKey, UnknownKey};
 pub use model::{
-    BindAction, Effect, Layer, LightingState, Macro, MacroStep, PROFILE_EXPORT_FORMAT,
-    PROFILE_EXPORT_VERSION, Profile, ProfileExport, Rgb, ThumbAxisMode, WaveDirection,
-    referenced_macro_names,
+    BindAction, Effect, Layer, LightingState, Macro, MacroStep, Profile, Rgb, ThumbAxisMode,
+    WaveDirection,
 };
 pub use names::{MacroName, ProfileName, WindowClass};
+pub use tartarust_protocol::control::{ControlId, GridKey, ThumbDirection};
 
 /// The version and the commit it was built from.
 pub const BUILD_VERSION: &str = env!("TARTARUST_BUILD_VERSION");
 
 /// Raise it with every change to a message. `samples/` has one file per number.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 pub const MAX_LINE_BYTES: usize = 1024 * 1024;
 
@@ -100,7 +101,7 @@ pub enum Request {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ServerMessage {
     State(Box<DaemonState>),
-    /// Indexed like the pressure report: 0 is released, 255 fully pressed.
+    /// Counted like [`GridKey::index`]: 0 is released, 255 fully pressed.
     Pressure {
         pressures: Vec<u8>,
     },
@@ -202,6 +203,7 @@ pub struct KeyDelays {
 mod tests {
     use super::*;
     use serde::de::DeserializeOwned;
+    use std::collections::BTreeMap;
     use std::fmt::Debug;
 
     /// Writes the messages one per line and checks that they read back.
@@ -232,10 +234,15 @@ mod tests {
                 key: KeyCode::KEY_H.into(),
             },
         ];
-        let r#macro = Macro {
-            name: name.clone(),
-            steps,
+        let deep_key = KeyActuation {
+            actuation_point: 0x60,
+            release_point: 0x50,
+            second_step: Some(SecondStep {
+                actuation_point: 0xC0,
+                key: KeyCode::KEY_LEFTSHIFT.into(),
+            }),
         };
+        let keys = BTreeMap::from([(GridKey::at(5).unwrap(), deep_key)]);
         let color = Rgb::new(1, 2, 3);
         let mut edits = vec![
             Edit::CreateProfile {
@@ -253,8 +260,17 @@ mod tests {
                 name: profile.clone(),
             },
             Edit::ImportProfile {
-                profile: Profile::new("new"),
-                macros: vec![r#macro.clone()],
+                name: "new".into(),
+                profile: Profile {
+                    actuation: keys.clone(),
+                    ..Profile::default()
+                },
+                macros: BTreeMap::from([(
+                    name.clone(),
+                    Macro {
+                        steps: steps.clone(),
+                    },
+                )]),
                 overwrite: false,
             },
             Edit::SetLinkedApp {
@@ -273,22 +289,18 @@ mod tests {
                 profile: profile.clone(),
                 brightness: 200,
             },
-            Edit::SetMacro { r#macro },
+            Edit::SetMacro {
+                name: name.clone(),
+                steps,
+            },
             Edit::RenameMacro {
                 name: name.clone(),
                 new_name: "hello".into(),
             },
             Edit::DeleteMacro { name: name.clone() },
             Edit::SetActuation {
-                keys: vec![Actuation {
-                    index: 5,
-                    actuation_point: 0x60,
-                    release_point: 0x50,
-                    second_step: Some(SecondStep {
-                        actuation_point: 0xC0,
-                        key: KeyCode::KEY_LEFTSHIFT.into(),
-                    }),
-                }],
+                profile: profile.clone(),
+                keys,
             },
         ];
         let actions = [
@@ -313,7 +325,7 @@ mod tests {
         edits.extend(actions.map(|action| Edit::SetBind {
             profile: profile.clone(),
             layer: Layer::Hypershift,
-            key_name: "KEY_1".into(),
+            control: ControlId::Thumb(ThumbDirection::UpLeft),
             action,
         }));
         let effects = [
@@ -360,12 +372,11 @@ mod tests {
             Refusal::DelayTooLong {
                 macro_name: macro_name(),
             },
-            Refusal::UnknownKey { name: "x".into() },
-            Refusal::AmbiguousKey {
-                first: "x".into(),
-                second: "x".into(),
+            Refusal::BadEffect,
+            Refusal::BadActuation {
+                key: GridKey::at(9).unwrap(),
             },
-            Refusal::NoSuchActuator { index: 99 },
+            Refusal::NothingToLaunch,
             Refusal::SaveFailed {
                 detail: detail.clone(),
             },

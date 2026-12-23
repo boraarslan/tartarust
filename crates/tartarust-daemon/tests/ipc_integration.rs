@@ -9,13 +9,13 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use tartarust_daemon::ipc_server::EngineMessage;
-use tartarust_daemon::state;
+use tartarust_daemon::state::ConfigFile;
 use tartarust_hid::fake::{Condition, FakeKeypad};
 use tartarust_ipc::client::Client;
 use tartarust_ipc::config::Config;
 use tartarust_ipc::{
-    BindAction, Edit, Effect, GreetingReply, Layer, MAX_LINE_BYTES, PROTOCOL_VERSION, Refusal,
-    Request, ServerMessage, Settings,
+    BindAction, ControlId, Edit, Effect, GreetingReply, Layer, MAX_LINE_BYTES, PROTOCOL_VERSION,
+    Refusal, Request, ServerMessage, Settings,
 };
 use tartarust_protocol::{device, lighting};
 
@@ -28,11 +28,11 @@ fn start(test_name: &str) -> TestDaemon {
     daemon
 }
 
-fn disable_key(key_name: &str) -> Request {
+fn disable_thumb_button() -> Request {
     Request::Edit(Edit::SetBind {
         profile: "default".into(),
         layer: Layer::Base,
-        key_name: key_name.into(),
+        control: ControlId::ThumbButton,
         action: Some(BindAction::Disable),
     })
 }
@@ -141,7 +141,7 @@ fn a_subscriber_hears_of_every_change_before_the_reply() {
     let Settings::Loaded(config) = &state.settings else {
         panic!("the settings are fine");
     };
-    assert!(config.profiles.contains_key("other"));
+    assert!(config.tartarus.profiles.contains_key("other"));
 
     daemon.engine_sender.send(EngineMessage::Detached).unwrap();
     assert!(matches!(
@@ -176,7 +176,7 @@ fn a_client_that_does_not_read_gets_the_newest_state_later() {
         let Settings::Loaded(config) = state.settings else {
             panic!("the settings are fine");
         };
-        if config.profiles["default"].lighting.brightness == 201 {
+        if config.tartarus.profiles["default"].lighting.brightness == 201 {
             break;
         }
     }
@@ -216,12 +216,13 @@ fn pressures_come_while_they_are_wanted() {
 #[test]
 fn a_save_is_on_disk_when_it_is_answered() {
     let daemon = start("save");
-    ask(&daemon.socket, &disable_key("KEY_A")).unwrap();
+    ask(&daemon.socket, &disable_thumb_button()).unwrap();
     assert!(support::state(&daemon.socket).unsaved);
 
     ask(&daemon.socket, &Request::Save).unwrap();
-    let saved = state::load(&daemon.config_path()).expect("saved config");
-    assert_eq!(saved.profiles["default"].base["KEY_A"], BindAction::Disable);
+    let (_, saved) = ConfigFile::open(daemon.config_path());
+    let profile = &saved.expect("saved config").tartarus.profiles["default"];
+    assert_eq!(profile.base[&ControlId::ThumbButton], BindAction::Disable);
     assert!(!support::state(&daemon.socket).unsaved);
 }
 
@@ -229,7 +230,7 @@ fn a_save_is_on_disk_when_it_is_answered() {
 fn a_failed_save_says_why_and_stays_unsaved() {
     let daemon = start("failed-save");
     std::fs::create_dir(daemon.config_path()).expect("a directory where the file belongs");
-    ask(&daemon.socket, &disable_key("KEY_A")).unwrap();
+    ask(&daemon.socket, &disable_thumb_button()).unwrap();
 
     let refusal = ask(&daemon.socket, &Request::Save).unwrap_err();
     assert!(

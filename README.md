@@ -137,7 +137,7 @@ tartarust auto-switch on
 # Move profiles between machines / installs (bundles include referenced macros)
 tartarust profile export "MMO Grind" -o grind.toml
 tartarust profile import grind.toml            # add --force to overwrite
-tartarust profile import ~/.config/rusty-tartarus/config.toml   # migrate ALL
+tartarust profile import other-config.toml     # every profile of a config file
                                                # profiles from an old install
 ```
 

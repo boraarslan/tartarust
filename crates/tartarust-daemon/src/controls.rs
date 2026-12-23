@@ -53,20 +53,14 @@ pub fn keypad_control(code: KeyCode) -> Option<ControlId> {
         };
         ControlId::all()
             .filter(is_sent)
-            .map(|control| {
-                let code = parse_key(control.factory_key()).expect("evdev knows the name");
-                (code, control)
-            })
+            .map(|control| (own_key(control), control))
             .collect()
     });
     CONTROLS.get(&code).copied()
 }
 
-pub fn parse_key(name: &str) -> Option<KeyCode> {
-    name.parse::<KeyCode>().ok()
-}
-
-/// The one name under which binds of this key are stored. evdev has several for some keys.
-pub fn key_name(code: KeyCode) -> String {
-    format!("{code:?}")
+/// What the control types while nothing is bound to it.
+pub fn own_key(control: ControlId) -> KeyCode {
+    let name = control.factory_key();
+    name.parse().expect("evdev knows the name")
 }

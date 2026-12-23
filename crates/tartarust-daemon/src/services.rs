@@ -5,6 +5,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use tokio::process::Command;
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -14,7 +15,7 @@ use tartarust_ipc::Problem;
 use tartarust_ipc::config::Config;
 
 use crate::ipc_server::{EngineMessage, Reply};
-use crate::state;
+use crate::state::ConfigFile;
 
 pub enum ServiceRequest {
     /// Answered through [`EngineMessage::SaveFinished`], so that the engine knows what is
@@ -31,25 +32,24 @@ pub enum ServiceRequest {
 /// Handles one request after another, so a later save always writes the later config.
 pub async fn run(
     mut requests: UnboundedReceiver<ServiceRequest>,
-    config_path: PathBuf,
+    config_file: ConfigFile,
     engine_sender: Sender<EngineMessage>,
 ) {
+    let config_file = Arc::new(Mutex::new(config_file));
     while let Some(request) = requests.recv().await {
         match request {
             ServiceRequest::Save {
                 config,
                 reply_sender,
             } => {
-                let path = config_path.clone();
+                let file = config_file.clone();
                 let written = tokio::task::spawn_blocking(move || {
-                    state::save(&config, &path).map(|()| config)
+                    let mut file = file.lock().unwrap_or_else(PoisonError::into_inner);
+                    file.save(&config).map(|()| config)
                 })
                 .await;
-                let outcome = match written {
-                    Ok(Ok(config)) => Ok(config),
-                    Ok(Err(error)) => Err(error.to_string()),
-                    Err(panic) => Err(format!("the save worker failed: {panic}")),
-                };
+                let outcome =
+                    written.unwrap_or_else(|panic| Err(format!("the save worker failed: {panic}")));
                 if let Err(error) = &outcome {
                     tracing::error!(%error, "failed to persist config");
                 }

@@ -23,7 +23,8 @@ use crate::ipc_server::{self, EngineMessage, Sources};
 use crate::output;
 use crate::pipeline::{self, EngineOutputs};
 use crate::services::{self, ServiceRequest};
-use crate::state;
+use crate::settings::InvalidSettings;
+use crate::state::ConfigFile;
 use crate::supervisor::{Hotplug, Supervisor, create_virtual_keyboard, find_keypad};
 use crate::tray;
 
@@ -93,15 +94,17 @@ fn run(config_path: Option<PathBuf>) -> Result<()> {
         Some(explicit_path) => explicit_path,
         None => default_config_path()?,
     };
-    let (config, invalid_settings) = match state::load(&config_path) {
+    let path = config_path.display().to_string();
+    let (config_file, config) = ConfigFile::open(config_path);
+    let (config, invalid_settings) = match config {
         Ok(config) => {
-            tracing::info!(path = %config_path.display(), profile = %config.default_profile, "config loaded");
+            tracing::info!(%path, profile = %config.tartarus.default_profile, "config loaded");
             (config, None)
         }
-        Err(error) => {
-            let path = config_path.display();
-            tracing::error!(%path, %error, "the config is broken; the keypad is left alone until it is repaired and the daemon restarted");
-            (Config::default_single(), Some(error.into()))
+        Err(invalid) => {
+            let InvalidSettings { line, reason } = &invalid;
+            tracing::error!(%path, ?line, %reason, "the config is broken; the keypad is left alone until it is repaired and the daemon restarted");
+            (Config::default_single(), Some(invalid))
         }
     };
     let has_settings = invalid_settings.is_none();
@@ -130,7 +133,7 @@ fn run(config_path: Option<PathBuf>) -> Result<()> {
 
     let (engine_sender, engine_receiver) = mpsc::channel::<EngineMessage>();
     let (service_sender, service_receiver) = tokio::sync::mpsc::unbounded_channel();
-    let input_mode = config.input_mode;
+    let input_mode = config.tartarus.input_mode;
     let tray_enabled = config.tray;
     let mut engine = Engine::new(config);
     engine.settings.invalid = invalid_settings;
@@ -152,7 +155,7 @@ fn run(config_path: Option<PathBuf>) -> Result<()> {
     let is_engine_alive = runtime.block_on(async {
         tokio::spawn(services::run(
             service_receiver,
-            config_path,
+            config_file,
             engine_sender.clone(),
         ));
         let sources = Sources {

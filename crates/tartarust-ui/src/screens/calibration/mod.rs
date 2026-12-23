@@ -4,17 +4,18 @@ mod pressure;
 mod threshold;
 mod travel;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{AnyElement, App, Context, Div, Entity, Task, WeakEntity, Window};
-use tartarust_ipc::config::{AnalogKey, InputMode};
+use tartarust_ipc::config::InputMode;
 use tartarust_ipc::{
-    DEFAULT_ACTUATION_POINT, DEFAULT_RELEASE_POINT, Edit, KeypadPresence, OutputKey,
+    DEFAULT_ACTUATION_POINT, DEFAULT_RELEASE_POINT, Edit, GridKey, KeyActuation, KeypadPresence,
+    OutputKey,
 };
 
-use self::key_edit::{DEEPEST_FIRST_STEP, KeyEdit, ordered_actuation};
+use self::key_edit::{DEEPEST_FIRST_STEP, KeyEdit, ordered};
 use self::pressure::PressureAnimation;
 use self::threshold::{Threshold, ThresholdControls};
 use crate::elements::{
@@ -107,26 +108,26 @@ impl Calibration {
         calibration
     }
 
-    /// With the key's position in the pressure report.
-    fn settings_of<'app>(
-        &self,
-        key_id: KeyId,
-        app_context: &'app App,
-    ) -> Option<(u8, &'app AnalogKey)> {
-        let key_name = key_id.evdev_name()?;
-        self.store
-            .read(app_context)
-            .analog_keys()
-            .find(|(_, settings)| settings.key_name == key_name)
+    /// Only for keys that report their pressure.
+    fn settings_of(&self, key_id: KeyId, app_context: &App) -> Option<(GridKey, KeyActuation)> {
+        let key = key_id.grid_key()?;
+        let profile = self.store.read(app_context).profile();
+        Some((key, profile.actuation_of(key)))
     }
 
-    fn multi_selected_settings<'app>(
+    fn multi_selected_settings(
         &self,
-        app_context: &'app App,
-    ) -> impl Iterator<Item = (u8, &'app AnalogKey)> {
+        app_context: &App,
+    ) -> impl Iterator<Item = (GridKey, KeyActuation)> {
         self.multi_selected
             .iter()
             .filter_map(|&key_id| self.settings_of(key_id, app_context))
+    }
+
+    fn send(&self, keys: BTreeMap<GridKey, KeyActuation>, app_context: &mut App) {
+        let profile = self.store.read(app_context).opened_profile.clone();
+        let edit = Edit::SetActuation { profile, keys };
+        store::edit(&self.store, edit, app_context);
     }
 
     fn animate_pressures(&mut self, window: &mut Window, context: &mut Context<Self>) {
@@ -345,8 +346,7 @@ impl Calibration {
 
     fn send_key_edit(&self, app_context: &mut App) {
         if let Some(edit) = &self.key_edit {
-            let keys = vec![edit.actuation()];
-            store::edit(&self.store, Edit::SetActuation { keys }, app_context);
+            self.send(BTreeMap::from([(edit.key, edit.settings())]), app_context);
         }
     }
 
@@ -354,12 +354,13 @@ impl Calibration {
     fn send_bulk_thresholds(&self, app_context: &mut App) {
         let keys = self
             .multi_selected_settings(app_context)
-            .map(|(index, settings)| {
-                let second_step = settings.second_actuation_point.zip(settings.second_action);
-                ordered_actuation(index, self.bulk_actuation, self.bulk_release, second_step)
+            .map(|(key, settings)| {
+                let settings =
+                    ordered(self.bulk_actuation, self.bulk_release, settings.second_step);
+                (key, settings)
             })
             .collect();
-        store::edit(&self.store, Edit::SetActuation { keys }, app_context);
+        self.send(keys, app_context);
     }
 
     fn set_second_step(&mut self, enabled: bool, window: &mut Window, context: &mut Context<Self>) {
@@ -398,16 +399,13 @@ impl Calibration {
     }
 
     fn reset_all_keys(&mut self, _window: &mut Window, context: &mut Context<Self>) {
-        let state = self.store.read(context);
-        let keys = state
-            .analog_keys()
-            .filter(|(_, settings)| settings.is_custom())
-            .map(|(index, _)| {
-                ordered_actuation(index, DEFAULT_ACTUATION_POINT, DEFAULT_RELEASE_POINT, None)
-            })
+        let customized = &self.store.read(context).profile().actuation;
+        let keys = customized
+            .keys()
+            .map(|key| (*key, KeyActuation::default()))
             .collect();
         self.close_key_editor(context);
-        store::edit(&self.store, Edit::SetActuation { keys }, context);
+        self.send(keys, context);
     }
 
     /// Returns the key whose editor is open.
@@ -421,10 +419,9 @@ impl Calibration {
             .read(context)
             .selected_key
             .filter(|_| !self.edit_mode);
-        let Some((key_id, index, settings)) = selected.and_then(|key_id| {
-            let (index, settings) = self.settings_of(key_id, context)?;
-            Some((key_id, index, settings.clone()))
-        }) else {
+        let Some((key_id, (key, settings))) =
+            selected.and_then(|key_id| Some((key_id, self.settings_of(key_id, context)?)))
+        else {
             self.key_edit = None;
             self.picker_open = false;
             return None;
@@ -433,9 +430,9 @@ impl Calibration {
         let is_current = self
             .key_edit
             .as_ref()
-            .is_some_and(|edit| edit.index == index && !edit.differs_from(&settings));
+            .is_some_and(|edit| edit.key == key && edit.settings() == settings);
         if !is_current {
-            self.key_edit = Some(KeyEdit::new(index, &settings));
+            self.key_edit = Some(KeyEdit::new(key, settings));
             self.picker_open = false;
             self.show_thresholds(window, context);
             redraw_next_frame(context);
@@ -445,9 +442,7 @@ impl Calibration {
 
     fn toolbar(&self, context: &Context<Self>) -> Div {
         let state = self.store.read(context);
-        let any_customized = state
-            .analog_keys()
-            .any(|(_, settings)| settings.is_custom());
+        let any_customized = !state.profile().actuation.is_empty();
         let toggle_label = if self.edit_mode {
             "Exit Edit Mode"
         } else {
@@ -475,7 +470,7 @@ impl Calibration {
         if state.keypad.has_pressure {
             return None;
         }
-        let (headline, detail) = match (state.config.input_mode, state.keypad.presence) {
+        let (headline, detail) = match (state.config.tartarus.input_mode, state.keypad.presence) {
             (InputMode::Digital, _) => (
                 "Analog mode is off",
                 " — set input_mode = \"analog\" in the daemon config to calibrate per-key pressure.",
@@ -505,12 +500,9 @@ impl Calibration {
 
     fn keypad(&self, key_editor: Option<AnyElement>, context: &Context<Self>) -> Keypad {
         let state = self.store.read(context);
-        let pressures = self.animation.for_keypad(state.analog_keys());
-        let customized = state
-            .analog_keys()
-            .filter(|(_, settings)| settings.is_custom())
-            .filter_map(|(_, settings)| KeyId::from_analog_name(&settings.key_name))
-            .collect();
+        let pressures = self.animation.for_keypad();
+        let customized = state.profile().actuation.keys();
+        let customized = customized.map(|key| KeyId::from_grid_key(*key)).collect();
         Keypad::new(KeypadMode::Pressure(pressures), Layer::Base)
             .multi_selected(self.multi_selected.clone())
             .customized(customized)

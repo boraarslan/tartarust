@@ -169,11 +169,12 @@ impl Macros {
         context: &mut Context<Self>,
         edit: impl FnOnce(&mut Vec<MacroStep>) -> bool,
     ) {
-        let Some(mut edited) = self.store.read(context).open_macro().cloned() else {
+        let Some((name, open)) = self.store.read(context).open_macro() else {
             return;
         };
-        if edit(&mut edited.steps) {
-            store::edit(&self.store, Edit::SetMacro { r#macro: edited }, context);
+        let (name, mut steps) = (name.clone(), open.steps.clone());
+        if edit(&mut steps) {
+            store::edit(&self.store, Edit::SetMacro { name, steps }, context);
         }
         context.notify();
     }
@@ -274,12 +275,12 @@ impl Macros {
     fn create_macro(&mut self, window: &mut Window, context: &mut Context<Self>) {
         self.commit_drafts(window, context);
         let existing = &self.store.read(context).config.macros;
-        let created = Macro {
-            name: unique_name("New Macro", |name| existing.contains_key(name)).into(),
+        let name: MacroName = unique_name("New Macro", |name| existing.contains_key(name)).into();
+        let create = Edit::SetMacro {
+            name: name.clone(),
             steps: Vec::new(),
         };
-        let name = created.name.clone();
-        if store::edit(&self.store, Edit::SetMacro { r#macro: created }, context) {
+        if store::edit(&self.store, create, context) {
             self.open_macro(name, window, context);
         }
     }
@@ -314,14 +315,14 @@ impl Macros {
 
     fn macro_list(&self, context: &Context<Self>) -> Div {
         let state = self.store.read(context);
-        let open_name = state.open_macro().map(|open| &open.name);
+        let open_name = state.open_macro().map(|(name, _)| name);
         let rows = state
             .config
             .macros
-            .values()
+            .iter()
             .enumerate()
-            .map(|(index, listed)| {
-                self.macro_row(index, listed, open_name == Some(&listed.name), context)
+            .map(|(index, (name, listed))| {
+                self.macro_row(index, name, listed, open_name == Some(name), context)
             });
 
         titled_card("Macros")
@@ -342,11 +343,12 @@ impl Macros {
     fn macro_row(
         &self,
         index: usize,
+        name: &MacroName,
         listed: &Macro,
         is_open: bool,
         context: &Context<Self>,
     ) -> Stateful<Div> {
-        let (opened_name, deleted_name) = (listed.name.clone(), listed.name.clone());
+        let (opened_name, deleted_name) = (name.clone(), name.clone());
         let macro_row = row()
             .id(("macro-row", index))
             .gap(scaled(12.))
@@ -366,7 +368,7 @@ impl Macros {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(palette::ink())
                             .truncate()
-                            .child(listed.name.to_string()),
+                            .child(name.to_string()),
                     )
                     .child(mono_note(step_count(listed)).pt(scaled(2.))),
             )
@@ -390,7 +392,7 @@ impl Macros {
 
     fn editor(&self, context: &Context<Self>) -> Div {
         let state = self.store.read(context);
-        let Some(open) = state.open_macro() else {
+        let Some((_, open)) = state.open_macro() else {
             return titled_card("Editor").child(placeholder(
                 "Select a macro from the list, or create a new one.",
             ));
@@ -503,7 +505,7 @@ fn open_macro_name(store: &Entity<AppState>, app_context: &App) -> MacroName {
     store
         .read(app_context)
         .open_macro()
-        .map(|open| open.name.clone())
+        .map(|(name, _)| name.clone())
         .unwrap_or_default()
 }
 

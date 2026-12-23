@@ -9,7 +9,7 @@ use clap::{Parser, Subcommand};
 use serde::Serialize;
 use serde_json::json;
 
-use tartarust_ipc::bundle::{self, ImportSource};
+use tartarust_ipc::bundle::{self, Bundle};
 use tartarust_ipc::client::Client;
 use tartarust_ipc::{
     Config, DaemonState, Edit, Effect, MacroName, Problem, ProfileName, Refusal, Request, Rgb,
@@ -97,13 +97,11 @@ enum ProfileOperation {
     },
     /// Commit the daemon's pending session edits to its config file.
     Save,
-    /// Import profiles from an export file — or a whole config file — and save.
+    /// Import an exported profile, or every profile of a config file, and save.
     Import {
-        /// A `tartarust profile export` file, or a full config.toml (e.g.
-        /// `~/.config/rusty-tartarus/config.toml` to migrate an old install —
-        /// every profile in it is imported). `-` reads stdin.
+        /// A file from `tartarust profile export` or a config.toml. `-` reads stdin.
         file: PathBuf,
-        /// Import under a different profile name (export files only).
+        /// Import under a different name (files with a single profile only).
         #[arg(long)]
         rename: Option<ProfileName>,
         /// Overwrite existing same-name profiles/macros instead of failing.
@@ -165,7 +163,7 @@ pub fn main() -> Result<()> {
             LightingOperation::Get => {
                 let mut daemon = Daemon::connect()?;
                 let (config, state) = daemon.settings()?;
-                print_json(&config.profiles[&state.active_profile].lighting)
+                print_json(&config.tartarus.profiles[&state.active_profile].lighting)
             }
             LightingOperation::Set { effect, color } => {
                 let effect = build_effect(&effect, color.as_deref())?;
@@ -273,13 +271,14 @@ fn profile_command(operation: ProfileOperation) -> Result<()> {
         ProfileOperation::List => {
             let (config, state) = Daemon::connect()?.settings()?;
             let profiles: Vec<_> = config
+                .tartarus
                 .profiles
-                .values()
-                .map(|profile| json!({ "name": profile.name, "linked_app": profile.linked_app }))
+                .iter()
+                .map(|(name, profile)| json!({ "name": name, "linked_app": profile.linked_app }))
                 .collect();
             print_json(&json!({
                 "active": state.active_profile,
-                "default": config.default_profile,
+                "default": config.tartarus.default_profile,
                 "profiles": profiles,
             }))
         }
@@ -300,8 +299,8 @@ fn profile_command(operation: ProfileOperation) -> Result<()> {
 /// Without `--output`, stdout carries only the TOML so it can be piped.
 fn export_profile(name: &ProfileName, output: Option<PathBuf>) -> Result<()> {
     let (config, _) = Daemon::connect()?.settings()?;
-    let exported = bundle::export(&config, name)?;
-    let toml = bundle::to_toml(&exported).map_err(anyhow::Error::msg)?;
+    let exported = Bundle::of(&config, name)?;
+    let toml = exported.to_toml();
     match output {
         Some(path) if path != Path::new("-") => {
             std::fs::write(&path, &toml).with_context(|| format!("writing {}", path.display()))?;
@@ -328,34 +327,28 @@ fn import_profiles(
         std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?
     };
 
-    let entries = match bundle::parse(&text).map_err(anyhow::Error::msg)? {
-        ImportSource::Bundle(mut bundle) => {
-            if let Some(new_name) = rename {
-                bundle.profile.name = new_name;
-            }
-            vec![(bundle.profile, bundle.macros)]
-        }
-        ImportSource::Config(entries) => {
-            if rename.is_some() {
-                bail!("--rename only applies to single-profile export files");
-            }
-            entries
-        }
-    };
+    let mut bundles = bundle::parse(&text).map_err(anyhow::Error::msg)?;
+    if let Some(new_name) = rename {
+        let [bundle] = &mut bundles[..] else {
+            bail!("--rename needs a file with a single profile");
+        };
+        bundle.name = new_name;
+    }
 
     // A save writes the whole live config, including edits that the user has not saved.
     let mut daemon = Daemon::connect()?;
     let had_unsaved = daemon.state()?.unsaved;
 
     // One refused profile does not keep the others out.
-    let total = entries.len();
+    let total = bundles.len();
     let mut failures = Vec::new();
-    for (profile, macros) in entries {
-        let name = profile.name.clone();
-        let macro_count = macros.len();
+    for bundle in bundles {
+        let name = bundle.name.clone();
+        let macro_count = bundle.macros.len();
         let import = Request::Edit(Edit::ImportProfile {
-            profile,
-            macros,
+            name: bundle.name,
+            profile: bundle.profile,
+            macros: bundle.macros,
             overwrite: force,
         });
         match daemon

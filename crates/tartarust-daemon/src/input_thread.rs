@@ -553,7 +553,7 @@ mod tests {
     use evdev::{AttributeSet, KeyEvent};
     use tartarust_hid::fake::FakePressure;
 
-    use tartarust_ipc::config::default_analog_keys;
+    use tartarust_ipc::KeyActuation;
     use tartarust_protocol::control::{ControlId, GridKey};
 
     const KEY_01: usize = 0;
@@ -569,7 +569,7 @@ mod tests {
         fn new(nodes: Vec<DeviceNode>, reader: Option<AnalogReader>) -> Self {
             let mut actuator = Actuator::default();
             for key in GridKey::all() {
-                let settings = default_analog_keys()[&key.index().to_string()].clone();
+                let settings = KeyActuation::default();
                 actuator.update(&ActuationUpdate { key, settings });
             }
             let input = KeypadInput {

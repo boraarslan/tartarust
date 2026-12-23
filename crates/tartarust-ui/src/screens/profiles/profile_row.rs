@@ -24,12 +24,13 @@ impl Profiles {
     pub(super) fn profile_row(
         &self,
         index: usize,
+        name: &ProfileName,
         profile: &Profile,
         context: &Context<Self>,
     ) -> Div {
         let state = self.store.read(context);
-        let is_default = state.config.default_profile == profile.name;
-        let status = if state.active_profile == profile.name {
+        let is_default = state.config.tartarus.default_profile == *name;
+        let status = if state.active_profile == *name {
             ProfileStatus::Active
         } else if is_default {
             ProfileStatus::Default
@@ -41,7 +42,7 @@ impl Profiles {
             .flex_1()
             .min_w_0()
             .gap(scaled(10.))
-            .child(self.name_cell(index, &profile.name, context))
+            .child(self.name_cell(index, name, context))
             .child(status_badge(status));
         let profile_row = row()
             .gap(scaled(14.))
@@ -52,9 +53,9 @@ impl Profiles {
                 div()
                     .flex_none()
                     .w(scaled(200.))
-                    .child(self.link_cell(index, profile, context)),
+                    .child(self.link_cell(index, name, profile, context)),
             )
-            .child(self.menu_cell(index, &profile.name, status, is_default, context));
+            .child(self.menu_cell(index, name, status, is_default, context));
 
         match status {
             ProfileStatus::Active => profile_row
@@ -106,12 +107,18 @@ impl Profiles {
 
     /// While auto-switching is off a link does nothing, so the cell is dimmed and a click
     /// turns auto-switching on.
-    fn link_cell(&self, index: usize, profile: &Profile, context: &Context<Self>) -> AnyElement {
-        if let Some(input) = self.inline_input(EditedField::LinkedApp, &profile.name) {
+    fn link_cell(
+        &self,
+        index: usize,
+        name: &ProfileName,
+        profile: &Profile,
+        context: &Context<Self>,
+    ) -> AnyElement {
+        if let Some(input) = self.inline_input(EditedField::LinkedApp, name) {
             return div().child(input).into_any_element();
         }
 
-        let profile_name = profile.name.clone();
+        let profile_name = name.clone();
         let linked_app = profile.linked_app.as_ref();
         let auto_switch = self.store.read(context).config.auto_switch;
         let enable_auto_switch = context.callback(|profiles: &mut Self, _, context| {

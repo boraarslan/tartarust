@@ -14,6 +14,8 @@ use self::geometry::{
     THUMB_PAD_LAYOUT, THUMB_PAD_SIZE, WHEEL_HEIGHT, WHEEL_WIDTH, input_index,
 };
 use self::lighting_preview::LitFace;
+use tartarust_ipc::ControlId;
+
 use crate::elements::{InstrumentStyle, column, row};
 use crate::model::{
     BindAction, GRID_ROWS, KeyId, Layer, LightingState, ThumbAxisMode, WheelDirection, cap_function,
@@ -26,7 +28,7 @@ pub use self::geometry::cap_width;
 pub type AxisModeHandler = Rc<dyn Fn(ThumbAxisMode, &mut Window, &mut App)>;
 
 pub enum KeypadMode {
-    Binds(BTreeMap<String, BindAction>),
+    Binds(BTreeMap<ControlId, BindAction>),
     Lighting(LightingState),
     /// Live pressure. Hides the inputs that do not report any.
     Pressure(Pressures),
@@ -133,7 +135,7 @@ impl Keypad {
     fn face(&self, key_id: KeyId) -> CapFace {
         match &self.mode {
             KeypadMode::Binds(binds) => {
-                let bind = key_id.evdev_name().and_then(|name| binds.get(name));
+                let bind = key_id.control().and_then(|control| binds.get(&control));
                 CapFace::Bound {
                     function: cap_function(key_id, bind),
                     disabled: bind == Some(&BindAction::Disable),

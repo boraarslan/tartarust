@@ -1,6 +1,9 @@
 //! What a finger can press, named by its place and not by the key that it sends.
 
 use std::fmt;
+use std::str::FromStr;
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ControlId {
@@ -128,6 +131,64 @@ impl fmt::Display for ControlId {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnknownControl(String);
+
+impl fmt::Display for UnknownControl {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "the keypad has no control “{}”", self.0)
+    }
+}
+
+impl std::error::Error for UnknownControl {}
+
+impl FromStr for ControlId {
+    type Err = UnknownControl;
+
+    fn from_str(name: &str) -> Result<Self, UnknownControl> {
+        let mut rows = CONTROLS.iter();
+        rows.find(|(_, own_name, _)| *own_name == name)
+            .map(|(control, _, _)| *control)
+            .ok_or_else(|| UnknownControl(name.into()))
+    }
+}
+
+impl Serialize for ControlId {
+    fn serialize<Target: Serializer>(&self, target: Target) -> Result<Target::Ok, Target::Error> {
+        target.collect_str(self)
+    }
+}
+
+impl<'text> Deserialize<'text> for ControlId {
+    fn deserialize<Source: Deserializer<'text>>(source: Source) -> Result<Self, Source::Error> {
+        let name = String::deserialize(source)?;
+        name.parse().map_err(de::Error::custom)
+    }
+}
+
+impl fmt::Display for GridKey {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        ControlId::Grid(*self).fmt(formatter)
+    }
+}
+
+impl Serialize for GridKey {
+    fn serialize<Target: Serializer>(&self, target: Target) -> Result<Target::Ok, Target::Error> {
+        target.collect_str(self)
+    }
+}
+
+impl<'text> Deserialize<'text> for GridKey {
+    fn deserialize<Source: Deserializer<'text>>(source: Source) -> Result<Self, Source::Error> {
+        match ControlId::deserialize(source)? {
+            ControlId::Grid(key) => Ok(key),
+            other => Err(de::Error::custom(format!(
+                "{other} does not report its pressure"
+            ))),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -153,6 +214,9 @@ mod tests {
             .collect();
         assert_eq!(ControlId::all().collect::<HashSet<_>>(), expected);
         assert_eq!(expected.len(), CONTROLS.len());
+        for control in ControlId::all() {
+            assert_eq!(control.to_string().parse(), Ok(control));
+        }
 
         let names: HashSet<String> = ControlId::all()
             .map(|control| control.to_string())

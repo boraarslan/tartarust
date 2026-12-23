@@ -1,16 +1,16 @@
 //! What is held, and what that types.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Instant;
 
 use evdev::{InputEvent, KeyCode, KeyEvent};
 
-use tartarust_ipc::config::Config;
-use tartarust_ipc::model::{BindAction, Profile, ThumbAxisMode};
-use tartarust_ipc::names::ProfileName;
+use tartarust_ipc::config::{Config, SecondStep};
+use tartarust_ipc::model::{BindAction, Macro, Profile, ThumbAxisMode};
+use tartarust_ipc::names::{MacroName, ProfileName};
 use tartarust_protocol::control::{ControlId, ThumbDirection};
 
-use crate::controls::{ControlEvent, HoldKey, LinkKind, Stage, key_name, parse_key};
+use crate::controls::{ControlEvent, HoldKey, LinkKind, Stage, own_key};
 use crate::macros::{MacroEvent, Playback, Progress};
 use crate::thumb_pad::{DirectionChange, ThumbPad};
 
@@ -34,45 +34,30 @@ pub struct KeyOutcome {
 /// What the controls do now.
 #[derive(Clone, Copy)]
 pub struct Keymap<'config> {
-    config: &'config Config,
     profile: &'config Profile,
+    macros: &'config BTreeMap<MacroName, Macro>,
 }
 
 impl<'config> Keymap<'config> {
     pub fn new(config: &'config Config, active_profile: &ProfileName) -> Self {
         Keymap {
-            config,
-            profile: &config.profiles[active_profile],
+            profile: &config.tartarus.profiles[active_profile],
+            macros: &config.macros,
         }
     }
 
-    /// The key that a control stands for. Binds are stored under its name.
-    fn key_of(&self, key: HoldKey) -> Option<KeyCode> {
-        let settings = match key.control {
-            ControlId::Grid(grid_key) => {
-                let index = grid_key.index().to_string();
-                self.config.analog.keys.get(&index)
-            }
-            _ => None,
-        };
-        let name = match (key.stage, settings) {
-            (Stage::First, Some(settings)) => &settings.key_name,
-            (Stage::First, None) => key.control.factory_key(),
-            (Stage::Second, settings) => return Some(settings?.second_action?.code()),
-        };
-        let code = parse_key(name);
-        if code.is_none() {
-            tracing::warn!(control = %key.control, %name, "the config has an unknown name for a key");
-        }
-        code
-    }
-
-    fn bind(&self, code: KeyCode, is_hypershift_held: bool) -> Option<&'config BindAction> {
-        let name = key_name(code);
-        let hypershift = self.profile.hypershift.get(&name);
+    fn bind(&self, control: ControlId, is_hypershift_held: bool) -> Option<&'config BindAction> {
+        let hypershift = self.profile.hypershift.get(&control);
         hypershift
             .filter(|_| is_hypershift_held)
-            .or_else(|| self.profile.base.get(&name))
+            .or_else(|| self.profile.base.get(&control))
+    }
+
+    fn second_step(&self, control: ControlId) -> Option<SecondStep> {
+        match control {
+            ControlId::Grid(key) => self.profile.actuation_of(key).second_step,
+            _ => None,
+        }
     }
 }
 
@@ -162,10 +147,8 @@ impl KeyMachine {
             return Vec::new();
         }
         let is_bound = |direction: &ThumbDirection| {
-            let key = HoldKey::keypad(ControlId::Thumb(*direction));
-            let bind = keymap
-                .key_of(key)
-                .and_then(|code| keymap.bind(code, self.is_hypershift_held()));
+            let control = ControlId::Thumb(*direction);
+            let bind = keymap.bind(control, self.is_hypershift_held());
             !matches!(bind, None | Some(BindAction::Passthrough))
         };
         let mut diagonals = ThumbDirection::DIAGONALS.to_vec();
@@ -233,14 +216,17 @@ impl KeyMachine {
 
         let mut frame = Frame::new();
         let mut pressed = Vec::new();
-        let own_key = keymap.key_of(key);
-        match own_key.and_then(|code| keymap.bind(code, self.is_hypershift_held())) {
+        match keymap.bind(key.control, self.is_hypershift_held()) {
+            _ if key.stage == Stage::Second => {
+                let second_step = keymap.second_step(key.control);
+                pressed.extend(second_step.map(|step| step.key.code()));
+            }
             Some(BindAction::Hypershift) => {
                 self.hypershift_held_by.insert(key);
             }
             Some(BindAction::Key { keys }) => pressed.extend(keys.iter().map(|key| key.code())),
             Some(BindAction::MouseButton { button }) => pressed.push(button.code()),
-            Some(BindAction::Macro { name }) => match keymap.config.macros.get(name) {
+            Some(BindAction::Macro { name }) => match keymap.macros.get(name) {
                 Some(definition) => {
                     let playback = Playback::new(&definition.steps, key, now);
                     self.play(playback, now, &mut outcome.frames);
@@ -258,7 +244,7 @@ impl KeyMachine {
                     .push(KeyCommand::LaunchProgram(command.clone()));
             }
             Some(BindAction::Disable) => {}
-            Some(BindAction::Passthrough) | None => pressed.extend(own_key),
+            Some(BindAction::Passthrough) | None => pressed.push(own_key(key.control)),
         }
 
         for code in &pressed {

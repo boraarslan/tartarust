@@ -52,7 +52,7 @@ impl ChromeState {
             keypad: state.keypad.presence,
             unsaved: state.unsaved && is_live,
             profile_names: match state.has_settings() {
-                true => state.config.profiles.keys().cloned().collect(),
+                true => state.config.tartarus.profiles.keys().cloned().collect(),
                 false => Vec::new(),
             },
             opened_profile: state.opened_profile.clone(),

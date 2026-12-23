@@ -1,7 +1,7 @@
 use gpui::prelude::*;
 use gpui::{Context, Div, FontWeight, MouseButton, Stateful, div};
 
-use tartarust_ipc::OutputKey;
+use tartarust_ipc::{ControlId, GridKey, OutputKey};
 
 use super::pressure::PressureMeter;
 use super::{Calibration, Threshold};
@@ -24,7 +24,6 @@ pub const SPACE_FOR_DRAWER: f32 = DRAWER_WIDTH + DRAWER_INSET + 22.0;
 impl Calibration {
     pub(super) fn key_editor(&self, key_id: KeyId, context: &Context<Self>) -> Option<Div> {
         let edit = self.key_edit.as_ref()?;
-        let (_, settings) = self.settings_of(key_id, context)?;
         let mut marks = vec![
             (edit.release, palette::mute()),
             (edit.actuation, palette::rust()),
@@ -39,16 +38,12 @@ impl Calibration {
                 |calibration: &mut Self, _, context| calibration.close_key_editor(context),
             ));
 
-        let heading = panel_title(format!(
-            "{} · #{}",
-            title_case_key(&settings.key_name),
-            edit.index
-        ))
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(scaled(10.))
-        .child(close_button);
+        let heading = panel_title(format!("{} · #{}", key_title(edit.key), edit.key.index()))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(scaled(10.))
+            .child(close_button);
 
         let editor = popup_panel()
             .top_0()
@@ -69,7 +64,7 @@ impl Calibration {
             .child(heading)
             .child(PressureMeter {
                 label: "Live pressure",
-                pressure: self.animation.level(edit.index),
+                pressure: self.animation.level(edit.key),
                 marks,
             })
             .child(divider())
@@ -144,12 +139,12 @@ impl Calibration {
 
         let deepest_pressure = self
             .multi_selected_settings(context)
-            .map(|(index, _)| self.animation.level(index))
+            .map(|(key, _)| self.animation.level(key))
             .max()
             .unwrap_or(0);
         let key_names = self
             .multi_selected_settings(context)
-            .map(|(_, settings)| title_case_key(&settings.key_name))
+            .map(|(key, _)| key_title(key))
             .collect::<Vec<_>>()
             .join(", ");
         drawer
@@ -191,6 +186,10 @@ fn selection_buttons(context: &Context<Calibration>) -> Div {
                 },
             )),
         )
+}
+
+fn key_title(key: GridKey) -> String {
+    title_case_key(ControlId::Grid(key).factory_key())
 }
 
 fn panel_title(title: String) -> Div {

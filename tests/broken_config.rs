@@ -33,7 +33,7 @@ fn the_daemon_says_what_is_wrong_and_leaves_the_file_alone() {
     let directory = std::env::temp_dir().join(name);
     std::fs::create_dir(&directory).unwrap();
     let (config, socket) = (directory.join("config.toml"), directory.join("socket"));
-    let text = "default_profile = \"default\"\n\n[profiles.default\n";
+    let text = "version = 2\n\n[tartarus\n";
     std::fs::write(&config, text).unwrap();
 
     let daemon = Command::new(env!("CARGO_BIN_EXE_tartarust-daemon"))

@@ -115,6 +115,7 @@ impl Customize {
                     .store
                     .read(context)
                     .config
+                    .tartarus
                     .profiles
                     .keys()
                     .map(ToString::to_string)

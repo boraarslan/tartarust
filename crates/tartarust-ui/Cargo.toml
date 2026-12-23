@@ -8,7 +8,7 @@ rust-version.workspace = true
 description = "GPUI desktop UI for the Tartarus Pro (Synapse-style, original dark theme)."
 
 [dependencies]
-tartarust-ipc = { workspace = true, features = ["bundle"] }
+tartarust-ipc = { workspace = true }
 # Pinned exactly, because gpui breaks between patch versions.
 gpui = "=0.2.2"
 gpui-component = "=0.5.1"

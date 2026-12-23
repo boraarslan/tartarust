@@ -1,55 +1,34 @@
-# tartarust — ANALOG demo config. Runs the keypad in ANALOG mode: the daemon
-# enters driver mode, reads per-key pressure, and fires each key at its
-# actuation point — so the 20 grid keys become analog.
+# Example tartarust config for the analog mode: the daemon reads how deep each grid key is pressed.
 #
-#   cp docs/examples/config-analog.toml ~/.config/tartarust/config.toml
-#   cargo run --release --bin tartarust-daemon -- run  # Ctrl-C restores normal mode
+# To try it, focus a text editor and run
 #
-# What to try (focus a text editor first):
-#   * Press grid keys with a LIGHT touch -> nothing; press past ~halfway -> they
-#     type. That gap is the analog actuation point (digital keys can't do this).
-#   * The W-position key -> Up arrow (a remap, applied on top of analog).
-#   * The "1" key -> types "hi" (a macro).
-#   * The S key: light press = "s", HARD press = "S" (dual-step second action).
+#   tartarust run --config docs/examples/config-analog.toml
+#
+#   * Press a grid key lightly: nothing. Press it past the middle: it types.
+#   * key-08, the W, types the up arrow.
+#   * key-01 types "hi".
+#   * key-13, the S: a light press types "s" and a hard one "S".
 
-default_profile = "default"
+version = 2
 auto_switch = false
+
+[tartarus]
 input_mode = "analog"
+default_profile = "default"
 
-[profiles.default]
-name = "default"
+[tartarus.profiles.default.base]
+key-01 = { type = "macro", name = "demo" }
+key-08 = { type = "key", keys = ["KEY_UP"] }
 
-[profiles.default.lighting]
-brightness = 255
-effect = { effect = "spectrum" }
-
-# Demo remaps. Any analog key WITHOUT a bind here passes through (types itself).
-[profiles.default.base]
-KEY_W = { type = "key", keys = ["KEY_UP"] }   # W-position key -> Up arrow
-KEY_1 = { type = "macro", name = "demo" }     # "1" key -> types "hi"
+# Pressures go from 0 (released) to 255. A key goes down at `actuation_point` (default 0x60) and up
+# below `release_point`, which is 0x10 less unless it is given. The gap keeps the key from
+# chattering. A deeper second step holds another key in addition. Keys 01 to 20 have pressure; the
+# thumb button and the thumb pad do not.
+[tartarus.profiles.default.actuation]
+key-13 = { second_step = { actuation_point = 0xC0, key = "KEY_LEFTSHIFT" } }
 
 [macros.demo]
-name = "demo"
 steps = [
-  { step = "press", key = "KEY_H" }, { step = "release", key = "KEY_H" },
-  { step = "press", key = "KEY_I" }, { step = "release", key = "KEY_I" },
+    { step = "press", key = "KEY_H" }, { step = "release", key = "KEY_H" },
+    { step = "press", key = "KEY_I" }, { step = "release", key = "KEY_I" },
 ]
-
-# ===========================================================================
-# ANALOG MAP — built into the daemon. The byte index -> grid key layout is a
-# device-family constant (hardware-confirmed, identical across units), so
-# nothing needs mapping by hand. An [analog.keys.N] entry OVERRIDES one byte
-# index — use it to tune thresholds or add a dual-step action; unlisted
-# indices keep the built-in key at the default 0x60 (fire) / 0x50 (release)
-# points. Bytes 20-22 are unused, and the circular thumb button, 8-way
-# thumbpad, and wheel are digital-only (no pressure byte, not analog-mappable).
-# ===========================================================================
-[analog]
-poll_interval_ms = 50
-
-# Dual-step demo: light press emits KEY_S ("s"); a hard press (past 0xC0) also
-# emits KEY_LEFTSHIFT, so a deep press types "S". Byte 12 is the S-position cap.
-[analog.keys.12]
-key = "KEY_S"
-second_actuation_point = 0xC0
-second_action = "KEY_LEFTSHIFT"

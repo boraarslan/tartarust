@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use tartarust_ipc::config::AnalogKey;
+use tartarust_ipc::config::KeyActuation;
 use tartarust_protocol::AnalogFrame;
 use tartarust_protocol::control::{ControlId, GridKey};
 
@@ -10,7 +10,7 @@ use crate::controls::{ControlEvent, HoldKey, Stage};
 
 pub struct ActuationUpdate {
     pub key: GridKey,
-    pub settings: AnalogKey,
+    pub settings: KeyActuation,
 }
 
 struct Step {
@@ -47,17 +47,15 @@ struct KeyActuator {
 }
 
 impl KeyActuator {
-    fn new(settings: &AnalogKey) -> Self {
+    fn new(settings: KeyActuation) -> Self {
         let first = Step::new(settings.actuation_point, settings.release_point);
         // The config has no release point for the second step, so it gets the distance of the first.
         let distance = first.actuation_point - first.release_point;
-        let second_point = settings
-            .second_actuation_point
-            .filter(|_| settings.second_action.is_some());
-        KeyActuator {
-            second: second_point.map(|point| Step::new(point, point.saturating_sub(distance))),
-            first,
-        }
+        let second = settings.second_step.map(|second| {
+            let release_point = second.actuation_point.saturating_sub(distance);
+            Step::new(second.actuation_point, release_point)
+        });
+        KeyActuator { first, second }
     }
 
     fn steps(&mut self) -> impl Iterator<Item = (Stage, &mut Step)> {
@@ -75,7 +73,7 @@ pub struct Actuator {
 impl Actuator {
     /// A held key stays held. Returns the release of a second step that the update removes.
     pub fn update(&mut self, update: &ActuationUpdate) -> Option<ControlEvent> {
-        let mut actuator = KeyActuator::new(&update.settings);
+        let mut actuator = KeyActuator::new(update.settings);
         let mut release = None;
         if let Some(previous) = self.keys.get(&update.key) {
             actuator.first.is_down = previous.first.is_down;
@@ -120,7 +118,7 @@ fn event(key: GridKey, stage: Stage, is_down: bool) -> ControlEvent {
 mod tests {
     use super::*;
     use tartarust_ipc::KeyCode;
-    use tartarust_ipc::config::{DEFAULT_ACTUATION_POINT, DEFAULT_RELEASE_POINT};
+    use tartarust_ipc::config::{DEFAULT_ACTUATION_POINT, DEFAULT_RELEASE_POINT, SecondStep};
     use tartarust_protocol::ANALOG_KEY_COUNT;
 
     const DOWN: (usize, Stage, bool) = (5, Stage::First, true);
@@ -128,23 +126,24 @@ mod tests {
     const SECOND_DOWN: (usize, Stage, bool) = (5, Stage::Second, true);
     const SECOND_UP: (usize, Stage, bool) = (5, Stage::Second, false);
 
-    fn settings(actuation_point: u8, release_point: u8, second_point: Option<u8>) -> AnalogKey {
-        AnalogKey {
-            key_name: "KEY_TAB".into(),
+    fn settings(actuation_point: u8, release_point: u8, second_point: Option<u8>) -> KeyActuation {
+        KeyActuation {
             actuation_point,
             release_point,
-            second_actuation_point: second_point,
-            second_action: Some(KeyCode::KEY_LEFTSHIFT.into()),
+            second_step: second_point.map(|actuation_point| SecondStep {
+                actuation_point,
+                key: KeyCode::KEY_LEFTSHIFT.into(),
+            }),
         }
     }
 
-    fn set(actuator: &mut Actuator, index: usize, settings: AnalogKey) -> Option<ControlEvent> {
+    fn set(actuator: &mut Actuator, index: usize, settings: KeyActuation) -> Option<ControlEvent> {
         let key = GridKey::at(index).unwrap();
         actuator.update(&ActuationUpdate { key, settings })
     }
 
     /// Only the key at index 5.
-    fn one_key(settings: AnalogKey) -> Actuator {
+    fn one_key(settings: KeyActuation) -> Actuator {
         let mut actuator = Actuator::default();
         set(&mut actuator, 5, settings);
         actuator
@@ -193,15 +192,6 @@ mod tests {
 
         assert_eq!(press(&mut actuator, &[(5, 0xFF)]), [DOWN, SECOND_DOWN]);
         assert_eq!(press(&mut actuator, &[(5, 0)]), [UP, SECOND_UP]);
-    }
-
-    #[test]
-    fn a_second_point_without_an_action_does_nothing() {
-        let without_action = AnalogKey {
-            second_action: None,
-            ..settings(0x60, 0x50, Some(0xC0))
-        };
-        assert_eq!(press(&mut one_key(without_action), &[(5, 0xFF)]), [DOWN]);
     }
 
     #[test]

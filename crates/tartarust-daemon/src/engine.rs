@@ -2,8 +2,8 @@
 
 use std::time::Instant;
 
-use tartarust_ipc::config::{AnalogConfig, Config, InputMode};
-use tartarust_ipc::model::LightingState;
+use tartarust_ipc::config::{Config, InputMode};
+use tartarust_ipc::model::Profile;
 use tartarust_ipc::names::{ProfileName, WindowClass};
 use tartarust_ipc::{DaemonState, Edit, KeypadPresence, KeypadState, Problem, Refusal};
 use tartarust_protocol::control::GridKey;
@@ -44,7 +44,7 @@ pub struct Engine {
 impl Engine {
     pub fn new(config: Config) -> Self {
         Engine {
-            active_profile: config.default_profile.clone(),
+            active_profile: config.tartarus.default_profile.clone(),
             settings: SettingsStore::new(config),
             keys: KeyMachine::default(),
             keypad: KeypadState::default(),
@@ -88,22 +88,17 @@ impl Engine {
     }
 
     /// Sends those that differ from `previous`.
-    fn send_actuation_points(&self, previous: Option<&AnalogConfig>) {
+    fn send_actuation_points(&self, previous: Option<&Profile>) {
         let Some(link) = &self.analog_link else {
             return;
         };
-        for (index_text, settings) in &self.settings.live().analog.keys {
-            if previous.is_some_and(|previous| previous.keys.get(index_text) == Some(settings)) {
-                continue;
+        let current = self.profile();
+        for key in GridKey::all() {
+            let settings = current.actuation_of(key);
+            if previous.is_none_or(|previous| previous.actuation_of(key) != settings) {
+                let update = ActuationUpdate { key, settings };
+                link.input.send(InputMessage::Actuation(update));
             }
-            let Some(key) = index_text.parse().ok().and_then(GridKey::at) else {
-                tracing::warn!(index = %index_text, "no key has this pressure byte; skipping");
-                continue;
-            };
-            link.input.send(InputMessage::Actuation(ActuationUpdate {
-                key,
-                settings: settings.clone(),
-            }));
         }
     }
 
@@ -111,14 +106,12 @@ impl Engine {
         &self.active_profile
     }
 
-    fn active_lighting(&self) -> LightingState {
-        self.settings.live().profiles[&self.active_profile]
-            .lighting
-            .clone()
+    fn profile(&self) -> &Profile {
+        &self.settings.live().tartarus.profiles[&self.active_profile]
     }
 
     pub fn active_lighting_command(&self) -> DeviceCommand {
-        DeviceCommand::ApplyLighting(self.active_lighting())
+        DeviceCommand::ApplyLighting(self.profile().lighting.clone())
     }
 
     pub fn on_control(&mut self, event: ControlEvent, now: Instant) -> Outcome {
@@ -160,10 +153,13 @@ impl Engine {
     /// Re-activating the current profile returns nothing, because auto-switch calls
     /// this on every window change and would flood the device with lighting writes.
     fn activate_profile(&mut self, name: &ProfileName) -> Vec<DeviceCommand> {
-        if !self.settings.live().profiles.contains_key(name) || *name == self.active_profile {
+        let profiles = &self.settings.live().tartarus.profiles;
+        if !profiles.contains_key(name) || *name == self.active_profile {
             return Vec::new();
         }
+        let previous = self.profile().clone();
         self.active_profile = name.clone();
+        self.send_actuation_points(Some(&previous));
         vec![self.active_lighting_command()]
     }
 
@@ -173,10 +169,11 @@ impl Engine {
         }
         self.settings
             .live()
+            .tartarus
             .profiles
-            .values()
-            .find(|profile| profile.linked_app.as_ref() == Some(window_class))
-            .map(|profile| profile.name.clone())
+            .iter()
+            .find(|(_, profile)| profile.linked_app.as_ref() == Some(window_class))
+            .map(|(name, _)| name.clone())
     }
 
     pub fn on_focused_app(&mut self, window_class: &WindowClass) -> Vec<DeviceCommand> {
@@ -212,21 +209,22 @@ impl Engine {
             Edit::SetEffect { profile, .. } | Edit::SetBrightness { profile, .. } => {
                 profile == active
             }
-            Edit::ImportProfile { profile, .. } => profile.name == *active,
+            Edit::ImportProfile { name, .. } => name == active,
             _ => false,
         };
 
         let previous = self.settings.edit(edit)?;
+        let previous = &previous.tartarus.profiles[&self.active_profile];
         if let Some(name) = new_active_name {
             self.active_profile = name;
         }
-        self.send_actuation_points(Some(&previous.analog));
+        self.send_actuation_points(Some(previous));
         if !sets_light {
             return Ok(Vec::new());
         }
 
-        let lighting = self.active_lighting();
-        let command = match previous.profiles[&self.active_profile].lighting == lighting {
+        let lighting = self.profile().lighting.clone();
+        let command = match previous.lighting == lighting {
             // Choosing the same light again is how a user repairs a keypad that shows another.
             true => DeviceCommand::ApplyLighting(lighting),
             false => DeviceCommand::UpdateLighting(lighting),
@@ -236,7 +234,7 @@ impl Engine {
 
     pub fn select_profile(&mut self, name: &ProfileName) -> Result<Vec<DeviceCommand>, Refusal> {
         self.settings.check()?;
-        if !self.settings.live().profiles.contains_key(name) {
+        if !self.settings.live().tartarus.profiles.contains_key(name) {
             return Err(Refusal::NoSuchProfile { name: name.clone() });
         }
         Ok(self.activate_profile(name))
@@ -245,11 +243,12 @@ impl Engine {
     /// Back to the last saved config.
     pub fn discard(&mut self) -> Result<Vec<DeviceCommand>, Refusal> {
         let previous = self.settings.discard()?;
-        self.send_actuation_points(Some(&previous.analog));
-        let config = self.settings.live();
-        if !config.profiles.contains_key(&self.active_profile) {
-            self.active_profile = config.default_profile.clone();
+        let previous = &previous.tartarus.profiles[&self.active_profile];
+        let saved = &self.settings.live().tartarus;
+        if !saved.profiles.contains_key(&self.active_profile) {
+            self.active_profile = saved.default_profile.clone();
         }
+        self.send_actuation_points(Some(previous));
         // The keypad may still show a discarded colour.
         Ok(vec![self.active_lighting_command()])
     }
@@ -257,7 +256,7 @@ impl Engine {
     pub fn state(&self) -> DaemonState {
         let has_pressure = self.analog_link.is_some();
         let is_attached = self.keypad.presence == KeypadPresence::Attached;
-        let is_analog = self.settings.live().input_mode == InputMode::Analog;
+        let is_analog = self.settings.live().tartarus.input_mode == InputMode::Analog;
         let mut problems = self.problems.clone();
         if is_analog && is_attached && !has_pressure {
             problems.push(Problem::NoPressure);
@@ -289,15 +288,16 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::controls::{HoldKey, Stage, key_name, keypad_control};
+    use crate::controls::{HoldKey, Stage, keypad_control};
     use crate::input_thread::input_channel;
     use crate::settings::InvalidSettings;
     use evdev::{EventType, KeyCode};
     use std::collections::BTreeMap;
     use tartarust_ipc::{
-        Actuation, BindAction, Effect, Layer, Macro, MacroName, MacroStep, Profile, Rgb, Settings,
-        ThumbAxisMode,
+        BindAction, Effect, KeyActuation, Layer, LightingState, Macro, MacroName, MacroStep, Rgb,
+        SecondStep, Settings, ThumbAxisMode,
     };
+    use tartarust_protocol::control::{ControlId, ThumbDirection};
 
     impl Engine {
         fn key(&mut self, code: KeyCode, value: i32) -> Outcome {
@@ -314,6 +314,22 @@ mod tests {
         }
     }
 
+    /// A deep press of the key adds Shift.
+    fn deep_shift(key_name: &str) -> BTreeMap<GridKey, KeyActuation> {
+        let ControlId::Grid(key) = control(key_name) else {
+            panic!("only grid keys can be pressed deeper");
+        };
+        let second_step = SecondStep {
+            actuation_point: 0xC0,
+            key: KeyCode::KEY_LEFTSHIFT.into(),
+        };
+        let settings = KeyActuation {
+            second_step: Some(second_step),
+            ..KeyActuation::default()
+        };
+        BTreeMap::from([(key, settings)])
+    }
+
     fn deep_press(code: KeyCode, is_down: bool) -> ControlEvent {
         let control = keypad_control(code).expect("a key of the keypad");
         let key = HoldKey {
@@ -323,34 +339,36 @@ mod tests {
         ControlEvent { key, is_down }
     }
 
-    fn config_with(default: &str, profiles: Vec<Profile>) -> Config {
+    /// The control that types the key of this name by itself.
+    fn control(key_name: &str) -> ControlId {
+        ControlId::all()
+            .find(|control| control.factory_key() == key_name)
+            .expect("a key of the keypad")
+    }
+
+    fn config_with(default: &str, profiles: Vec<(&str, Profile)>) -> Config {
         let profiles = profiles
             .into_iter()
-            .map(|profile| (profile.name.clone(), profile))
+            .map(|(name, profile)| (name.into(), profile))
             .collect();
-        Config {
-            default_profile: default.into(),
-            auto_switch: true,
-            tray: true,
-            input_mode: InputMode::Digital,
-            analog: AnalogConfig::default(),
-            profiles,
-            macros: BTreeMap::new(),
-        }
+        let mut config = Config::default_single();
+        config.tartarus.default_profile = default.into();
+        config.tartarus.profiles = profiles;
+        config
     }
 
     fn layered_config(
         base_binds: Vec<(&str, BindAction)>,
         hypershift_binds: Vec<(&str, BindAction)>,
     ) -> Config {
-        let mut profile = Profile::new("default");
+        let mut profile = Profile::default();
         for (key_name, action) in base_binds {
-            profile.base.insert(key_name.to_string(), action);
+            profile.base.insert(control(key_name), action);
         }
         for (key_name, action) in hypershift_binds {
-            profile.hypershift.insert(key_name.to_string(), action);
+            profile.hypershift.insert(control(key_name), action);
         }
-        config_with("default", vec![profile])
+        config_with("default", vec![("default", profile)])
     }
 
     fn key_action(names: &[&str]) -> BindAction {
@@ -461,16 +479,19 @@ mod tests {
 
     #[test]
     fn hypershift_trigger_survives_profile_switch_mid_hold() {
-        let mut first_profile = Profile::new("p1");
+        let mut first_profile = Profile::default();
         first_profile
             .base
-            .insert("KEY_LEFTALT".into(), BindAction::Hypershift);
+            .insert(control("KEY_LEFTALT"), BindAction::Hypershift);
         first_profile.hypershift.insert(
-            "KEY_S".into(),
+            control("KEY_S"),
             BindAction::SwitchProfile { name: "p2".into() },
         );
-        let second_profile = Profile::new("p2");
-        let mut engine = Engine::new(config_with("p1", vec![first_profile, second_profile]));
+        let second_profile = Profile::default();
+        let mut engine = Engine::new(config_with(
+            "p1",
+            vec![("p1", first_profile), ("p2", second_profile)],
+        ));
 
         engine.key(KeyCode::KEY_LEFTALT, 1);
         assert!(engine.keys.is_hypershift_held());
@@ -507,19 +528,25 @@ mod tests {
 
     #[test]
     fn bound_switch_profile_emits_lighting_command() {
-        let mut first_profile = Profile::new("p1");
+        let mut first_profile = Profile::default();
         first_profile.base.insert(
-            "KEY_A".into(),
+            control("KEY_A"),
             BindAction::SwitchProfile { name: "p2".into() },
         );
-        let mut second_profile = Profile::new("p2");
-        second_profile.lighting = LightingState {
+        let lighting = LightingState {
             effect: Effect::Static {
                 color: Rgb::new(255, 0, 0),
             },
             brightness: 100,
         };
-        let mut engine = Engine::new(config_with("p1", vec![first_profile, second_profile]));
+        let second_profile = Profile {
+            lighting,
+            ..Profile::default()
+        };
+        let mut engine = Engine::new(config_with(
+            "p1",
+            vec![("p1", first_profile), ("p2", second_profile)],
+        ));
         let outcome = engine.key(KeyCode::KEY_A, 1);
         assert_eq!(engine.active_profile(), "p2");
         assert!(outcome.commands.iter().any(|command| matches!(
@@ -529,12 +556,14 @@ mod tests {
     }
 
     fn thumb_engine(mode: ThumbAxisMode, base_binds: Vec<(&str, BindAction)>) -> Engine {
-        let mut profile = Profile::new("default");
-        profile.thumb_axis_mode = mode;
+        let mut profile = Profile {
+            thumb_axis_mode: mode,
+            ..Profile::default()
+        };
         for (key_name, action) in base_binds {
-            profile.base.insert(key_name.to_string(), action);
+            profile.base.insert(control(key_name), action);
         }
-        Engine::new(config_with("default", vec![profile]))
+        Engine::new(config_with("default", vec![("default", profile)]))
     }
 
     fn press_up_and_left(engine: &mut Engine, start: Instant) -> Vec<(u16, i32)> {
@@ -601,15 +630,19 @@ mod tests {
     }
 
     fn single_profile_engine() -> Engine {
-        Engine::new(config_with("default", vec![Profile::new("default")]))
+        Engine::new(config_with(
+            "default",
+            vec![("default", Profile::default())],
+        ))
     }
 
     fn auto_switch_engine(auto_switch: bool) -> Engine {
-        let mut default = Profile::new("default");
-        default.linked_app = None;
-        let mut game_profile = Profile::new("fps");
-        game_profile.linked_app = Some("game".into());
-        let mut config = config_with("default", vec![default, game_profile]);
+        let game_profile = Profile {
+            linked_app: Some("game".into()),
+            ..Profile::default()
+        };
+        let profiles = vec![("default", Profile::default()), ("fps", game_profile)];
+        let mut config = config_with("default", profiles);
         config.auto_switch = auto_switch;
         Engine::new(config)
     }
@@ -667,34 +700,6 @@ mod tests {
         assert_eq!(emitted_keys(&press), vec![(KeyCode::KEY_UP.0, 1)]);
     }
 
-    #[test]
-    fn new_stamps_map_keys_onto_profile_and_macro_names() {
-        let mut config = layered_config(vec![], vec![]);
-        {
-            let profile = config.profiles.get_mut("default").unwrap();
-            profile.name = ProfileName::default();
-            profile.linked_app = Some("game".into());
-        }
-        config.macros.insert(
-            "burst".into(),
-            Macro {
-                name: MacroName::default(),
-                steps: vec![],
-            },
-        );
-        let engine = Engine::new(config);
-        assert_eq!(
-            engine.profile_for_app(&"game".into()),
-            Some("default".into())
-        );
-        assert_eq!(engine.settings.live().profiles["default"].name, "default");
-        assert_eq!(
-            engine.settings.live().macros.get("burst").unwrap().name,
-            "burst"
-        );
-        assert!(!engine.state().unsaved);
-    }
-
     fn create(name: &str) -> Edit {
         Edit::CreateProfile { name: name.into() }
     }
@@ -703,7 +708,7 @@ mod tests {
         Edit::SetBind {
             profile: "default".into(),
             layer: Layer::Base,
-            key_name: key_name.into(),
+            control: control(key_name),
             action,
         }
     }
@@ -715,25 +720,29 @@ mod tests {
         }
     }
 
-    fn import(profile: Profile, macros: Vec<Macro>, overwrite: bool) -> Edit {
+    fn import(name: &str, profile: Profile) -> Edit {
         Edit::ImportProfile {
+            name: name.into(),
             profile,
-            macros,
-            overwrite,
+            macros: BTreeMap::new(),
+            overwrite: true,
         }
     }
 
     #[test]
     fn switch_profile_mid_hold_releases_old_layer_action() {
-        let mut first_profile = Profile::new("p1");
+        let mut first_profile = Profile::default();
         first_profile
             .base
-            .insert("KEY_A".into(), key_action(&["KEY_1"]));
-        let mut second_profile = Profile::new("p2");
+            .insert(control("KEY_A"), key_action(&["KEY_1"]));
+        let mut second_profile = Profile::default();
         second_profile
             .base
-            .insert("KEY_A".into(), key_action(&["KEY_2"]));
-        let mut engine = Engine::new(config_with("p1", vec![first_profile, second_profile]));
+            .insert(control("KEY_A"), key_action(&["KEY_2"]));
+        let mut engine = Engine::new(config_with(
+            "p1",
+            vec![("p1", first_profile), ("p2", second_profile)],
+        ));
 
         assert_eq!(
             emitted_keys(&engine.key(KeyCode::KEY_A, 1)),
@@ -747,28 +756,11 @@ mod tests {
         );
     }
 
-    /// Key 06, whose place the config calls KEY_ZOOM, has its bind under another name of that key.
-    #[test]
-    fn a_renamed_grid_key_keeps_its_bind() {
-        let mut config = layered_config(vec![], vec![]);
-        let tab = config.analog.keys.get_mut("5").unwrap();
-        tab.key_name = "KEY_ZOOM".into();
-        let mut engine = Engine::new(config);
-        let unbound = engine.key(KeyCode::KEY_TAB, 1);
-        assert_eq!(emitted_keys(&unbound), vec![(KeyCode::KEY_ZOOM.0, 1)]);
-        engine.key(KeyCode::KEY_TAB, 0);
-
-        let bind = set_bind("KEY_FULL_SCREEN", Some(key_action(&["KEY_F1"])));
-        engine.edit(bind).unwrap();
-        let bound = engine.key(KeyCode::KEY_TAB, 1);
-        assert_eq!(emitted_keys(&bound), vec![(KeyCode::KEY_F1.0, 1)]);
-    }
-
     #[test]
     fn easing_a_deep_press_does_not_lift_a_held_shift() {
         let mut config = layered_config(vec![], vec![]);
-        let tab = config.analog.keys.get_mut("5").unwrap();
-        tab.second_action = Some(KeyCode::KEY_LEFTSHIFT.into());
+        let profile = config.tartarus.profiles.get_mut("default").unwrap();
+        profile.actuation = deep_shift("KEY_TAB");
         let mut engine = Engine::new(config);
 
         let shift = engine.key(KeyCode::KEY_LEFTSHIFT, 1);
@@ -813,40 +805,6 @@ mod tests {
     }
 
     #[test]
-    fn unknown_keys_are_refused_everywhere() {
-        let mut bad_profile = Profile::new("fresh");
-        bad_profile
-            .hypershift
-            .insert("KEY_TPYO".into(), BindAction::Disable);
-        let edits = [
-            set_bind("KEY_TPYO", None),
-            import(bad_profile, vec![], false),
-        ];
-
-        let mut engine = single_profile_engine();
-        let before = engine.state();
-        for edit in edits {
-            let refusal = Refusal::UnknownKey {
-                name: "KEY_TPYO".into(),
-            };
-            assert_eq!(engine.edit(edit), Err(refusal));
-        }
-        assert_eq!(engine.state(), before);
-    }
-
-    #[test]
-    fn an_import_with_two_names_for_one_key_is_refused() {
-        let mut profile = Profile::new("fresh");
-        for key_name in ["KEY_ZOOM", "KEY_FULL_SCREEN"] {
-            profile.base.insert(key_name.into(), BindAction::Disable);
-        }
-        assert!(matches!(
-            single_profile_engine().edit(import(profile, vec![], false)),
-            Err(Refusal::AmbiguousKey { .. })
-        ));
-    }
-
-    #[test]
     fn only_the_light_of_the_active_profile_is_sent() {
         let mut engine = single_profile_engine();
         engine.edit(create("other")).unwrap();
@@ -882,13 +840,13 @@ mod tests {
     #[test]
     fn an_import_over_the_active_profile_works_at_once() {
         let mut engine = Engine::new(layered_config(vec![("KEY_A", BindAction::Disable)], vec![]));
-        let mut incoming = Profile::new("default");
+        let mut incoming = Profile::default();
         incoming
             .base
-            .insert("KEY_A".into(), key_action(&["KEY_F5"]));
+            .insert(control("KEY_A"), key_action(&["KEY_F5"]));
         incoming.lighting.brightness = 9;
 
-        let commands = engine.edit(import(incoming.clone(), vec![], true)).unwrap();
+        let commands = engine.edit(import("default", incoming.clone())).unwrap();
         assert_eq!(commands, [DeviceCommand::UpdateLighting(incoming.lighting)]);
         let down = engine.key(KeyCode::KEY_A, 1);
         assert_eq!(emitted_keys(&down), vec![(KeyCode::KEY_F5.0, 1)]);
@@ -916,33 +874,45 @@ mod tests {
         assert!(engine.select_profile(&"other".into()).is_err());
     }
 
+    /// Calibration belongs to the profile, so a switch changes it, too.
     #[test]
     fn only_changed_actuation_points_are_sent() {
-        let mut config = config_with("default", vec![Profile::new("default")]);
-        config.input_mode = InputMode::Analog;
+        let deep = |actuation_point| KeyActuation {
+            actuation_point,
+            ..KeyActuation::default()
+        };
+        let key = GridKey::at(5).unwrap();
+        let mut config = config_with("default", vec![("default", Profile::default())]);
+        config.tartarus.input_mode = InputMode::Analog;
         let mut engine = Engine::new(config);
         let (input, input_receiver) = input_channel().unwrap();
         engine.attach(None, None, Some(AnalogLink { input }));
         assert!(engine.state().keypad.has_pressure);
         assert_eq!(input_receiver.messages.try_iter().count(), 20);
 
-        let actuation = Actuation {
-            index: 5,
-            actuation_point: 0x40,
-            release_point: 0x30,
-            second_step: None,
-        };
-        let keys = vec![actuation];
-        engine.edit(Edit::SetActuation { keys }).unwrap();
-        for expected_point in [0x40, 0x60] {
+        let expect_update = |settings: KeyActuation| {
             let sent: Vec<InputMessage> = input_receiver.messages.try_iter().collect();
             let [InputMessage::Actuation(update)] = &sent[..] else {
-                panic!("expected one update");
+                panic!("expected one update, got {}", sent.len());
             };
-            assert_eq!(update.key.index(), 5);
-            assert_eq!(update.settings.actuation_point, expected_point);
-            engine.discard().unwrap();
-        }
+            assert_eq!((update.key, update.settings), (key, settings));
+        };
+        let set = |profile: &str, actuation_point| Edit::SetActuation {
+            profile: profile.into(),
+            keys: BTreeMap::from([(key, deep(actuation_point))]),
+        };
+        engine.edit(set("default", 0x90)).unwrap();
+        expect_update(deep(0x90));
+        engine.discard().unwrap();
+        expect_update(KeyActuation::default());
+
+        engine.edit(create("other")).unwrap();
+        engine.edit(set("other", 0xA0)).unwrap();
+        assert_eq!(input_receiver.messages.try_iter().count(), 0);
+        engine.select_profile(&"other".into()).unwrap();
+        expect_update(deep(0xA0));
+        engine.discard().unwrap();
+        expect_update(KeyActuation::default());
     }
 
     #[test]
@@ -1025,8 +995,8 @@ mod tests {
     #[test]
     fn missing_pressure_is_a_problem_in_analog_mode_only() {
         for input_mode in [InputMode::Digital, InputMode::Analog] {
-            let mut config = config_with("default", vec![Profile::new("default")]);
-            config.input_mode = input_mode;
+            let mut config = config_with("default", vec![("default", Profile::default())]);
+            config.tartarus.input_mode = input_mode;
             let mut engine = Engine::new(config);
             let (input, _input_receiver) = input_channel().unwrap();
             engine.attach(None, None, Some(AnalogLink { input }));
@@ -1084,25 +1054,26 @@ mod tests {
 
         let mut config = layered_config(vec![], vec![]);
         config
+            .tartarus
             .profiles
-            .insert("other".into(), Profile::new("other"));
+            .insert("other".into(), Profile::default());
         for (key_name, macro_name, steps) in macros {
             let name = MacroName::from(macro_name);
             let action = BindAction::Macro { name: name.clone() };
             config
+                .tartarus
                 .profiles
                 .get_mut("default")
                 .unwrap()
                 .base
-                .insert(key_name.into(), action);
-            config.macros.insert(name.clone(), Macro { name, steps });
+                .insert(control(key_name), action);
+            config.macros.insert(name, Macro { steps });
         }
-        let profile = config.profiles.get_mut("default").unwrap();
+        let profile = config.tartarus.profiles.get_mut("default").unwrap();
         profile
             .base
-            .insert("KEY_5".into(), key_action(&["KEY_LEFTCTRL"]));
-        let deep_key = config.analog.keys.get_mut("11").unwrap();
-        deep_key.second_action = Some(KeyCode::KEY_LEFTSHIFT.into());
+            .insert(control("KEY_5"), key_action(&["KEY_LEFTCTRL"]));
+        profile.actuation = deep_shift("KEY_A");
         Engine::new(config)
     }
 
@@ -1248,7 +1219,7 @@ mod tests {
             KeyCode::KEY_LEFT,
             KeyCode::KEY_RIGHT,
         ];
-        let diagonals = ["KEY_HOME", "KEY_END", "KEY_PAGEUP", "KEY_PAGEDOWN"];
+        let diagonals = ThumbDirection::DIAGONALS.map(ControlId::Thumb);
         let binds = [
             None,
             Some(BindAction::Disable),
@@ -1289,7 +1260,7 @@ mod tests {
                         let bind = Edit::SetBind {
                             profile,
                             layer: [Layer::Base, Layer::Hypershift][pick(2)],
-                            key_name: [key_name(key), diagonals[pick(4)].into()][pick(2)].clone(),
+                            control: [keypad_control(key).unwrap(), diagonals[pick(4)]][pick(2)],
                             action: binds[pick(binds.len())].clone(),
                         };
                         engine.edit(bind).unwrap();

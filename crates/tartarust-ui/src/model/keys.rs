@@ -1,4 +1,6 @@
-/// A physical input by position. Binds are stored under [`KeyId::evdev_name`].
+use tartarust_ipc::{ControlId, GridKey};
+
+/// A physical input as the keypad on the screens has it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum KeyId {
     /// Row-major index into the main block.
@@ -60,69 +62,49 @@ const GRID_LEGENDS: [&str; GRID_KEY_COUNT] = [
     "X", "C",
 ];
 
-/// In the order of the bytes in an analog report, confirmed on hardware.
-const GRID_KEY_NAMES: [&str; GRID_KEY_COUNT] = [
-    "KEY_1",
-    "KEY_2",
-    "KEY_3",
-    "KEY_4",
-    "KEY_5",
-    "KEY_TAB",
-    "KEY_Q",
-    "KEY_W",
-    "KEY_E",
-    "KEY_R",
-    "KEY_CAPSLOCK",
-    "KEY_A",
-    "KEY_S",
-    "KEY_D",
-    "KEY_F",
-    "KEY_LEFTSHIFT",
-    "KEY_Z",
-    "KEY_X",
-    "KEY_C",
-];
-
 impl KeyId {
-    /// The key the stock device emits here. `None` for the wheel, which reports a
-    /// relative axis and cannot be bound.
-    ///
-    /// The keypad has no switches for the diagonals. Their names only stand for two directions
-    /// pressed together, as in `DIAGONALS` of tartarust-daemon.
-    pub fn evdev_name(self) -> Option<&'static str> {
-        match self {
-            KeyId::Grid(index) => Some(
-                GRID_KEY_NAMES
-                    .get(usize::from(index))
-                    .copied()
-                    .unwrap_or("KEY_UNKNOWN"),
-            ),
-            KeyId::Thumb(ThumbDirection::North) => Some("KEY_UP"),
-            KeyId::Thumb(ThumbDirection::South) => Some("KEY_DOWN"),
-            KeyId::Thumb(ThumbDirection::East) => Some("KEY_RIGHT"),
-            KeyId::Thumb(ThumbDirection::West) => Some("KEY_LEFT"),
-            KeyId::Thumb(ThumbDirection::NorthEast) => Some("KEY_PAGEUP"),
-            KeyId::Thumb(ThumbDirection::NorthWest) => Some("KEY_HOME"),
-            KeyId::Thumb(ThumbDirection::SouthEast) => Some("KEY_PAGEDOWN"),
-            KeyId::Thumb(ThumbDirection::SouthWest) => Some("KEY_END"),
-            KeyId::Wheel(_) => None,
-            KeyId::Space => Some("KEY_SPACE"),
-            KeyId::ThumbButton => Some("KEY_LEFTALT"),
-        }
+    /// `None` for the wheel, which reports a relative axis and cannot be bound.
+    pub fn control(self) -> Option<ControlId> {
+        let direction = match self {
+            KeyId::Grid(_) | KeyId::Space => return self.grid_key().map(ControlId::Grid),
+            KeyId::ThumbButton => return Some(ControlId::ThumbButton),
+            KeyId::Wheel(_) => return None,
+            KeyId::Thumb(direction) => direction,
+        };
+        Some(ControlId::Thumb(match direction {
+            ThumbDirection::North => tartarust_ipc::ThumbDirection::Up,
+            ThumbDirection::NorthEast => tartarust_ipc::ThumbDirection::UpRight,
+            ThumbDirection::East => tartarust_ipc::ThumbDirection::Right,
+            ThumbDirection::SouthEast => tartarust_ipc::ThumbDirection::DownRight,
+            ThumbDirection::South => tartarust_ipc::ThumbDirection::Down,
+            ThumbDirection::SouthWest => tartarust_ipc::ThumbDirection::DownLeft,
+            ThumbDirection::West => tartarust_ipc::ThumbDirection::Left,
+            ThumbDirection::NorthWest => tartarust_ipc::ThumbDirection::UpLeft,
+        }))
     }
 
     pub fn is_bindable(self) -> bool {
-        self.evdev_name().is_some()
+        self.control().is_some()
+    }
+
+    /// Only for the keys that report their pressure.
+    pub fn grid_key(self) -> Option<GridKey> {
+        match self {
+            KeyId::Grid(index) => GridKey::at(index.into()),
+            KeyId::Space => GridKey::at(GRID_KEY_COUNT),
+            KeyId::ThumbButton | KeyId::Thumb(_) | KeyId::Wheel(_) => None,
+        }
+    }
+
+    pub fn from_grid_key(key: GridKey) -> Self {
+        match key.index() {
+            GRID_KEY_COUNT => KeyId::Space,
+            index => KeyId::Grid(index as u8),
+        }
     }
 
     pub fn analog_keys() -> impl Iterator<Item = KeyId> {
-        (0..GRID_KEY_COUNT as u8)
-            .map(KeyId::Grid)
-            .chain([KeyId::Space])
-    }
-
-    pub fn from_analog_name(name: &str) -> Option<KeyId> {
-        Self::analog_keys().find(|key_id| key_id.evdev_name() == Some(name))
+        GridKey::all().map(KeyId::from_grid_key)
     }
 
     pub fn legend(self) -> &'static str {
@@ -140,6 +122,7 @@ impl KeyId {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
 
     #[test]
     fn analog_keys_are_the_grid_and_the_spacebar() {
@@ -151,14 +134,25 @@ mod tests {
     }
 
     #[test]
-    fn every_analog_key_resolves_from_its_evdev_name() {
-        for key_id in KeyId::analog_keys() {
-            assert_eq!(
-                KeyId::from_analog_name(key_id.evdev_name().unwrap()),
-                Some(key_id)
-            );
+    fn every_control_has_one_place() {
+        for key in GridKey::all() {
+            assert_eq!(KeyId::from_grid_key(key).grid_key(), Some(key));
         }
-        assert_eq!(KeyId::from_analog_name("KEY_LEFTALT"), None);
-        assert_eq!(KeyId::from_analog_name(""), None);
+        let directions = [
+            ThumbDirection::North,
+            ThumbDirection::NorthEast,
+            ThumbDirection::East,
+            ThumbDirection::SouthEast,
+            ThumbDirection::South,
+            ThumbDirection::SouthWest,
+            ThumbDirection::West,
+            ThumbDirection::NorthWest,
+        ];
+        let places: BTreeSet<ControlId> = KeyId::analog_keys()
+            .chain(directions.map(KeyId::Thumb))
+            .chain([KeyId::ThumbButton])
+            .filter_map(KeyId::control)
+            .collect();
+        assert_eq!(places, ControlId::all().collect());
     }
 }

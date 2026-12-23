@@ -1,6 +1,6 @@
 use tartarust_ipc::{
-    Config, DaemonState, Effect, KeypadPresence, KeypadState, LightingState, Macro, MacroName,
-    MacroStep, Profile, Settings,
+    Config, DaemonState, Effect, KeypadPresence, KeypadState, LightingState, Macro, MacroStep,
+    Profile, Settings,
 };
 
 /// For the screenshot harness.
@@ -19,9 +19,9 @@ pub fn sample_state() -> DaemonState {
                 effect: Effect::Spectrum,
                 brightness: 191,
             },
-            ..Profile::new(name)
+            ..Profile::default()
         };
-        config.profiles.insert(name.into(), profile);
+        config.tartarus.profiles.insert(name.into(), profile);
     }
 
     let macros = [
@@ -49,8 +49,7 @@ pub fn sample_state() -> DaemonState {
         ("Spam F", vec![press("KEY_F"), delay(30), release("KEY_F")]),
     ];
     for (name, steps) in macros {
-        let name = MacroName::from(name);
-        config.macros.insert(name.clone(), Macro { name, steps });
+        config.macros.insert(name.into(), Macro { steps });
     }
 
     DaemonState {

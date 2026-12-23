@@ -7,7 +7,6 @@ mod session;
 use std::sync::Arc;
 
 use tartarust_ipc::client::RequestWriter;
-use tartarust_ipc::config::AnalogKey;
 pub use tartarust_ipc::model::{
     BindAction, Effect, Layer, LightingState, MAX_MACRO_DELAY_MS, Macro, MacroStep, Profile, Rgb,
     ThumbAxisMode, WaveDirection,
@@ -86,8 +85,8 @@ impl AppState {
             daemon_build: None,
             keypad: KeypadState::default(),
             problems: Vec::new(),
-            active_profile: config.default_profile.clone(),
-            opened_profile: config.default_profile.clone(),
+            active_profile: config.tartarus.default_profile.clone(),
+            opened_profile: config.tartarus.default_profile.clone(),
             config,
             unsaved: false,
             edit_layer: Layer::Base,
@@ -104,29 +103,17 @@ impl AppState {
     }
 
     pub fn profile(&self) -> &Profile {
-        &self.config.profiles[&self.opened_profile]
+        &self.config.tartarus.profiles[&self.opened_profile]
     }
 
     pub fn bind_for(&self, key_id: KeyId, layer: Layer) -> Option<BindAction> {
-        self.profile()
-            .layer(layer)
-            .get(key_id.evdev_name()?)
-            .cloned()
+        self.profile().layer(layer).get(&key_id.control()?).cloned()
     }
 
-    pub fn open_macro(&self) -> Option<&Macro> {
+    pub fn open_macro(&self) -> Option<(&MacroName, &Macro)> {
         let selected = self.selected_macro.as_ref();
         selected
-            .and_then(|name| self.config.macros.get(name))
-            .or_else(|| self.config.macros.values().next())
-    }
-
-    /// Each with its position in the pressure report.
-    pub fn analog_keys(&self) -> impl Iterator<Item = (u8, &AnalogKey)> {
-        self.config
-            .analog
-            .keys
-            .iter()
-            .filter_map(|(index, key)| Some((index.parse().ok()?, key)))
+            .and_then(|name| self.config.macros.get_key_value(name))
+            .or_else(|| self.config.macros.first_key_value())
     }
 }

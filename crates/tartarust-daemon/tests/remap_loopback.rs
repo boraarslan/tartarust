@@ -5,6 +5,7 @@ mod support;
 
 use evdev::KeyCode;
 
+use tartarust_ipc::ControlId;
 use tartarust_ipc::config::Config;
 use tartarust_ipc::model::{BindAction, Macro, MacroStep, Profile, ThumbAxisMode};
 
@@ -19,23 +20,36 @@ fn key(name: &str) -> BindAction {
     }
 }
 
+/// The control that types the key of this name by itself.
+fn control(key_name: &str) -> ControlId {
+    ControlId::all()
+        .find(|control| control.factory_key() == key_name)
+        .expect("a key of the keypad")
+}
+
 fn config_with(edit: impl FnOnce(&mut Profile)) -> Config {
     let mut config = Config::default_single();
-    edit(config.profiles.get_mut("default").expect("default profile"));
+    edit(
+        config
+            .tartarus
+            .profiles
+            .get_mut("default")
+            .expect("default profile"),
+    );
     config
 }
 
 /// KEY_A types B, and F1 with Hypershift. KEY_LEFTALT is Hypershift. KEY_S types "hi".
 fn remapping_config() -> Config {
     let mut config = config_with(|profile| {
-        profile.base.insert("KEY_A".into(), key("KEY_B"));
+        profile.base.insert(control("KEY_A"), key("KEY_B"));
         profile
             .base
-            .insert("KEY_LEFTALT".into(), BindAction::Hypershift);
+            .insert(control("KEY_LEFTALT"), BindAction::Hypershift);
         profile
             .base
-            .insert("KEY_S".into(), BindAction::Macro { name: "hi".into() });
-        profile.hypershift.insert("KEY_A".into(), key("KEY_F1"));
+            .insert(control("KEY_S"), BindAction::Macro { name: "hi".into() });
+        profile.hypershift.insert(control("KEY_A"), key("KEY_F1"));
     });
     let steps = [KeyCode::KEY_H, KeyCode::KEY_I]
         .into_iter()
@@ -46,13 +60,7 @@ fn remapping_config() -> Config {
             ]
         })
         .collect();
-    config.macros.insert(
-        "hi".into(),
-        Macro {
-            name: "hi".into(),
-            steps,
-        },
-    );
+    config.macros.insert("hi".into(), Macro { steps });
     config
 }
 
@@ -104,12 +112,11 @@ fn a_click_in_a_macro_arrives_as_two_frames() {
         let action = BindAction::Macro {
             name: "click".into(),
         };
-        profile.base.insert("KEY_A".into(), action);
+        profile.base.insert(control("KEY_A"), action);
     });
     config.macros.insert(
         "click".into(),
         Macro {
-            name: "click".into(),
             steps: click.into(),
         },
     );
@@ -204,7 +211,7 @@ fn thumb_button_is_remapped_in_four_way_mode() {
     }
     let mut loopback = Loopback::start(config_with(|profile| {
         profile.thumb_axis_mode = ThumbAxisMode::Four;
-        profile.base.insert("KEY_LEFTALT".into(), key("KEY_ESC"));
+        profile.base.insert(control("KEY_LEFTALT"), key("KEY_ESC"));
     }));
     let mut keyboard = loopback.attach_keyboard();
 
@@ -220,7 +227,7 @@ fn eight_way_mode_tells_a_diagonal_from_a_single_direction() {
         return;
     }
     let mut loopback = Loopback::start(config_with(|profile| {
-        profile.base.insert("KEY_PAGEUP".into(), key("KEY_ESC"));
+        profile.base.insert(control("KEY_PAGEUP"), key("KEY_ESC"));
     }));
     let mut keyboard = loopback.attach_keyboard();
 
@@ -247,8 +254,8 @@ fn two_nodes_feed_one_engine() {
         return;
     }
     let mut loopback = Loopback::start(config_with(|profile| {
-        profile.base.insert("KEY_A".into(), key("KEY_B"));
-        profile.base.insert("KEY_LEFTALT".into(), key("KEY_ESC"));
+        profile.base.insert(control("KEY_A"), key("KEY_B"));
+        profile.base.insert(control("KEY_LEFTALT"), key("KEY_ESC"));
     }));
     let mut grid = build_keyboard("tartarust-test-grid");
     let mut thumb = build_keyboard("tartarust-test-thumb");

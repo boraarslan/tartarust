@@ -19,6 +19,7 @@ use tartarust_daemon::link::{Link, LinkParts};
 use tartarust_daemon::output;
 use tartarust_daemon::pipeline::{self, EngineOutputs};
 use tartarust_daemon::services;
+use tartarust_daemon::state::ConfigFile;
 use tartarust_hid::fake::FakeKeypad;
 use tartarust_hid::{AnalogReader, Transport};
 use tartarust_ipc::client::Client;
@@ -255,7 +256,7 @@ impl TestDaemon {
         let directory =
             std::env::temp_dir().join(format!("tartarust-{}-{test_name}", std::process::id()));
         std::fs::create_dir_all(&directory).expect("test directory");
-        let config_path = directory.join("config.toml");
+        let (config_file, _) = ConfigFile::open(directory.join("config.toml"));
         let socket = directory.join("socket");
 
         let (engine_sender, engine_receiver) = mpsc::channel();
@@ -294,7 +295,7 @@ impl TestDaemon {
             runtime.block_on(async {
                 tokio::spawn(services::run(
                     service_receiver,
-                    config_path,
+                    config_file,
                     server_sender.clone(),
                 ));
                 let (listener, _lock) = ipc_server::bind(&socket).await.expect("bind socket");

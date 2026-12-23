@@ -129,13 +129,13 @@ impl Customize {
     }
 
     fn set_bind(&self, target: EditTarget, action: Option<BindAction>, app_context: &mut App) {
-        let Some(key_name) = target.key_id.evdev_name() else {
+        let Some(control) = target.key_id.control() else {
             return;
         };
         let edit = Edit::SetBind {
             profile: target.profile,
             layer: target.layer,
-            key_name: key_name.to_string(),
+            control,
             action,
         };
         store::edit(&self.store, edit, app_context);

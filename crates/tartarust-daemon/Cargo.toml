@@ -22,14 +22,13 @@ evdev = "0.13.2"
 nix = { version = "0.31.3", features = ["event", "poll", "time"] }
 udev = "0.9.3"
 clap = { version = "4", features = ["derive"] }
-toml = "0.8"
+humantime = "2"
 # Not the default `tokio` feature: cargo would also turn it on for the UI's zbus, which
 # has no tokio runtime and panics with "no reactor running".
 ksni = { version = "0.3", default-features = false, features = ["async-io"] }
 
 [dev-dependencies]
 tartarust-hid = { workspace = true, features = ["fake"] }
-toml = "0.8"
 
 [lints]
 workspace = true

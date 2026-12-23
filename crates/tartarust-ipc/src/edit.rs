@@ -1,14 +1,16 @@
-//! Changes to the config. The daemon and the UI apply them with the same code, so the UI can show an edit
-//! before the daemon has answered.
+//! Changes to the config. The daemon and the UI apply them with the same code, so the UI can show
+//! an edit before the daemon has answered.
 
 use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
+use tartarust_protocol::control::{ControlId, GridKey};
 
-use crate::config::Config;
-use crate::key::OutputKey;
-use crate::model::{BindAction, Effect, Layer, MAX_MACRO_DELAY_MS, Macro, Profile, ThumbAxisMode};
+use crate::config::{Config, KeyActuation};
+use crate::model::{
+    BindAction, Effect, Layer, MAX_MACRO_DELAY_MS, Macro, MacroStep, Profile, ThumbAxisMode,
+};
 use crate::names::{MacroName, ProfileName, WindowClass};
 
 /// Applies live, but is only on disk after a save.
@@ -32,10 +34,11 @@ pub enum Edit {
     DeleteProfile {
         name: ProfileName,
     },
-    /// Atomic. Without `overwrite` an existing profile or a macro with other steps is refused.
+    /// Without `overwrite` an existing profile or a macro with other steps is refused.
     ImportProfile {
+        name: ProfileName,
         profile: Profile,
-        macros: Vec<Macro>,
+        macros: BTreeMap<MacroName, Macro>,
         overwrite: bool,
     },
     SetLinkedApp {
@@ -56,10 +59,13 @@ pub enum Edit {
     SetBind {
         profile: ProfileName,
         layer: Layer,
-        #[serde(rename = "key")]
-        key_name: String,
-        /// `None` removes the bind, so the key passes through.
+        control: ControlId,
+        /// `None` removes the bind, so the control types its own key.
         action: Option<BindAction>,
+    },
+    SetActuation {
+        profile: ProfileName,
+        keys: BTreeMap<GridKey, KeyActuation>,
     },
     SetEffect {
         profile: ProfileName,
@@ -71,7 +77,8 @@ pub enum Edit {
     },
     /// Creates the macro or replaces its steps.
     SetMacro {
-        r#macro: Macro,
+        name: MacroName,
+        steps: Vec<MacroStep>,
     },
     /// Binds that play the macro follow the new name.
     RenameMacro {
@@ -82,29 +89,6 @@ pub enum Edit {
     DeleteMacro {
         name: MacroName,
     },
-    /// All keys or none.
-    SetActuation {
-        keys: Vec<Actuation>,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Actuation {
-    /// The position in the pressure report.
-    pub index: u8,
-    pub actuation_point: u8,
-    /// Keep below `actuation_point` for hysteresis.
-    pub release_point: u8,
-    pub second_step: Option<SecondStep>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SecondStep {
-    pub actuation_point: u8,
-    /// Not an action: whatever is bound to that key runs.
-    pub key: OutputKey,
 }
 
 /// Why the daemon did not do what it was asked for.
@@ -140,17 +124,13 @@ pub enum Refusal {
     DelayTooLong {
         macro_name: MacroName,
     },
-    UnknownKey {
-        name: String,
+    /// An effect has a speed or a number of colours that the keypad does not know.
+    BadEffect,
+    /// The points of a key are not in order: release, actuation, second step.
+    BadActuation {
+        key: GridKey,
     },
-    /// Two spellings of one key.
-    AmbiguousKey {
-        first: String,
-        second: String,
-    },
-    NoSuchActuator {
-        index: u8,
-    },
+    NothingToLaunch,
     SaveFailed {
         detail: String,
     },
@@ -178,20 +158,21 @@ impl fmt::Display for Refusal {
             Refusal::MacroDiffers { name } => {
                 write!(
                     formatter,
-                    "there are two macros “{name}” with different steps"
+                    "a macro “{name}” with other steps already exists"
                 )
             }
             Refusal::DelayTooLong { macro_name } => write!(
                 formatter,
                 "macro “{macro_name}” has a delay of more than {MAX_MACRO_DELAY_MS} ms"
             ),
-            Refusal::UnknownKey { name } => write!(formatter, "there is no key “{name}”"),
-            Refusal::AmbiguousKey { first, second } => {
-                write!(formatter, "“{first}” and “{second}” are the same key")
-            }
-            Refusal::NoSuchActuator { index } => {
-                write!(formatter, "no key has the pressure byte {index}")
-            }
+            Refusal::BadEffect => formatter
+                .write_str("the effect has a speed or colours that the keypad does not know"),
+            Refusal::BadActuation { key } => write!(
+                formatter,
+                "{key} has to be released at less pressure than it is pressed, and its second step \
+                 needs more"
+            ),
+            Refusal::NothingToLaunch => formatter.write_str("the command to launch is empty"),
             Refusal::SaveFailed { detail } => write!(formatter, "saving failed: {detail}"),
             Refusal::DaemonFailed => formatter.write_str("the daemon could not handle the request"),
         }
@@ -201,28 +182,31 @@ impl fmt::Display for Refusal {
 impl std::error::Error for Refusal {}
 
 impl Config {
-    /// Changes nothing if it is refused. Key names are not checked here; the daemon does that.
+    /// Changes nothing if it is refused.
     pub fn apply(&mut self, edit: Edit) -> Result<(), Refusal> {
+        let mut edited = self.clone();
+        edited.change(edit)?;
+        edited.check()?;
+        *self = edited;
+        Ok(())
+    }
+
+    fn change(&mut self, edit: Edit) -> Result<(), Refusal> {
         match edit {
-            Edit::CreateProfile { name } => {
-                self.check_new_profile(&name)?;
-                self.profiles.insert(name.clone(), Profile::new(name));
-            }
+            Edit::CreateProfile { name } => self.add_profile(name, Profile::default())?,
             Edit::DuplicateProfile { source, new_name } => {
-                self.check_new_profile(&new_name)?;
-                let mut copy = self.profile_mut(&source)?.clone();
-                copy.name = new_name.clone();
-                copy.linked_app = None;
-                self.profiles.insert(new_name, copy);
+                let copy = Profile {
+                    linked_app: None,
+                    ..self.profile_mut(&source)?.clone()
+                };
+                self.add_profile(new_name, copy)?;
             }
             Edit::RenameProfile { name, new_name } => {
-                self.profile_mut(&name)?;
-                self.check_new_profile(&new_name)?;
-                let mut profile = self.profiles.remove(&name).expect("checked above");
-                profile.name = new_name.clone();
-                self.profiles.insert(new_name.clone(), profile);
-                if self.default_profile == name {
-                    self.default_profile = new_name.clone();
+                let profile = self.profile_mut(&name)?.clone();
+                self.add_profile(new_name.clone(), profile)?;
+                self.tartarus.profiles.remove(&name);
+                if self.tartarus.default_profile == name {
+                    self.tartarus.default_profile = new_name.clone();
                 }
                 self.change_binds(|action| match action {
                     BindAction::SwitchProfile { name: target } if *target == name => {
@@ -234,27 +218,25 @@ impl Config {
             }
             Edit::DeleteProfile { name } => {
                 self.profile_mut(&name)?;
-                if self.default_profile == name {
+                if self.tartarus.default_profile == name {
                     return Err(Refusal::StartProfile { name });
                 }
-                self.profiles.remove(&name);
+                self.tartarus.profiles.remove(&name);
                 self.change_binds(
                     |action| !matches!(action, BindAction::SwitchProfile { name: target } if *target == name),
                 );
             }
             Edit::ImportProfile {
+                name,
                 profile,
                 macros,
                 overwrite,
-            } => self.import(profile, macros, overwrite)?,
+            } => self.import(name, profile, macros, overwrite)?,
             Edit::SetLinkedApp {
                 profile,
                 linked_app,
             } => self.profile_mut(&profile)?.linked_app = linked_app,
-            Edit::SetStartProfile { profile } => {
-                self.profile_mut(&profile)?;
-                self.default_profile = profile;
-            }
+            Edit::SetStartProfile { profile } => self.tartarus.default_profile = profile,
             Edit::SetAutoSwitch { enabled } => self.auto_switch = enabled,
             Edit::SetThumbAxisMode { profile, mode } => {
                 self.profile_mut(&profile)?.thumb_axis_mode = mode;
@@ -262,14 +244,19 @@ impl Config {
             Edit::SetBind {
                 profile,
                 layer,
-                key_name,
+                control,
                 action,
             } => {
                 let binds = self.profile_mut(&profile)?.layer_mut(layer);
                 match action {
-                    Some(action) => binds.insert(key_name, action),
-                    None => binds.remove(&key_name),
+                    Some(action) => binds.insert(control, action),
+                    None => binds.remove(&control),
                 };
+            }
+            Edit::SetActuation { profile, keys } => {
+                let actuation = &mut self.profile_mut(&profile)?.actuation;
+                actuation.extend(keys);
+                actuation.retain(|_, settings| *settings != KeyActuation::default());
             }
             Edit::SetEffect { profile, effect } => {
                 self.profile_mut(&profile)?.lighting.effect = effect;
@@ -278,22 +265,17 @@ impl Config {
                 profile,
                 brightness,
             } => self.profile_mut(&profile)?.lighting.brightness = brightness,
-            Edit::SetMacro { r#macro } => {
-                r#macro.validate()?;
-                self.macros.insert(r#macro.name.clone(), r#macro);
+            Edit::SetMacro { name, steps } => {
+                self.macros.insert(name, Macro { steps });
             }
             Edit::RenameMacro { name, new_name } => {
-                if new_name.is_empty() {
-                    return Err(Refusal::EmptyName);
-                }
+                let Some(definition) = self.macros.remove(&name) else {
+                    return Err(Refusal::NoSuchMacro { name });
+                };
                 if self.macros.contains_key(&new_name) {
                     return Err(Refusal::MacroExists { name: new_name });
                 }
-                let Some(mut renamed) = self.macros.remove(&name) else {
-                    return Err(Refusal::NoSuchMacro { name });
-                };
-                renamed.name = new_name.clone();
-                self.macros.insert(new_name.clone(), renamed);
+                self.macros.insert(new_name.clone(), definition);
                 self.change_binds(|action| match action {
                     BindAction::Macro { name: target } if *target == name => {
                         *target = new_name.clone();
@@ -310,47 +292,28 @@ impl Config {
                     |action| !matches!(action, BindAction::Macro { name: target } if *target == name),
                 );
             }
-            Edit::SetActuation { keys } => {
-                let unknown = keys
-                    .iter()
-                    .find(|key| !self.analog.keys.contains_key(&key.index.to_string()));
-                if let Some(Actuation { index, .. }) = unknown {
-                    return Err(Refusal::NoSuchActuator { index: *index });
-                }
-                for key in keys {
-                    let settings = self.analog.keys.get_mut(&key.index.to_string());
-                    let settings = settings.expect("checked above");
-                    settings.actuation_point = key.actuation_point;
-                    settings.release_point = key.release_point;
-                    (settings.second_actuation_point, settings.second_action) = key
-                        .second_step
-                        .map(|step| (step.actuation_point, step.key))
-                        .unzip();
-                }
-            }
         }
         Ok(())
     }
 
     fn profile_mut(&mut self, name: &ProfileName) -> Result<&mut Profile, Refusal> {
-        self.profiles
+        self.tartarus
+            .profiles
             .get_mut(name)
             .ok_or_else(|| Refusal::NoSuchProfile { name: name.clone() })
     }
 
-    fn check_new_profile(&self, name: &ProfileName) -> Result<(), Refusal> {
-        if name.is_empty() {
-            return Err(Refusal::EmptyName);
+    fn add_profile(&mut self, name: ProfileName, profile: Profile) -> Result<(), Refusal> {
+        if self.tartarus.profiles.contains_key(&name) {
+            return Err(Refusal::ProfileExists { name });
         }
-        if self.profiles.contains_key(name) {
-            return Err(Refusal::ProfileExists { name: name.clone() });
-        }
+        self.tartarus.profiles.insert(name, profile);
         Ok(())
     }
 
     /// Calls `keep` for every bind, which may change it, and removes it if the answer is false.
     fn change_binds(&mut self, mut keep: impl FnMut(&mut BindAction) -> bool) {
-        for profile in self.profiles.values_mut() {
+        for profile in self.tartarus.profiles.values_mut() {
             for layer in [Layer::Base, Layer::Hypershift] {
                 profile.layer_mut(layer).retain(|_, action| keep(action));
             }
@@ -359,68 +322,58 @@ impl Config {
 
     fn import(
         &mut self,
+        name: ProfileName,
         mut profile: Profile,
-        macros: Vec<Macro>,
+        macros: BTreeMap<MacroName, Macro>,
         overwrite: bool,
     ) -> Result<(), Refusal> {
-        if profile.name.is_empty() {
-            return Err(Refusal::EmptyName);
-        }
-        if !overwrite {
-            self.check_new_profile(&profile.name)?;
-        }
-
-        let mut imported: BTreeMap<MacroName, Macro> = BTreeMap::new();
-        for bundled in macros {
-            bundled.validate()?;
-            // Within one bundle this is refused even with `overwrite`, which would keep only the last.
-            let is_conflict = |existing: &Macro| *existing != bundled;
-            if imported.get(&bundled.name).is_some_and(is_conflict)
-                || (!overwrite && self.macros.get(&bundled.name).is_some_and(is_conflict))
-            {
-                return Err(Refusal::MacroDiffers { name: bundled.name });
+        if overwrite {
+            self.tartarus.profiles.remove(&name);
+        } else {
+            let differs = |(name, definition): &(&MacroName, &Macro)| {
+                let existing = self.macros.get(*name);
+                existing.is_some_and(|existing| existing != *definition)
+            };
+            if let Some((name, _)) = macros.iter().find(differs) {
+                return Err(Refusal::MacroDiffers { name: name.clone() });
             }
-            imported.insert(bundled.name.clone(), bundled);
         }
 
-        let is_linked_elsewhere = self.profiles.values().any(|other| {
-            other.name != profile.name
-                && other.linked_app.is_some()
-                && other.linked_app == profile.linked_app
-        });
-        if is_linked_elsewhere {
+        let mut others = self.tartarus.profiles.values();
+        if others.any(|other| other.linked_app == profile.linked_app) {
             profile.linked_app = None;
         }
-        self.macros.append(&mut imported);
-        self.profiles.insert(profile.name.clone(), profile);
-        Ok(())
+        self.macros.extend(macros);
+        self.add_profile(name, profile)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::MacroStep;
-    use evdev::KeyCode;
+    use crate::KeyCode;
+    use crate::config::SecondStep;
 
-    /// “default” is the start profile. KEY_1 plays “hi” and KEY_2 switches to “game”.
+    const PLAYS_HI: ControlId = ControlId::ThumbButton;
+
+    fn grid(index: usize) -> GridKey {
+        GridKey::at(index).unwrap()
+    }
+
+    /// “default” is the start profile. Its thumb button plays “hi” and key 01 switches to “game”.
     fn config() -> Config {
         let mut config = Config::default_single();
         config.apply(create("game")).unwrap();
         config.apply(set_macro("hi", 10)).unwrap();
-        for (key_name, action) in [
-            ("KEY_1", BindAction::Macro { name: "hi".into() }),
-            (
-                "KEY_2",
-                BindAction::SwitchProfile {
-                    name: "game".into(),
-                },
-            ),
-        ] {
+        let play = BindAction::Macro { name: "hi".into() };
+        let switch = BindAction::SwitchProfile {
+            name: "game".into(),
+        };
+        for (control, action) in [(PLAYS_HI, play), (ControlId::Grid(grid(0)), switch)] {
             let bind = Edit::SetBind {
                 profile: "default".into(),
                 layer: Layer::Hypershift,
-                key_name: key_name.into(),
+                control,
                 action: Some(action),
             };
             config.apply(bind).unwrap();
@@ -434,10 +387,8 @@ mod tests {
 
     fn set_macro(name: &str, milliseconds: u64) -> Edit {
         Edit::SetMacro {
-            r#macro: Macro {
-                name: name.into(),
-                steps: vec![MacroStep::Delay { milliseconds }],
-            },
+            name: name.into(),
+            steps: vec![MacroStep::Delay { milliseconds }],
         }
     }
 
@@ -465,18 +416,19 @@ mod tests {
             config.apply(rename).unwrap();
         }
 
-        let binds = &config.profiles["desk"].hypershift;
-        assert_eq!(config.default_profile, "desk");
-        assert_eq!(config.profiles["desk"].name, "desk");
-        assert_eq!(config.macros["hello"].name, "hello");
+        let names: Vec<_> = config.tartarus.profiles.keys().collect();
+        assert_eq!(names, ["desk", "play"]);
+        assert_eq!(config.tartarus.default_profile, "desk");
+        assert!(config.macros.contains_key("hello") && !config.macros.contains_key("hi"));
+        let binds = &config.tartarus.profiles["desk"].hypershift;
         assert_eq!(
-            binds["KEY_1"],
+            binds[&PLAYS_HI],
             BindAction::Macro {
                 name: "hello".into()
             }
         );
         assert_eq!(
-            binds["KEY_2"],
+            binds[&ControlId::Grid(grid(0))],
             BindAction::SwitchProfile {
                 name: "play".into()
             }
@@ -486,20 +438,19 @@ mod tests {
     #[test]
     fn binds_go_with_what_they_name() {
         let mut config = config();
-        config
-            .apply(Edit::DeleteMacro { name: "hi".into() })
-            .unwrap();
-        config
-            .apply(Edit::DeleteProfile {
-                name: "game".into(),
-            })
-            .unwrap();
-        assert!(config.profiles["default"].hypershift.is_empty());
+        let delete_macro = Edit::DeleteMacro { name: "hi".into() };
+        let delete_profile = Edit::DeleteProfile {
+            name: "game".into(),
+        };
+        config.apply(delete_macro).unwrap();
+        config.apply(delete_profile).unwrap();
+        assert!(config.tartarus.profiles["default"].hypershift.is_empty());
     }
 
     #[test]
     fn names_and_references_are_checked() {
         assert_eq!(refusal(create("")), Refusal::EmptyName);
+        assert_eq!(refusal(set_macro("", 1)), Refusal::EmptyName);
         assert_eq!(
             refusal(create("game")),
             Refusal::ProfileExists {
@@ -514,93 +465,90 @@ mod tests {
                 name: "default".into()
             }
         );
-        assert_eq!(
-            refusal(Edit::SetBrightness {
-                profile: "gone".into(),
-                brightness: 1
-            }),
-            Refusal::NoSuchProfile {
-                name: "gone".into()
-            }
-        );
-        assert_eq!(
-            refusal(Edit::RenameMacro {
-                name: "hi".into(),
-                new_name: "hi".into()
-            }),
-            Refusal::MacroExists { name: "hi".into() }
-        );
+        let gone = Refusal::NoSuchProfile {
+            name: "gone".into(),
+        };
+        let brightness = Edit::SetBrightness {
+            profile: "gone".into(),
+            brightness: 1,
+        };
+        assert_eq!(refusal(brightness), gone);
+        let start = Edit::SetStartProfile {
+            profile: "gone".into(),
+        };
+        assert_eq!(refusal(start), gone);
         assert_eq!(
             refusal(set_macro("long", MAX_MACRO_DELAY_MS + 1)),
             Refusal::DelayTooLong {
                 macro_name: "long".into()
             }
         );
+        let mut config = config();
+        assert_eq!(config.apply(set_macro("long", MAX_MACRO_DELAY_MS)), Ok(()));
+        let rename = Edit::RenameMacro {
+            name: "hi".into(),
+            new_name: "long".into(),
+        };
+        assert!(matches!(
+            config.apply(rename),
+            Err(Refusal::MacroExists { .. })
+        ));
     }
 
     #[test]
-    fn actuation_changes_all_keys_or_none() {
-        let key = |index| Actuation {
-            index,
-            actuation_point: 0x40,
-            release_point: 0x30,
+    fn the_config_keeps_only_changed_actuation_points() {
+        let deep = KeyActuation {
+            actuation_point: 0x90,
+            release_point: 0x80,
             second_step: Some(SecondStep {
                 actuation_point: 0xC0,
                 key: KeyCode::KEY_LEFTSHIFT.into(),
             }),
         };
-        let keys = vec![key(0), key(99)];
-        assert_eq!(
-            refusal(Edit::SetActuation { keys }),
-            Refusal::NoSuchActuator { index: 99 }
-        );
-
+        let set = |settings: KeyActuation, indices: &[usize]| Edit::SetActuation {
+            profile: "game".into(),
+            keys: indices
+                .iter()
+                .map(|index| (grid(*index), settings))
+                .collect(),
+        };
         let mut config = config();
-        let keys = vec![key(0), key(19)];
-        config.apply(Edit::SetActuation { keys }).unwrap();
-        for index in ["0", "19"] {
-            let settings = &config.analog.keys[index];
-            assert_eq!(settings.actuation_point, 0x40);
-            assert_eq!(settings.second_actuation_point, Some(0xC0));
-            assert_eq!(settings.second_action, Some(KeyCode::KEY_LEFTSHIFT.into()));
-        }
+        config.apply(set(deep, &[0, 19])).unwrap();
+        config.apply(set(KeyActuation::default(), &[0, 7])).unwrap();
+        let actuation = &config.tartarus.profiles["game"].actuation;
+        assert_eq!(*actuation, BTreeMap::from([(grid(19), deep)]));
     }
 
     #[test]
     fn an_import_replaces_only_when_told_to() {
-        let bundled = |milliseconds| Macro {
-            name: "hi".into(),
+        let definition = |milliseconds| Macro {
             steps: vec![MacroStep::Delay { milliseconds }],
         };
-        let import = |name: &str, macros: Vec<Macro>, overwrite| Edit::ImportProfile {
+        let import = |name: &str, milliseconds, overwrite| Edit::ImportProfile {
+            name: name.into(),
             profile: Profile {
                 linked_app: Some("app".into()),
-                ..Profile::new(name)
+                ..Profile::default()
             },
-            macros,
+            macros: BTreeMap::from([("hi".into(), definition(milliseconds))]),
             overwrite,
         };
-        let differs = Refusal::MacroDiffers { name: "hi".into() };
-        assert_eq!(refusal(import("new", vec![bundled(20)], false)), differs);
         assert_eq!(
-            refusal(import("new", vec![bundled(10), bundled(20)], true)),
-            differs
+            refusal(import("new", 20, false)),
+            Refusal::MacroDiffers { name: "hi".into() }
         );
         assert!(matches!(
-            refusal(import("game", vec![], false)),
+            refusal(import("game", 10, false)),
             Refusal::ProfileExists { .. }
         ));
 
         let mut config = config();
-        config
-            .apply(import("game", vec![bundled(20)], true))
-            .unwrap();
-        assert_eq!(config.macros["hi"], bundled(20));
-        config.apply(import("new", vec![], false)).unwrap();
-        assert_eq!(config.profiles["game"].linked_app, Some("app".into()));
-        assert_eq!(
-            config.profiles["new"].linked_app, None,
-            "an app has one profile"
-        );
+        config.apply(import("game", 20, true)).unwrap();
+        assert_eq!(config.macros["hi"], definition(20));
+        config.apply(import("game", 20, true)).unwrap();
+        config.apply(import("new", 20, false)).unwrap();
+        let linked_app = |name: &str| config.tartarus.profiles[name].linked_app.clone();
+        assert_eq!(linked_app("game"), Some("app".into()));
+        assert_eq!(linked_app("new"), None, "an app has one profile");
     }
 }

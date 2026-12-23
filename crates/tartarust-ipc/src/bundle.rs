@@ -1,272 +1,157 @@
+//! A profile as a file of its own, to take it to another machine.
+
 use std::collections::BTreeMap;
 
-use crate::config::Config;
+use serde::{Deserialize, Serialize};
+
+use crate::config::{Config, ConfigError, write_toml};
 use crate::edit::Refusal;
-use crate::model::{Macro, Profile, ProfileExport, referenced_macro_names};
+use crate::model::{Macro, Profile, referenced_macro_names};
 use crate::names::{MacroName, ProfileName};
 
-#[derive(Debug)]
-pub enum ImportSource {
-    Bundle(ProfileExport),
-    Config(Vec<(Profile, Vec<Macro>)>),
+const FORMAT: &str = "tartarust-profile";
+/// Raise it when an older file would be read wrongly.
+const VERSION: u32 = 2;
+
+/// With the macros that its keys play.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Bundle {
+    pub name: ProfileName,
+    pub profile: Profile,
+    pub macros: BTreeMap<MacroName, Macro>,
 }
 
-/// The part of a daemon config.toml that import reads. Old rusty-tartarus configs have the same
-/// shape.
-#[derive(serde::Deserialize)]
-struct ConfigProfiles {
-    #[serde(default)]
-    profiles: BTreeMap<ProfileName, Profile>,
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BundleFile {
+    format: String,
+    version: u32,
+    name: ProfileName,
+    profile: Profile,
     #[serde(default)]
     macros: BTreeMap<MacroName, Macro>,
 }
 
-/// The profile with the macros that its keys play.
-pub fn export(config: &Config, profile_name: &ProfileName) -> Result<ProfileExport, Refusal> {
-    let Some(profile) = config.profiles.get(profile_name) else {
-        return Err(Refusal::NoSuchProfile {
-            name: profile_name.clone(),
-        });
-    };
-    let macros = referenced_macro_names(profile)
-        .iter()
-        .filter_map(|name| config.macros.get(name).cloned())
-        .collect();
-    Ok(ProfileExport::new(profile.clone(), macros))
-}
-
-pub fn to_toml(bundle: &ProfileExport) -> Result<String, String> {
-    toml::to_string_pretty(bundle).map_err(|error| format!("encoding profile bundle: {error}"))
-}
-
-/// Parsed first so a malformed or newer bundle reports its own error instead of falling through to a
-/// config parse failure.
-#[derive(serde::Deserialize)]
-struct Envelope {
-    format: Option<String>,
-    #[serde(default)]
-    version: Option<u32>,
-}
-
-pub fn parse(text: &str) -> Result<ImportSource, String> {
-    let envelope: Envelope =
-        toml::from_str(text).map_err(|error| format!("invalid TOML: {error}"))?;
-    if let Some(format) = envelope.format {
-        // A missing version is not assumed current, which would skip the version gate.
-        let Some(version) = envelope.version else {
-            return Err("bundle is missing its `version` field (a hand-edit removed it?)".into());
+impl Bundle {
+    pub fn of(config: &Config, name: &ProfileName) -> Result<Self, Refusal> {
+        let Some(profile) = config.tartarus.profiles.get(name) else {
+            return Err(Refusal::NoSuchProfile { name: name.clone() });
         };
-        ProfileExport::check_envelope(&format, version)?;
-
-        let bundle: ProfileExport =
-            toml::from_str(text).map_err(|error| format!("invalid profile bundle: {error}"))?;
-        bundle.validate()?;
-        for bundled_macro in &bundle.macros {
-            bundled_macro
-                .validate()
-                .map_err(|refusal| refusal.to_string())?;
-        }
-        return Ok(ImportSource::Bundle(bundle));
-    }
-
-    let config: ConfigProfiles = toml::from_str(text).map_err(|error| {
-        format!("file is neither a profile export bundle nor a parseable config: {error}")
-    })?;
-    if config.profiles.is_empty() {
-        return Err(
-            "file has no profiles to import (not an export bundle, and no [profiles.*] tables)"
-                .into(),
-        );
-    }
-
-    let mut entries = Vec::new();
-    // The table keys are authoritative because binds refer to them; inline `name`s can be stale.
-    for (table_key, mut profile) in config.profiles {
-        profile.name = table_key;
-        let macros = referenced_macro_names(&profile)
-            .iter()
+        let macros = referenced_macro_names(profile)
+            .into_iter()
             .filter_map(|name| {
-                config.macros.get(name).cloned().map(|mut referenced| {
-                    referenced.name = name.clone();
-                    referenced
-                })
+                let definition = config.macros.get(&name)?.clone();
+                Some((name, definition))
             })
             .collect();
-        entries.push((profile, macros));
+        Ok(Bundle {
+            name: name.clone(),
+            profile: profile.clone(),
+            macros,
+        })
     }
-    Ok(ImportSource::Config(entries))
+
+    pub fn to_toml(&self) -> String {
+        let file = BundleFile {
+            format: FORMAT.into(),
+            version: VERSION,
+            name: self.name.clone(),
+            profile: self.profile.clone(),
+            macros: self.macros.clone(),
+        };
+        // Down to `[profile.base]`.
+        write_toml(&file, 2)
+    }
+}
+
+/// Reads an exported profile, or every profile of a config file.
+pub fn parse(text: &str) -> Result<Vec<Bundle>, String> {
+    #[derive(Deserialize)]
+    struct Envelope {
+        format: Option<String>,
+        version: Option<u32>,
+    }
+
+    let envelope: Envelope =
+        toml::from_str(text).map_err(|error| format!("this is not TOML: {error}"))?;
+    let Some(format) = envelope.format else {
+        let config = Config::from_toml(text).map_err(|error| match error {
+            ConfigError::OtherVersion(_) => format!("as a config file, {error}"),
+            other => other.to_string(),
+        })?;
+        let names = config.tartarus.profiles.keys();
+        return names
+            .map(|name| Bundle::of(&config, name).map_err(|refusal| refusal.to_string()))
+            .collect();
+    };
+
+    if format != FORMAT {
+        return Err(format!("this is not an exported profile, but “{format}”"));
+    }
+    match envelope.version {
+        Some(VERSION) => {}
+        Some(version) if version > VERSION => {
+            return Err("this profile was exported by a newer tartarust".into());
+        }
+        _ => return Err("this profile was exported by an older tartarust".into()),
+    }
+    let file: BundleFile =
+        toml::from_str(text).map_err(|error| format!("the exported profile is broken: {error}"))?;
+    Ok(vec![Bundle {
+        name: file.name,
+        profile: file.profile,
+        macros: file.macros,
+    }])
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::model::{BindAction, MacroStep};
-    use evdev::KeyCode;
+    use tartarust_protocol::control::ControlId;
 
-    #[test]
-    fn bundle_roundtrips_through_toml() {
-        let mut profile = Profile::new("grind");
-        profile.base.insert(
-            "KEY_A".into(),
-            BindAction::Macro {
-                name: "burst".into(),
-            },
-        );
-        let bundle = ProfileExport::new(
-            profile,
-            vec![Macro {
-                name: "burst".into(),
-                steps: vec![
-                    MacroStep::Press {
-                        key: KeyCode::KEY_1.into(),
-                    },
-                    MacroStep::Delay { milliseconds: 30 },
-                ],
-            }],
-        );
-
-        let text = to_toml(&bundle).unwrap();
-        let ImportSource::Bundle(parsed) = parse(&text).unwrap() else {
-            panic!("an export must parse back as a bundle");
+    /// “grind” plays “burst”. Nothing plays “unused”.
+    fn config() -> Config {
+        let mut config = Config::default_single();
+        let play = BindAction::Macro {
+            name: "burst".into(),
         };
-        assert_eq!(parsed, bundle);
-    }
-
-    #[test]
-    fn bundle_with_over_cap_delay_is_rejected() {
-        let bundle = ProfileExport::new(
-            Profile::new("x"),
-            vec![Macro {
-                name: "stall".into(),
-                steps: vec![MacroStep::Delay {
-                    milliseconds: crate::model::MAX_MACRO_DELAY_MS + 1,
-                }],
-            }],
-        );
-        let text = to_toml(&bundle).unwrap();
-        let error = parse(&text).unwrap_err();
-        assert!(
-            error.contains("delay"),
-            "want the delay-cap error, got: {error}"
-        );
-    }
-
-    #[test]
-    fn future_bundle_version_is_rejected() {
-        let mut bundle = ProfileExport::new(Profile::new("x"), vec![]);
-        bundle.version += 1;
-        let text = to_toml(&bundle).unwrap();
-        assert!(parse(&text).unwrap_err().contains("newer"));
-
-        // The version gate must fire even when the body does not deserialize.
-        let alien = format!(
-            "format = \"tartarust-profile\"\nversion = {}\n[profile]\nname = \"x\"\n[[profile.widgets]]\nkind = \"from-the-future\"\n",
-            crate::model::PROFILE_EXPORT_VERSION + 1
-        );
-        assert!(parse(&alien).unwrap_err().contains("newer"));
-    }
-
-    #[test]
-    fn malformed_bundle_reports_a_bundle_error() {
-        let text = r#"
-format = "tartarust-profile"
-version = 1
-[profile]
-name = "x"
-[profile.base.KEY_A]
-step = "not-a-bind-action"
-"#;
-        let error = parse(text).unwrap_err();
-        assert!(
-            error.contains("invalid profile bundle"),
-            "want the bundle parse error, got: {error}"
-        );
-    }
-
-    #[test]
-    fn config_file_yields_profiles_with_their_referenced_macros() {
-        let text = r#"
-default_profile = "a"
-auto_switch = true
-
-[profiles.a]
-name = "stale-name"
-[profiles.a.base.KEY_A]
-type = "macro"
-name = "used"
-
-[profiles.b]
-name = "b"
-
-[macros.used]
-name = "stale-macro-name"
-[[macros.used.steps]]
-step = "delay"
-ms = 5
-
-[macros.unused]
-name = "unused"
-steps = []
-"#;
-        let ImportSource::Config(entries) = parse(text).unwrap() else {
-            panic!("a config file must parse as a multi-profile import");
+        let profile = Profile {
+            base: BTreeMap::from([(ControlId::ThumbButton, play)]),
+            ..Profile::default()
         };
-        let names: Vec<_> = entries
-            .iter()
-            .map(|(profile, _)| profile.name.as_str())
-            .collect();
-        assert_eq!(names, vec!["a", "b"], "table key wins over inline name");
-        assert_eq!(
-            entries[0]
-                .1
-                .iter()
-                .map(|referenced| referenced.name.as_str())
-                .collect::<Vec<_>>(),
-            vec!["used"]
-        );
-        assert!(entries[1].1.is_empty());
+        config.tartarus.profiles.insert("grind".into(), profile);
+        let steps = vec![MacroStep::Delay { milliseconds: 30 }];
+        for name in ["burst", "unused"] {
+            let steps = steps.clone();
+            config.macros.insert(name.into(), Macro { steps });
+        }
+        config
     }
 
     #[test]
-    fn missing_bundle_version_is_rejected() {
-        let text = "format = \"tartarust-profile\"\n[profile]\nname = \"x\"\n";
-        assert!(parse(text).unwrap_err().contains("version"));
+    fn an_exported_profile_brings_the_macros_it_plays() {
+        let bundle = Bundle::of(&config(), &"grind".into()).unwrap();
+        assert_eq!(bundle.macros.keys().collect::<Vec<_>>(), ["burst"]);
+        assert_eq!(parse(&bundle.to_toml()), Ok(vec![bundle]));
+        assert!(Bundle::of(&config(), &"gone".into()).is_err());
     }
 
     #[test]
-    fn config_tables_may_omit_inline_names() {
-        let text = r#"
-[profiles.game]
-[profiles.game.base.KEY_A]
-type = "macro"
-name = "burst"
-
-[macros.burst]
-[[macros.burst.steps]]
-step = "delay"
-ms = 5
-"#;
-        let ImportSource::Config(entries) = parse(text).unwrap() else {
-            panic!("nameless tables must still parse as a config import");
-        };
-        assert_eq!(entries[0].0.name, "game");
-        assert_eq!(
-            entries[0]
-                .1
-                .iter()
-                .map(|referenced| referenced.name.as_str())
-                .collect::<Vec<_>>(),
-            vec!["burst"]
-        );
+    fn a_config_file_yields_all_its_profiles() {
+        let bundles = parse(&config().to_toml()).unwrap();
+        let names: Vec<_> = bundles.iter().map(|bundle| bundle.name.as_str()).collect();
+        assert_eq!(names, ["default", "grind"]);
+        assert_eq!(bundles[1].macros.len(), 1);
     }
 
     #[test]
-    fn unrecognized_files_are_rejected() {
-        assert!(parse("not even toml [").is_err());
-        assert!(
-            parse("auto_switch = true\n")
-                .unwrap_err()
-                .contains("no profiles")
-        );
+    fn other_versions_are_named_before_their_content_is_read() {
+        let file = |version| format!("format = \"{FORMAT}\"\nversion = {version}\nfuture = 1\n");
+        assert!(parse(&file(1)).unwrap_err().contains("older"));
+        assert!(parse(&file(3)).unwrap_err().contains("newer"));
+        assert!(parse(&file(2)).unwrap_err().contains("broken"));
+        assert!(parse("[profiles.a]\n").unwrap_err().contains("older"));
+        assert!(parse("format = \"other\"\n").unwrap_err().contains("other"));
     }
 }

@@ -57,7 +57,7 @@ impl Profiles {
     }
 
     fn free_name(&self, base_name: &str, app_context: &App) -> ProfileName {
-        let existing = &self.store.read(app_context).config.profiles;
+        let existing = &self.store.read(app_context).config.tartarus.profiles;
         unique_name(base_name, |name| existing.contains_key(name)).into()
     }
 
@@ -145,12 +145,12 @@ impl Profiles {
     ) {
         self.commit_inline_edit(context);
         self.close_menu(context);
-        let profiles = &self.store.read(context).config.profiles;
+        let profiles = &self.store.read(context).config.tartarus.profiles;
         let Some(profile) = profiles.get(&profile_name) else {
             return;
         };
         let original = match field {
-            EditedField::Name => Some(profile.name.to_string()),
+            EditedField::Name => Some(profile_name.to_string()),
             EditedField::LinkedApp => profile.linked_app.as_ref().map(ToString::to_string),
         };
         self.inline_edit = Some(InlineEdit::open(
@@ -227,10 +227,11 @@ impl Render for Profiles {
         let state = self.store.read(context);
         let rows = state
             .config
+            .tartarus
             .profiles
-            .values()
+            .iter()
             .enumerate()
-            .map(|(index, profile)| self.profile_row(index, profile, context));
+            .map(|(index, (name, profile))| self.profile_row(index, name, profile, context));
         let list = column()
             .id("profile-list")
             .gap(scaled(8.))
