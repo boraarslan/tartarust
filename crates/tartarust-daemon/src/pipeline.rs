@@ -10,7 +10,7 @@ use evdev::InputEvent;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::{oneshot, watch};
 
-use tartarust_ipc::{DaemonState, MouseLink, Problem, Refusal};
+use tartarust_ipc::{DaemonState, MouseLink, Problem, Refusal, StoreFailure, StoredSetting};
 
 use crate::controls::LinkKind;
 use crate::device::DeviceCommand;
@@ -114,8 +114,13 @@ pub fn spawn_engine(
                         let outcome = outcome
                             .map(|written| engine.settings.mark_saved(*written))
                             .map_err(|detail| Refusal::SaveFailed { detail });
-                        outputs.publish(&engine);
-                        let _ = reply_sender.send(outcome);
+                        let waiting = engine.waiting_settings();
+                        if outcome.is_ok() && !waiting.is_empty() {
+                            outputs.store_in_mouse(&mut engine, waiting, reply_sender);
+                        } else {
+                            outputs.publish(&engine);
+                            let _ = reply_sender.send(outcome);
+                        }
                     }
                     EngineMessage::Output(write_frame) => {
                         outputs.write_frame = Some(write_frame);
@@ -145,11 +150,39 @@ pub fn spawn_engine(
                     EngineMessage::Focus(focus) => {
                         outputs.send_to_device(engine.on_focus(focus));
                     }
+                    EngineMessage::Stored {
+                        results,
+                        reply_sender,
+                    } => {
+                        let outcome = engine.on_stored(results);
+                        outputs.publish(&engine);
+                        let _ = reply_sender.send(outcome);
+                    }
+                    EngineMessage::SetStored(setting, reply_sender) => {
+                        let outcome = engine.set_stored(setting);
+                        outputs.publish(&engine);
+                        let _ = reply_sender.send(outcome);
+                    }
+                    EngineMessage::SelectDpiStage(stage, reply_sender) => {
+                        let message = LinkMessage::SelectDpiStage(stage, reply_sender);
+                        let link = engine.online_link();
+                        if let Some(message) = outputs.send_to_link(link, message) {
+                            message.refuse(Refusal::MouseNotOnline);
+                        }
+                    }
                     EngineMessage::PairMouse(reply_sender) => {
-                        outputs.ask_dock(LinkMessage::Pair(reply_sender));
+                        let message = LinkMessage::Pair(reply_sender);
+                        if let Some(message) = outputs.send_to_link(Some(MouseLink::Dock), message)
+                        {
+                            message.refuse(Refusal::NoDock);
+                        }
                     }
                     EngineMessage::UnpairMouse(mouse, reply_sender) => {
-                        outputs.ask_dock(LinkMessage::Unpair(mouse, reply_sender));
+                        let message = LinkMessage::Unpair(mouse, reply_sender);
+                        if let Some(message) = outputs.send_to_link(Some(MouseLink::Dock), message)
+                        {
+                            message.refuse(Refusal::NoDock);
+                        }
                     }
                     EngineMessage::MouseLink(link, event) => {
                         match &event {
@@ -207,14 +240,30 @@ impl EngineOutputs {
         }
     }
 
-    fn ask_dock(&self, message: LinkMessage) {
-        let unsent = match self.mouse_links.get(&MouseLink::Dock) {
-            Some(dock) => dock.send(message).err().map(|error| error.0),
+    /// Returns the message if there is no such link.
+    fn send_to_link(&self, link: Option<MouseLink>, message: LinkMessage) -> Option<LinkMessage> {
+        match link.and_then(|link| self.mouse_links.get(&link)) {
+            Some(messages) => messages.send(message).err().map(|error| error.0),
             None => Some(message),
-        };
-        if let Some(LinkMessage::Pair(reply_sender) | LinkMessage::Unpair(_, reply_sender)) = unsent
+        }
+    }
+
+    /// The config file is written already. The link answers with [`EngineMessage::Stored`].
+    fn store_in_mouse(
+        &mut self,
+        engine: &mut Engine,
+        settings: Vec<StoredSetting>,
+        reply_sender: Reply,
+    ) {
+        let message = LinkMessage::Store(settings, reply_sender);
+        if let Some(LinkMessage::Store(settings, reply_sender)) =
+            self.send_to_link(engine.online_link(), message)
         {
-            let _ = reply_sender.send(Err(Refusal::NoDock));
+            let results = settings.into_iter();
+            let results = results.map(|setting| (setting, Err(StoreFailure::NotOnline)));
+            let outcome = engine.on_stored(results.collect());
+            self.publish(engine);
+            let _ = reply_sender.send(outcome);
         }
     }
 

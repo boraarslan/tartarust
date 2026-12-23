@@ -6,6 +6,7 @@
 use crate::lighting::{NOSTORE, ZERO_LED};
 use crate::naga::SidePlate;
 use crate::report::RazerReport;
+use crate::stored::ScrollMode;
 
 pub const NAGA_CABLE_PRODUCT_ID: u16 = 0x00E7;
 pub const NAGA_DONGLE_PRODUCT_ID: u16 = 0x00E8;
@@ -143,6 +144,10 @@ pub enum Notice {
     SidePlate(SidePlate),
     Battery,
     Charging(bool),
+    /// The user has pressed a DPI button of the mouse.
+    Dpi(u16),
+    /// The user has pressed the scroll mode button, and the mouse has stored it.
+    ScrollMode(ScrollMode),
     /// The dock has found a mouse to pair.
     MouseFound(crate::dock::MouseProduct),
     Paired,
@@ -152,11 +157,13 @@ impl Notice {
     /// Reads an input report of interface 1.
     pub fn decode(report: &[u8]) -> Option<Self> {
         Some(match report {
+            [0x05, 0x02, high, low, ..] => Notice::Dpi(u16::from_be_bytes([*high, *low])),
             [0x05, 0x09, 0x02, ..] => Notice::LinkDown,
             [0x05, 0x09, 0x03, ..] => Notice::LinkUp,
             [0x05, 0x0C, charging, ..] => Notice::Charging(*charging == 1),
             [0x05, 0x0E, plate, ..] => Notice::SidePlate(SidePlate::from_byte(*plate)?),
             [0x05, 0x31, ..] => Notice::Battery,
+            [0x05, 0x39, mode, ..] => Notice::ScrollMode(ScrollMode::from_byte(*mode)?),
             [0x05, 0x36, 0x02, ..] => Notice::Paired,
             [0x05, 0x37, 0x02, count, high, low, ..] if *count > 0 => {
                 Notice::MouseFound(crate::dock::MouseProduct::from_bytes([*high, *low]))
@@ -203,7 +210,11 @@ mod tests {
             Some(Notice::SidePlate(SidePlate::Six))
         );
         assert_eq!(notice(&[5, 0x31, 0xFF, 0, 0, 1]), Some(Notice::Battery));
-        assert_eq!(notice(&[5, 2, 3, 0x20, 3, 0x20]), None, "the DPI");
+        assert_eq!(notice(&[5, 2, 3, 0x20, 3, 0x20]), Some(Notice::Dpi(800)));
+        assert_eq!(
+            notice(&[5, 0x39, 1]),
+            Some(Notice::ScrollMode(ScrollMode::FreeSpin))
+        );
         assert_eq!(notice(&[4, 9]), None, "buttons in driver mode");
         assert_eq!(Notice::decode(&[]), None);
     }

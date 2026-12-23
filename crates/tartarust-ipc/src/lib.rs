@@ -35,12 +35,13 @@ pub use tartarust_protocol::control::{
 };
 pub use tartarust_protocol::dock::{MouseProduct, PairedMouse};
 pub use tartarust_protocol::naga::SidePlate;
+pub use tartarust_protocol::stored::{ScrollMode, StoredSetting};
 
 /// The version and the commit it was built from.
 pub const BUILD_VERSION: &str = env!("TARTARUST_BUILD_VERSION");
 
 /// Raise it with every change to a message. `samples/` has one file per number.
-pub const PROTOCOL_VERSION: u32 = 5;
+pub const PROTOCOL_VERSION: u32 = 6;
 
 /// What the desktop calls the window of the UI.
 pub const UI_WINDOW_CLASS: &str = "tartarust-ui";
@@ -104,9 +105,15 @@ pub enum Request {
     UnpairMouse {
         mouse: MouseProduct,
     },
-    /// Writes the config file.
+    /// Changes what the mouse keeps itself. Waits for [`Request::Save`].
+    SetStored(StoredSetting),
+    /// Counted from 1. The mouse uses it until it sleeps.
+    SelectDpiStage {
+        stage: u8,
+    },
+    /// Writes the config file, and after that the waiting settings into the mouse.
     Save,
-    /// Goes back to the last saved config.
+    /// Goes back to the last saved config and drops the waiting settings.
     Discard,
 }
 
@@ -128,7 +135,7 @@ pub enum ServerMessage {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DaemonState {
     pub settings: Settings,
-    /// The settings differ from the config file.
+    /// The settings differ from the config file, or some wait to be written into the mouse.
     pub unsaved: bool,
     /// Of the keypad.
     pub active_profile: ProfileName,
@@ -189,6 +196,24 @@ pub struct NagaState {
     pub presence: NagaPresence,
     /// What the mouse told when it was online last.
     pub mouse: Option<MouseState>,
+    /// Settings for the mouse to store, at most one of each kind.
+    pub waiting: Vec<WaitingSetting>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitingSetting {
+    pub setting: StoredSetting,
+    /// Why the last save did not write it.
+    pub failure: Option<StoreFailure>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StoreFailure {
+    /// The mouse was asleep, switched off or out of reach.
+    NotOnline,
+    /// The mouse does not take this value, or not over this connection.
+    Refused,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -219,6 +244,10 @@ pub struct MouseState {
     pub battery_percent: Option<u8>,
     pub is_charging: bool,
     pub side_plate: Option<SidePlate>,
+    /// The one in use, which can be another than the stored one.
+    pub dpi: Option<u16>,
+    /// What it keeps itself. Without what it does not tell over this connection.
+    pub stored: Vec<StoredSetting>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -486,6 +515,24 @@ mod tests {
         edits
     }
 
+    fn stored_settings() -> Vec<StoredSetting> {
+        let mode = |mode| StoredSetting::ScrollMode { mode };
+        vec![
+            StoredSetting::DpiStages {
+                active: 1,
+                stages: vec![800, 1600],
+            },
+            StoredSetting::PollingRate { hertz: 1000 },
+            mode(ScrollMode::Tactile),
+            mode(ScrollMode::FreeSpin),
+            mode(ScrollMode::PrecisionTactile),
+            StoredSetting::ScrollAcceleration { enabled: false },
+            StoredSetting::SmartReel { enabled: true },
+            StoredSetting::SleepAfter { seconds: 300 },
+            StoredSetting::LowBattery { percent: 5 },
+        ]
+    }
+
     fn server_messages() -> Vec<ServerMessage> {
         let name = || ProfileName::from("x");
         let macro_name = || MacroName::from("x");
@@ -515,6 +562,10 @@ mod tests {
             Refusal::ControlOfOtherDevice {
                 control: ControlId::Naga(NagaControl::DpiUp),
             },
+            Refusal::BadStoredSetting,
+            Refusal::NoSuchDpiStage,
+            Refusal::MouseNotOnline,
+            Refusal::SettingsWait,
             Refusal::NoDock,
             Refusal::NoSuchMouse { mouse: mouse() },
             Refusal::DockFailed {
@@ -548,7 +599,19 @@ mod tests {
                 battery_percent: Some(87),
                 is_charging: true,
                 side_plate: Some(SidePlate::Twelve),
+                dpi: Some(800),
+                stored: stored_settings(),
             }),
+            waiting: [
+                None,
+                Some(StoreFailure::NotOnline),
+                Some(StoreFailure::Refused),
+            ]
+            .map(|failure| WaitingSetting {
+                setting: StoredSetting::SleepAfter { seconds: 60 },
+                failure,
+            })
+            .to_vec(),
         };
         let state = |settings, presence, dock, problems| {
             ServerMessage::State(Box::new(DaemonState {
@@ -666,6 +729,7 @@ mod tests {
                 device: RemappedDevice::Tartarus,
                 profile: "game".into(),
             },
+            Request::SelectDpiStage { stage: 2 },
             Request::PairMouse,
             Request::UnpairMouse {
                 mouse: "00e8".parse().unwrap(),
@@ -674,6 +738,7 @@ mod tests {
             Request::Discard,
         ];
         requests.extend(edits().into_iter().map(Request::Edit));
+        requests.extend(stored_settings().into_iter().map(Request::SetStored));
         let rendered = [
             render([Greeting::Hello { protocol }]),
             render([

@@ -15,6 +15,7 @@ pub mod lighting;
 pub mod mouse_link;
 pub mod naga;
 pub mod report;
+pub mod stored;
 
 pub use analog::{ANALOG_FRAME_LENGTH, ANALOG_KEY_COUNT, ANALOG_REPORT_ID, AnalogFrame};
 pub use error::ProtocolError;

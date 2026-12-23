@@ -7,9 +7,10 @@ use std::time::{Duration, Instant};
 use evdev::KeyCode;
 
 use tartarust_hid::{ControlNode, HidError, MouseControl};
-use tartarust_ipc::MouseState;
+use tartarust_ipc::{MouseState, Refusal, StoreFailure};
 use tartarust_protocol::mouse_link::{self, Address, Store};
 use tartarust_protocol::naga::{self, SpecialButton};
+use tartarust_protocol::stored::{self, ScrollMode, StoredKind, StoredSetting};
 use tartarust_protocol::{RazerReport, device};
 
 use crate::controls::special_key;
@@ -98,12 +99,95 @@ impl MousePart {
             .ok()
             .map(|answer| device::parse_firmware_version(&answer).to_string());
 
+        if let Ok(answer) = control.command(stored::get_dpi(self.address)) {
+            self.state.dpi = Some(stored::parse_dpi(&answer));
+        }
+        self.state.stored = StoredKind::ALL
+            .into_iter()
+            .filter_map(|kind| self.read_stored(kind, control))
+            .collect();
+
         if !std::mem::replace(&mut self.has_been_online, true) {
             self.look_for_leftovers(control);
         }
         if self.state.is_charging {
             self.light.wait_for_charge();
         }
+    }
+
+    fn read_stored<Node: ControlNode>(
+        &self,
+        kind: StoredKind,
+        control: &mut MouseControl<Node>,
+    ) -> Option<StoredSetting> {
+        kind.parse(&control.command(kind.get(self.address)).ok()?)
+    }
+
+    /// Writes it into the mouse and reads it back.
+    pub fn store<Node: ControlNode>(
+        &mut self,
+        setting: &StoredSetting,
+        control: &mut MouseControl<Node>,
+    ) -> Result<(), StoreFailure> {
+        if !self.is_online {
+            return Err(StoreFailure::NotOnline);
+        }
+        for report in setting.store(self.address) {
+            if let Err(error) = control.command(report) {
+                tracing::warn!(%error, ?setting, "the mouse did not take a setting");
+                return Err(match error.is_rejection() {
+                    true => StoreFailure::Refused,
+                    false => StoreFailure::NotOnline,
+                });
+            }
+        }
+
+        let kind = setting.kind();
+        let stored = self.read_stored(kind, control);
+        self.state.stored.retain(|known| known.kind() != kind);
+        self.state.stored.extend(stored.clone());
+        if let StoredSetting::DpiStages { active, stages } = setting {
+            self.state.dpi = stages.get(usize::from(*active) - 1).copied();
+        }
+        match stored.as_ref() == Some(setting) {
+            true => Ok(()),
+            false => Err(StoreFailure::Refused),
+        }
+    }
+
+    /// Until the mouse sleeps.
+    pub fn select_dpi_stage<Node: ControlNode>(
+        &mut self,
+        stage: u8,
+        control: &mut MouseControl<Node>,
+    ) -> Result<(), Refusal> {
+        if !self.is_online {
+            return Err(Refusal::MouseNotOnline);
+        }
+        let stages = self.state.stored.iter().find_map(|setting| match setting {
+            StoredSetting::DpiStages { stages, .. } => Some(stages.clone()),
+            _ => None,
+        });
+        let stages = stages.unwrap_or_default();
+        if !(1..=stages.len()).contains(&usize::from(stage)) {
+            return Err(Refusal::NoSuchDpiStage);
+        }
+
+        for report in stored::select_dpi_stage(self.address, stage, &stages) {
+            if let Err(error) = control.command(report) {
+                tracing::warn!(%error, stage, "the mouse did not take a DPI stage");
+                return Err(Refusal::MouseNotOnline);
+            }
+        }
+        self.state.dpi = Some(stages[usize::from(stage) - 1]);
+        Ok(())
+    }
+
+    /// The user has pressed the button of the mouse, which has stored the mode.
+    pub fn on_scroll_mode(&mut self, mode: ScrollMode) {
+        let stored = &mut self.state.stored;
+        stored.retain(|known| known.kind() != StoredKind::ScrollMode);
+        stored.push(StoredSetting::ScrollMode { mode });
     }
 
     pub fn read_battery<Node: ControlNode>(&mut self, control: &mut MouseControl<Node>) {

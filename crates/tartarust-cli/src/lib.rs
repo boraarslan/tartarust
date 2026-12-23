@@ -14,7 +14,7 @@ use tartarust_ipc::client::Client;
 use tartarust_ipc::{
     BindAction, Config, ControlId, DaemonState, Edit, Effect, Layer, LiveLightTarget, MacroName,
     MouseProduct, OutputKey, Pairing, Problem, ProfileChange, ProfileName, Refusal, RemappedDevice,
-    Request, Rgb, ServerMessage, Settings, WindowClass,
+    Request, Rgb, ScrollMode, ServerMessage, Settings, StoredSetting, WindowClass,
 };
 
 use crate::service::ServiceCommand;
@@ -68,6 +68,11 @@ enum CliCommand {
         /// The keypad's brightness belongs to the active profile.
         #[arg(long, value_enum, default_value_t)]
         device: LitDevice,
+    },
+    /// The Naga V3 Pro, and what it keeps itself.
+    Mouse {
+        #[command(subcommand)]
+        operation: MouseOperation,
     },
     /// The Mouse Dock Pro and the mice paired to it.
     Dock {
@@ -230,6 +235,61 @@ struct BindPlace {
     profile: Option<ProfileName>,
 }
 
+/// All but `dpi-stage` change what the mouse has stored, for every computer, and wait for
+/// `tartarust profile save`.
+#[derive(Debug, Subcommand)]
+enum MouseOperation {
+    /// Show the mouse, what it has stored, and what waits for the next save.
+    Get,
+    /// Use one of the DPI stages until the mouse sleeps.
+    DpiStage {
+        /// Counted from 1.
+        stage: u8,
+    },
+    /// Set the DPI stages that the DPI buttons go through, up to five.
+    Dpi {
+        #[arg(required = true)]
+        stages: Vec<u16>,
+        /// The one to start with, counted from 1.
+        #[arg(long, default_value_t = 1)]
+        active: u8,
+    },
+    /// 125, 250, 500, 1000, 2000, 4000 or 8000 times per second.
+    PollingRate { hertz: u16 },
+    /// How the wheel turns. The mouse also stores it with every press of its own button.
+    ScrollMode {
+        #[arg(value_enum)]
+        mode: ScrollModeName,
+    },
+    /// Scroll further when the wheel turns fast.
+    ScrollAcceleration {
+        #[arg(value_enum)]
+        state: Switch,
+    },
+    /// Changes to free spin by itself while the wheel turns fast.
+    SmartReel {
+        #[arg(value_enum)]
+        state: Switch,
+    },
+    /// The time without movement until the mouse sleeps, from 60 to 900 seconds.
+    SleepAfter { seconds: u16 },
+    /// The charge below which the mouse counts its battery as low, from 5 to 25 percent.
+    LowBattery { percent: u8 },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum ScrollModeName {
+    Tactile,
+    FreeSpin,
+    PrecisionTactile,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum Switch {
+    On,
+    Off,
+}
+
 #[derive(Debug, Subcommand)]
 enum DockOperation {
     /// Pair the mouse next to the dock. Switch it to 2.4 GHz and hold one of its buttons.
@@ -341,6 +401,7 @@ pub fn main() -> Result<()> {
             set_bind(place, Some(action))
         }
         CliCommand::Unbind { place } => set_bind(place, None),
+        CliCommand::Mouse { operation } => mouse_command(operation),
         CliCommand::Dock { operation } => match operation {
             DockOperation::Pair => pair_mouse(),
             DockOperation::Unpair { mouse } => unpair_mouse(mouse),
@@ -443,6 +504,39 @@ fn print_info() -> Result<()> {
         "problems": problems,
         "key_delays": key_delays,
     }))
+}
+
+fn mouse_command(operation: MouseOperation) -> Result<()> {
+    let mut daemon = Daemon::connect()?;
+    let setting = match operation {
+        MouseOperation::Get => return print_json(&daemon.state()?.naga),
+        MouseOperation::DpiStage { stage } => {
+            let request = Request::SelectDpiStage { stage };
+            return daemon.request(&request).map(drop);
+        }
+        MouseOperation::Dpi { stages, active } => StoredSetting::DpiStages { active, stages },
+        MouseOperation::PollingRate { hertz } => StoredSetting::PollingRate { hertz },
+        MouseOperation::ScrollMode { mode } => StoredSetting::ScrollMode {
+            mode: match mode {
+                ScrollModeName::Tactile => ScrollMode::Tactile,
+                ScrollModeName::FreeSpin => ScrollMode::FreeSpin,
+                ScrollModeName::PrecisionTactile => ScrollMode::PrecisionTactile,
+            },
+        },
+        MouseOperation::ScrollAcceleration { state } => StoredSetting::ScrollAcceleration {
+            enabled: state == Switch::On,
+        },
+        MouseOperation::SmartReel { state } => StoredSetting::SmartReel {
+            enabled: state == Switch::On,
+        },
+        MouseOperation::SleepAfter { seconds } => StoredSetting::SleepAfter { seconds },
+        MouseOperation::LowBattery { percent } => StoredSetting::LowBattery { percent },
+    };
+    daemon.request(&Request::SetStored(setting))?;
+    if !daemon.state()?.naga.waiting.is_empty() {
+        println!("Not in the mouse yet: `tartarust profile save` writes it there.");
+    }
+    Ok(())
 }
 
 /// Follows the state until the dock is done, which takes at most 40 seconds.

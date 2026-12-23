@@ -326,6 +326,7 @@ mod tests {
                 active_profile: "default".into(),
                 presence: NagaPresence::Absent,
                 mouse: None,
+                waiting: Vec::new(),
             },
             dock: None,
             problems: Vec::new(),

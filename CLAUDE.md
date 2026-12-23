@@ -60,7 +60,8 @@ cargo build --bin tartarust-ui && ./scripts/headless-screenshot.sh ./target/debu
   the Tartarus Pro (`1532:0244`) and the Naga V3 Pro (`1532:00e7` cable,
   `1532:00e8` dongle, `1532:00a4` Mouse Dock Pro). Of the mouse and
   the dock, the daemon opens only the keyboard node of the side plate (interface 2), never the pointer,
-  and it writes only live values, never what the device has stored.
+  and it writes only live values. What the mouse has stored is changed by a save of the user and
+  nothing else (`tartarust-protocol/src/stored.rs`).
 - **Tests never type on the desktop.** Press a key of a uinput keyboard only after it was grabbed; the
   helpers in `crates/tartarust-daemon/tests/support/mod.rs` check that.
 - CI (`.github/workflows/ci.yml`) gates on `cargo fmt --all --check`,

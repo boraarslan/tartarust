@@ -16,7 +16,9 @@ use tokio::sync::oneshot;
 
 use tartarust_hid::{ControlNode, HidError, MouseControl, open_notices};
 use tartarust_ipc::config::LiveLight;
-use tartarust_ipc::{DockState, MouseLink, MouseProduct, MouseState, Problem, Refusal};
+use tartarust_ipc::{
+    DockState, MouseLink, MouseProduct, MouseState, Problem, Refusal, StoreFailure, StoredSetting,
+};
 use tartarust_protocol::mouse_link::{
     Address, DOCK_PRODUCT_ID, NAGA_CABLE_PRODUCT_ID, NAGA_DONGLE_PRODUCT_ID, Notice,
 };
@@ -81,12 +83,28 @@ pub enum LinkMessage {
     Resumed,
     Pair(Reply),
     Unpair(MouseProduct, Reply),
+    SelectDpiStage(u8, Reply),
+    /// Only for a save of the user.
+    Store(Vec<StoredSetting>, Reply),
     Notice(Notice),
     KeysGrabbed,
     KeysLost,
     Unplugged,
     /// Gives the buttons back and ends the link.
     Stop,
+}
+
+impl LinkMessage {
+    /// Answers a request that has not reached any link.
+    pub fn refuse(self, refusal: Refusal) {
+        if let LinkMessage::Pair(reply_sender)
+        | LinkMessage::Unpair(_, reply_sender)
+        | LinkMessage::SelectDpiStage(_, reply_sender)
+        | LinkMessage::Store(_, reply_sender) = self
+        {
+            let _ = reply_sender.send(Err(refusal));
+        }
+    }
 }
 
 pub enum LinkEvent {
@@ -402,6 +420,14 @@ impl<Node: ControlNode> Owner<Node> {
                 self.look_for_mouse();
                 self.answer(outcome, reply_sender);
             }
+            LinkMessage::SelectDpiStage(stage, reply_sender) => {
+                let outcome = match &mut self.mouse {
+                    Some(mouse) => mouse.select_dpi_stage(stage, &mut self.control),
+                    None => Err(Refusal::MouseNotOnline),
+                };
+                self.answer(outcome, reply_sender);
+            }
+            LinkMessage::Store(settings, reply_sender) => self.store(settings, reply_sender),
             LinkMessage::Notice(notice) => self.on_notice(notice),
             LinkMessage::KeysGrabbed => {
                 self.are_keys_grabbed = true;
@@ -515,6 +541,16 @@ impl<Node: ControlNode> Owner<Node> {
                     }
                 }
             }
+            Notice::Dpi(dpi) => {
+                if let Some(mouse) = &mut self.mouse {
+                    mouse.state.dpi = Some(dpi);
+                }
+            }
+            Notice::ScrollMode(mode) => {
+                if let Some(mouse) = &mut self.mouse {
+                    mouse.on_scroll_mode(mode);
+                }
+            }
             Notice::MouseFound(product) => {
                 if let Some(dock) = &mut self.dock {
                     dock.on_mouse_found(product, &mut self.control);
@@ -584,6 +620,22 @@ impl<Node: ControlNode> Owner<Node> {
         true
     }
 
+    fn store(&mut self, settings: Vec<StoredSetting>, reply_sender: Reply) {
+        let mut results = Vec::new();
+        for setting in settings {
+            let result = match &mut self.mouse {
+                Some(mouse) => mouse.store(&setting, &mut self.control),
+                None => Err(StoreFailure::NotOnline),
+            };
+            results.push((setting, result));
+        }
+        self.report();
+        let _ = self.engine_sender.send(EngineMessage::Stored {
+            results,
+            reply_sender,
+        });
+    }
+
     /// Tells the engine and the input thread what has changed.
     fn report(&mut self) {
         let dock = self.dock.as_ref().map(|dock| dock.state.clone());
@@ -635,8 +687,10 @@ mod tests {
     use std::io::Write;
     use std::os::unix::net::UnixStream;
     use tartarust_hid::Transport;
-    use tartarust_hid::fake::FakeMouseLink;
-    use tartarust_ipc::{Effect, NagaControl, Pairing, Rgb};
+    use tartarust_hid::fake::{
+        DPI, DPI_STAGES, FakeMouseLink, LOW_BATTERY, SLEEP_AFTER, SMART_REEL,
+    };
+    use tartarust_ipc::{Effect, NagaControl, Pairing, Rgb, ScrollMode};
     use tartarust_protocol::naga::SidePlate;
 
     const SPECTRUM: u8 = 3;
@@ -975,6 +1029,120 @@ mod tests {
         fake.fit_side_plate(3);
         harness.notice(Notice::LinkUp);
         assert_eq!(plates(&harness), [Some(SidePlate::Twelve)]);
+    }
+
+    /// Stores through the link and returns what the engine is told about each setting.
+    fn store(
+        harness: &mut Harness,
+        settings: &[StoredSetting],
+    ) -> Vec<(StoredSetting, Result<(), StoreFailure>)> {
+        let (reply_sender, _reply) = oneshot::channel();
+        harness.send(LinkMessage::Store(settings.to_vec(), reply_sender));
+        let stored = harness.engine.try_iter().find_map(|message| match message {
+            EngineMessage::Stored { results, .. } => Some(results),
+            _ => None,
+        });
+        stored.expect("an answer")
+    }
+
+    #[test]
+    fn a_save_writes_into_the_mouse_and_reads_back() {
+        let fake = FakeMouseLink::new();
+        let mut harness = Harness::new(&fake);
+        harness.send(nothing());
+        let mouse = |harness: &Harness| harness.owner.mouse.as_ref().unwrap().state.clone();
+        let one_stage = StoredSetting::DpiStages {
+            active: 1,
+            stages: vec![800],
+        };
+        assert!(mouse(&harness).stored.contains(&one_stage));
+        assert_eq!(mouse(&harness).stored.len(), 7);
+        assert_eq!(mouse(&harness).dpi, Some(800));
+        assert!(fake.has_stored_settings(), "reading changes nothing");
+
+        let two_stages = StoredSetting::DpiStages {
+            active: 2,
+            stages: vec![800, 1600],
+        };
+        let sleep = StoredSetting::SleepAfter { seconds: 600 };
+        let reel = StoredSetting::SmartReel { enabled: true };
+        fake.refuse_command(SMART_REEL);
+        let settings = [two_stages.clone(), reel.clone(), sleep.clone()];
+        assert_eq!(
+            store(&mut harness, &settings),
+            [
+                (two_stages.clone(), Ok(())),
+                (reel, Err(StoreFailure::Refused)),
+                (sleep, Ok(()))
+            ]
+        );
+        assert_eq!(fake.stored(SLEEP_AFTER), [0x02, 0x58]);
+        assert_eq!(fake.stored(DPI_STAGES)[..2], [2, 2]);
+        assert_eq!(fake.live(DPI)[..2], [0x06, 0x40], "it counts at once");
+        assert_eq!(mouse(&harness).dpi, Some(1600));
+        assert!(mouse(&harness).stored.contains(&two_stages));
+        assert_eq!(mouse(&harness).stored.len(), 7);
+
+        let battery = StoredSetting::LowBattery { percent: 20 };
+        fake.ignore_command(LOW_BATTERY);
+        assert_eq!(
+            store(&mut harness, std::slice::from_ref(&battery)),
+            [(battery, Err(StoreFailure::Refused))],
+            "the mouse has said that it is done"
+        );
+
+        fake.fall_asleep();
+        harness.notice(Notice::LinkDown);
+        let writes = fake.writes().len();
+        assert_eq!(
+            store(&mut harness, std::slice::from_ref(&one_stage)),
+            [(one_stage, Err(StoreFailure::NotOnline))]
+        );
+        assert_eq!(fake.writes().len(), writes);
+    }
+
+    #[test]
+    fn a_selected_dpi_stage_is_not_stored() {
+        let fake = FakeMouseLink::new();
+        let mut harness = Harness::new(&fake);
+        harness.send(nothing());
+        let stages = StoredSetting::DpiStages {
+            active: 1,
+            stages: vec![800, 1600],
+        };
+        store(&mut harness, &[stages]);
+        let stored = fake.stored(DPI_STAGES);
+
+        let select = |harness: &mut Harness, stage| {
+            let (reply_sender, _reply) = oneshot::channel();
+            harness.send(LinkMessage::SelectDpiStage(stage, reply_sender));
+            let answer = harness.engine.try_iter().find_map(|message| match message {
+                EngineMessage::LinkAnswer { outcome, .. } => Some(outcome),
+                _ => None,
+            });
+            answer.expect("an answer")
+        };
+        assert_eq!(select(&mut harness, 2), Ok(()));
+        assert_eq!(fake.live(DPI)[..2], [0x06, 0x40]);
+        assert_eq!(fake.stored(DPI_STAGES), stored);
+        for stage in [0, 3] {
+            assert_eq!(select(&mut harness, stage), Err(Refusal::NoSuchDpiStage));
+        }
+    }
+
+    #[test]
+    fn what_the_user_does_on_the_mouse_is_followed() {
+        let fake = FakeMouseLink::new();
+        let mut harness = Harness::new(&fake);
+        harness.send(nothing());
+        harness.notice(Notice::Dpi(3200));
+        harness.notice(Notice::ScrollMode(ScrollMode::FreeSpin));
+        let state = harness.owner.mouse.as_ref().unwrap().state.clone();
+        assert_eq!(state.dpi, Some(3200));
+        let mode = |mode| StoredSetting::ScrollMode { mode };
+        assert!(state.stored.contains(&mode(ScrollMode::FreeSpin)));
+        assert!(!state.stored.contains(&mode(ScrollMode::Tactile)));
+        assert!(fake.writes().is_empty());
     }
 
     fn naga() -> MouseProduct {

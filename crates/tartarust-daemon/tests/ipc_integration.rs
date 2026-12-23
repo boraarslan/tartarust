@@ -12,14 +12,14 @@ use tartarust_daemon::input;
 use tartarust_daemon::ipc_server::EngineMessage;
 use tartarust_daemon::mouse_link::{LinkParts, MouseLinkThread};
 use tartarust_daemon::state::ConfigFile;
-use tartarust_hid::fake::{Condition, FakeKeypad, FakeMouseLink};
+use tartarust_hid::fake::{Condition, FakeKeypad, FakeMouseLink, SLEEP_AFTER};
 use tartarust_hid::{MouseControl, Transport};
 use tartarust_ipc::client::Client;
 use tartarust_ipc::config::Config;
 use tartarust_ipc::{
     BindAction, ControlId, Edit, Effect, GreetingReply, Layer, LiveLightTarget, MAX_LINE_BYTES,
-    MouseLink, PROTOCOL_VERSION, Pairing, ProfileChange, Refusal, RemappedDevice, Request,
-    ServerMessage, Settings,
+    MouseLink, NagaPresence, PROTOCOL_VERSION, Pairing, ProfileChange, Refusal, RemappedDevice,
+    Request, ServerMessage, Settings, StoreFailure, StoredSetting,
 };
 use tartarust_protocol::{device, lighting};
 
@@ -335,4 +335,53 @@ fn a_client_sets_the_light_of_the_dock_and_takes_it_back() {
         Err(Refusal::NoSuchMouse { mouse })
     );
     drop((notices, link));
+}
+
+/// Save writes the config file even then.
+#[test]
+fn a_save_for_a_sleeping_mouse_waits_for_the_next_one() {
+    let daemon = start("sleeping-mouse");
+    let socket = &daemon.socket;
+    let fake = FakeMouseLink::new();
+    let (mut notices, reader) = UnixStream::pair().unwrap();
+    let parts = LinkParts {
+        control: MouseControl::over(Transport::over(fake.clone())),
+        notices: reader,
+        keys: None,
+        grab: input::grab,
+    };
+    let _link = MouseLinkThread::spawn(MouseLink::Dock, parts, daemon.engine_sender.clone());
+    let is_online = || matches!(state(socket).naga.presence, NagaPresence::Online { .. });
+    wait_until("the mouse", is_online);
+    let send = |request: &Request| ask(socket, request).map(drop);
+
+    send(&Request::SelectDpiStage { stage: 1 }).unwrap();
+    assert!(!state(socket).unsaved, "that is not a setting");
+
+    let sleep = StoredSetting::SleepAfter { seconds: 600 };
+    send(&Request::SetStored(sleep.clone())).unwrap();
+    send(&set_brightness(7)).unwrap();
+    assert!(
+        fake.has_stored_settings(),
+        "nothing is written before a save"
+    );
+
+    fake.fall_asleep();
+    notices.write_all(&[5, 9, 2, 1]).unwrap();
+    wait_until("sleep", || !is_online());
+    assert_eq!(send(&Request::Save), Err(Refusal::SettingsWait));
+    let (_, saved) = ConfigFile::open(daemon.config_path());
+    let lighting = &saved.unwrap().tartarus.profiles["default"].lighting;
+    assert_eq!(lighting.brightness, 7);
+    let waiting = state(socket).naga.waiting;
+    assert_eq!(waiting[0].setting, sleep);
+    assert_eq!(waiting[0].failure, Some(StoreFailure::NotOnline));
+
+    fake.wake();
+    notices.write_all(&[5, 9, 3, 1]).unwrap();
+    wait_until("the wake", is_online);
+    assert!(fake.has_stored_settings(), "a wake is no save");
+    send(&Request::Save).unwrap();
+    assert_eq!(fake.stored(SLEEP_AFTER), [0x02, 0x58]);
+    assert!(!state(socket).unsaved);
 }

@@ -29,7 +29,8 @@ socket.
   its light, and see battery and side plate, over cable, dongle or Mouse Dock Pro.
   Pointer, wheel and the main buttons stay with the desktop. CLI and config only so far.
 - **Mouse Dock Pro** — its light, and pairing a mouse to it.
-  The driver changes what the mouse and the dock do now, never what they have stored.
+  The driver changes what the mouse and the dock do now, not what they have stored.
+  DPI stages, polling rate and the like are stored in the mouse, and only by a save.
 - **Analog actuation** — per-key actuation points / dual-step, working out of
   the box: the byte→key map is a device-family constant and ships built into
   the daemon (see [`docs/research/03-analog-actuation.md`](docs/research/03-analog-actuation.md)).
@@ -156,6 +157,9 @@ tartarust unbind dpi-up                        # it changes the DPI again
 tartarust profile create Work --device mouse
 tartarust profile link Work firefox --device mouse
 tartarust lighting set static --color 0000ff --device mouse
+tartarust mouse get                            # battery, side plate, what it has stored
+tartarust mouse dpi 800 1600 --active 1        # waits for `profile save`, which writes it
+                                               # into the mouse; see `mouse --help` for more
 
 # The Mouse Dock Pro: its light, and the mice paired to it
 tartarust lighting set static --color 00ff00 --device dock

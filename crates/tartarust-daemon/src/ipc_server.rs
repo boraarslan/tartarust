@@ -16,7 +16,7 @@ use tartarust_ipc::config::Config;
 use tartarust_ipc::{
     BUILD_VERSION, DaemonState, Edit, FocusState, Greeting, GreetingReply, KeyDelays,
     MAX_LINE_BYTES, MouseLink, MouseProduct, PROTOCOL_VERSION, Problem, ProfileName, Refusal,
-    RemappedDevice, Request, ServerMessage,
+    RemappedDevice, Request, ServerMessage, StoreFailure, StoredSetting,
 };
 use tartarust_protocol::ANALOG_KEY_COUNT;
 
@@ -58,6 +58,13 @@ pub enum EngineMessage {
     /// The system is back from sleep, and every key of the link counts as released.
     Resumed(LinkKind),
     Focus(FocusState),
+    SetStored(StoredSetting, Reply),
+    SelectDpiStage(u8, Reply),
+    /// What a save has written into the mouse, and what not.
+    Stored {
+        results: Vec<(StoredSetting, Result<(), StoreFailure>)>,
+        reply_sender: Reply,
+    },
     PairMouse(Reply),
     UnpairMouse(MouseProduct, Reply),
     MouseLink(MouseLink, LinkEvent),
@@ -289,6 +296,14 @@ impl Connection {
             Request::SelectProfile { device, profile } => {
                 let message = |reply| EngineMessage::SelectProfile(device, profile, reply);
                 return Ok(self.ask_engine(message).await);
+            }
+            Request::SetStored(setting) => {
+                let to_message = |reply_sender| EngineMessage::SetStored(setting, reply_sender);
+                return Ok(self.ask_engine(to_message).await);
+            }
+            Request::SelectDpiStage { stage } => {
+                let to_message = |reply_sender| EngineMessage::SelectDpiStage(stage, reply_sender);
+                return Ok(self.ask_engine(to_message).await);
             }
             Request::PairMouse => return Ok(self.ask_engine(EngineMessage::PairMouse).await),
             Request::UnpairMouse { mouse } => {

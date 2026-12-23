@@ -8,7 +8,8 @@ use tartarust_ipc::model::{BindAction, Profile};
 use tartarust_ipc::names::ProfileName;
 use tartarust_ipc::{
     DaemonState, DockState, Edit, FocusState, KeypadPresence, KeypadState, MouseLink, MouseState,
-    NagaPresence, NagaState, Problem, ProfileChange, Refusal, RemappedDevice,
+    NagaPresence, NagaState, Problem, ProfileChange, Refusal, RemappedDevice, StoreFailure,
+    StoredSetting, WaitingSetting,
 };
 use tartarust_protocol::control::{ControlId, GridKey};
 use tartarust_protocol::naga::SpecialButton;
@@ -82,6 +83,8 @@ pub struct Engine {
     /// The links through which the mouse is known, awake or not.
     mice: BTreeMap<MouseLink, MouseReport>,
     last_mouse: Option<MouseState>,
+    /// For the next save.
+    waiting: Vec<WaitingSetting>,
     problems: Vec<Problem>,
     pub key_delays: KeyDelayHistogram,
 }
@@ -98,6 +101,7 @@ impl Engine {
             dock: None,
             mice: BTreeMap::new(),
             last_mouse: None,
+            waiting: Vec::new(),
             problems: Vec::new(),
             key_delays: KeyDelayHistogram::default(),
         }
@@ -170,10 +174,59 @@ impl Engine {
         });
     }
 
+    pub fn online_link(&self) -> Option<MouseLink> {
+        let mut mice = self.mice.iter();
+        let (link, _) = mice.find(|(_, report)| report.is_online)?;
+        Some(*link)
+    }
+
+    /// Nothing is written into the mouse before the user saves.
+    pub fn set_stored(&mut self, setting: StoredSetting) -> Result<(), Refusal> {
+        self.settings.check()?;
+        if !setting.is_valid() {
+            return Err(Refusal::BadStoredSetting);
+        }
+        self.waiting
+            .retain(|waiting| waiting.setting.kind() != setting.kind());
+        let known = self.last_mouse.as_ref().map(|mouse| &mouse.stored);
+        if !known.is_some_and(|known| known.contains(&setting)) {
+            self.waiting.push(WaitingSetting {
+                setting,
+                failure: None,
+            });
+        }
+        Ok(())
+    }
+
+    pub fn waiting_settings(&self) -> Vec<StoredSetting> {
+        let waiting = self.waiting.iter();
+        waiting.map(|waiting| waiting.setting.clone()).collect()
+    }
+
+    /// What was written waits no longer, unless the user has changed it again in the meantime.
+    pub fn on_stored(
+        &mut self,
+        results: Vec<(StoredSetting, Result<(), StoreFailure>)>,
+    ) -> Result<(), Refusal> {
+        let mut outcome = Ok(());
+        for (setting, result) in results {
+            match result {
+                Ok(()) => self.waiting.retain(|waiting| waiting.setting != setting),
+                Err(failure) => {
+                    outcome = Err(Refusal::SettingsWait);
+                    let mut waiting = self.waiting.iter_mut();
+                    if let Some(waiting) = waiting.find(|waiting| waiting.setting == setting) {
+                        waiting.failure = Some(failure);
+                    }
+                }
+            }
+        }
+        outcome
+    }
+
     fn naga_state(&self) -> NagaState {
-        let mut online = self.mice.iter().filter(|(_, report)| report.is_online);
-        let presence = match (online.next(), self.mice.is_empty()) {
-            (Some((link, _)), _) => NagaPresence::Online { link: *link },
+        let presence = match (self.online_link(), self.mice.is_empty()) {
+            (Some(link), _) => NagaPresence::Online { link },
             (None, false) => NagaPresence::Asleep,
             (None, true) => NagaPresence::Absent,
         };
@@ -181,6 +234,7 @@ impl Engine {
             active_profile: self.naga_profile.name.clone(),
             presence,
             mouse: self.last_mouse.clone(),
+            waiting: self.waiting.clone(),
         }
     }
 
@@ -388,6 +442,7 @@ impl Engine {
     /// Back to the last saved config.
     pub fn discard(&mut self) -> Result<Vec<DeviceCommand>, Refusal> {
         let previous = self.settings.discard()?;
+        self.waiting.clear();
         let previous = &previous.tartarus.profiles[&self.keypad_profile.name];
         self.follow_selections(previous);
         // The keypad may still show a discarded colour.
@@ -405,7 +460,7 @@ impl Engine {
 
         DaemonState {
             settings: self.settings.state(),
-            unsaved: self.settings.is_unsaved(),
+            unsaved: self.settings.is_unsaved() || !self.waiting.is_empty(),
             active_profile: self.keypad_profile.name.clone(),
             focus: self.keypad_profile.selection.focus().clone(),
             keypad: KeypadState {
@@ -822,6 +877,57 @@ mod tests {
         assert_eq!(naga(&engine), (NagaPresence::Asleep, Some(81)));
         engine.on_mouse_link(MouseLink::Dock, LinkEvent::Mouse(None));
         assert_eq!(naga(&engine).0, NagaPresence::Absent);
+    }
+
+    #[test]
+    fn settings_for_the_mouse_wait_until_they_are_written() {
+        let mut engine = single_profile_engine();
+        let sleep = |seconds| StoredSetting::SleepAfter { seconds };
+        let battery = StoredSetting::LowBattery { percent: 10 };
+        let report = MouseReport {
+            is_online: true,
+            state: MouseState {
+                stored: vec![sleep(300)],
+                ..MouseState::default()
+            },
+        };
+        engine.on_mouse_link(MouseLink::Dock, LinkEvent::Mouse(Some(report)));
+
+        assert_eq!(
+            engine.set_stored(sleep(1)),
+            Err(Refusal::BadStoredSetting),
+            "less than a minute"
+        );
+        assert!(!engine.state().unsaved);
+        engine.set_stored(sleep(600)).unwrap();
+        engine.set_stored(sleep(900)).unwrap();
+        assert_eq!(engine.waiting_settings(), [sleep(900)]);
+        assert!(engine.state().unsaved);
+        engine.set_stored(sleep(300)).unwrap();
+        assert!(!engine.state().unsaved, "the mouse has this value already");
+
+        engine.set_stored(sleep(600)).unwrap();
+        engine.set_stored(battery.clone()).unwrap();
+        engine.discard().unwrap();
+        assert!(!engine.state().unsaved);
+
+        engine.set_stored(sleep(600)).unwrap();
+        engine.set_stored(battery.clone()).unwrap();
+        // The user has changed it once more while it was written.
+        engine.set_stored(sleep(900)).unwrap();
+        let results = vec![
+            (sleep(600), Ok(())),
+            (battery.clone(), Err(StoreFailure::Refused)),
+        ];
+        assert_eq!(engine.on_stored(results), Err(Refusal::SettingsWait));
+        let waiting = |setting, failure| WaitingSetting { setting, failure };
+        assert_eq!(
+            engine.state().naga.waiting,
+            [
+                waiting(battery, Some(StoreFailure::Refused)),
+                waiting(sleep(900), None)
+            ]
+        );
     }
 
     /// A move from one link to another while a button is held.

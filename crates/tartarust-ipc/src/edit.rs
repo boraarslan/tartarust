@@ -166,6 +166,12 @@ pub enum Refusal {
     ControlOfOtherDevice {
         control: ControlId,
     },
+    /// The mouse does not know such a value.
+    BadStoredSetting,
+    NoSuchDpiStage,
+    MouseNotOnline,
+    /// The config file is written, but the mouse has not taken all settings. They wait for the next save.
+    SettingsWait,
     NoDock,
     /// The dock does not remember this mouse.
     NoSuchMouse {
@@ -220,6 +226,15 @@ impl fmt::Display for Refusal {
             Refusal::ControlOfOtherDevice { control } => {
                 write!(formatter, "{control} belongs to another device")
             }
+            Refusal::BadStoredSetting => formatter.write_str("the mouse does not know this value"),
+            Refusal::NoSuchDpiStage => formatter.write_str("the mouse has no such DPI stage"),
+            Refusal::MouseNotOnline => {
+                formatter.write_str("the mouse is asleep, switched off or out of reach")
+            }
+            Refusal::SettingsWait => formatter.write_str(
+                "the config is saved, but the mouse has not taken all of its settings; they wait for \
+                 the next save",
+            ),
             Refusal::NoDock => formatter.write_str("no dock is plugged in"),
             Refusal::NoSuchMouse { mouse } => {
                 write!(formatter, "the dock has no mouse {mouse} paired")

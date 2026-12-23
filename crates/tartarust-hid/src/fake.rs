@@ -1,7 +1,7 @@
 //! Devices that exist only in memory. Clones share one device, so a test hands one to
 //! the code under test and keeps another to steer and inspect it.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::Write;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -225,6 +225,10 @@ struct FakeMouseState {
     /// Whether a mouse is linked, and its product.
     slots: [[u8; 3]; 2],
     settings: HashMap<FakeSetting, FakeValues>,
+    /// By class and number of the write command: what counts now and what is stored.
+    memory: HashMap<(u8, u8), [Vec<u8>; 2]>,
+    refused: HashSet<(u8, u8)>,
+    ignored: HashSet<(u8, u8)>,
     writes: Vec<RazerReport>,
     answer: RazerReport,
 }
@@ -249,6 +253,14 @@ const DOCK_ADDRESS: u8 = 0xE0;
 const MOUSE_ADDRESS: u8 = 0x00;
 const ADDRESS_BITS: u8 = 0xE0;
 const READ_BIT: u8 = 0x80;
+pub const DPI: (u8, u8) = (0x04, 0x05);
+pub const DPI_STAGES: (u8, u8) = (0x04, 0x06);
+pub const POLLING_RATE: (u8, u8) = (0x00, 0x40);
+pub const SCROLL_MODE: (u8, u8) = (0x02, 0x30);
+pub const SCROLL_ACCELERATION: (u8, u8) = (0x02, 0x16);
+pub const SMART_REEL: (u8, u8) = (0x02, 0x17);
+pub const SLEEP_AFTER: (u8, u8) = (0x07, 0x03);
+pub const LOW_BATTERY: (u8, u8) = (0x07, 0x01);
 const SPECTRUM: [u8; 10] = [3, 1, 0x28, 1, 9, 9, 9, 9, 9, 9];
 const CHARGE_COLOR: [u8; 10] = [1, 1, 0x28, 1, 0, 0xFF, 0, 0, 0xFF, 0];
 const EMPTY_SLOT: [u8; 3] = [0, 0xFF, 0xFF];
@@ -293,6 +305,20 @@ impl FakeMouseLink {
             side_plate: 3,
             slots: [NAGA_SLOT, EMPTY_SLOT],
             settings,
+            memory: [
+                (DPI, vec![0x03, 0x20, 0x03, 0x20, 0, 0]),
+                (DPI_STAGES, vec![1, 1, 0, 0x03, 0x20, 0x03, 0x20, 0, 0]),
+                (POLLING_RATE, vec![8]),
+                (SCROLL_MODE, vec![0]),
+                (SCROLL_ACCELERATION, vec![0]),
+                (SMART_REEL, vec![0]),
+                (SLEEP_AFTER, vec![0x01, 0x2C]),
+                (LOW_BATTERY, vec![0x0D]),
+            ]
+            .map(|(command, value)| (command, [value.clone(), value]))
+            .into(),
+            refused: HashSet::new(),
+            ignored: HashSet::new(),
             writes: Vec::new(),
             answer: RazerReport::new(),
         })))
@@ -335,6 +361,9 @@ impl FakeMouseLink {
         state.is_mouse_asleep = false;
         state.slots[0] = NAGA_SLOT;
         state.forget_live(|setting| setting.address == MOUSE_ADDRESS);
+        for [live, stored] in state.memory.values_mut() {
+            live.clone_from(stored);
+        }
     }
 
     /// The mouse and the dock show the charge as a colour.
@@ -401,10 +430,33 @@ impl FakeMouseLink {
     pub fn has_stored_settings(&self) -> bool {
         let new = Self::new();
         let (state, new) = (self.state(), new.state());
-        state
-            .settings
+        let has_memory = state
+            .memory
             .iter()
-            .all(|(setting, values)| values.stored == new.settings[setting].stored)
+            .all(|(command, [_, stored])| *stored == new.memory[command][1]);
+        has_memory
+            && state
+                .settings
+                .iter()
+                .all(|(setting, values)| values.stored == new.settings[setting].stored)
+    }
+
+    /// Refuses this one from now on.
+    pub fn refuse_command(&self, command: (u8, u8)) {
+        self.state().refused.insert(command);
+    }
+
+    /// Says that this one is done from now on, but does not do it.
+    pub fn ignore_command(&self, command: (u8, u8)) {
+        self.state().ignored.insert(command);
+    }
+
+    pub fn live(&self, command: (u8, u8)) -> Vec<u8> {
+        self.state().memory[&command][0].clone()
+    }
+
+    pub fn stored(&self, command: (u8, u8)) -> Vec<u8> {
+        self.state().memory[&command][1].clone()
     }
 
     /// Every command that is not a read, oldest first.
@@ -432,7 +484,43 @@ impl FakeMouseState {
         }
     }
 
+    fn use_memory(&mut self, report: &RazerReport, answer: &mut RazerReport) {
+        let command = (report.command_class, report.command_id & !READ_BIT);
+        let is_write = report.command_id & READ_BIT == 0;
+        let has_store = ![SLEEP_AFTER, LOW_BATTERY].contains(&command);
+        let is_stored = !has_store || report.arguments[0] == 1;
+        let start = usize::from(has_store);
+        let value = &report.arguments[start..usize::from(report.data_size)];
+        let [live, stored] = self.memory.get_mut(&command).expect("looked up before");
+        if is_write {
+            // It has no live value of its own for the scroll mode.
+            for (is_meant, place) in [(!is_stored, live), (is_stored, stored)] {
+                if is_meant || !has_store || command == SCROLL_MODE {
+                    *place = value.to_vec();
+                }
+            }
+            return;
+        }
+
+        let mut value = match is_stored {
+            true => stored.clone(),
+            false => live.clone(),
+        };
+        if command == DPI_STAGES {
+            // Written from 0, but read from 1.
+            let count = usize::from(value[1]);
+            for stage in value[2..].chunks_mut(7).take(count) {
+                stage[0] += 1;
+            }
+        }
+        answer.arguments[start..start + value.len()].copy_from_slice(&value);
+    }
+
     fn execute(&mut self, report: &RazerReport, answer: &mut RazerReport) {
+        let command = (report.command_class, report.command_id & !READ_BIT);
+        if self.memory.contains_key(&command) {
+            return self.use_memory(report, answer);
+        }
         let arguments = &report.arguments;
         let is_write = report.command_id & READ_BIT == 0;
         match (report.command_class, report.command_id) {
@@ -503,10 +591,13 @@ impl ControlNode for FakeMouseLink {
                 (report.command_class, report.command_id),
                 (0x00, 0x41..=0x46)
             );
-        let status = if state.is_refusing {
+        let command = (report.command_class, report.command_id);
+        let status = if state.is_refusing || state.refused.contains(&command) {
             Status::NotSupported
         } else if is_for_mouse && state.is_mouse_asleep {
             Status::Timeout
+        } else if state.ignored.contains(&command) {
+            Status::Successful
         } else {
             state.execute(report, &mut answer);
             Status::Successful
