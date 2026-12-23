@@ -1,7 +1,7 @@
-//! A keypad that exists only in memory. Clones share one device, so a test hands one to
+//! Devices that exist only in memory. Clones share one device, so a test hands one to
 //! the code under test and keeps another to steer and inspect it.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::Write;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -210,43 +210,103 @@ impl ControlNode for FakeKeypad {
     }
 }
 
-/// A dock that exists only in memory, with a stored and a live light and two slots.
+/// A dock and a mouse that exist only in memory. A mouse on its cable or dongle is the same without the
+/// commands for the dock.
 #[derive(Clone)]
-pub struct FakeDock(Arc<Mutex<FakeDockState>>);
+pub struct FakeMouseLink(Arc<Mutex<FakeMouseState>>);
 
-struct FakeDockState {
+struct FakeMouseState {
     is_gone: bool,
     is_refusing: bool,
+    is_mouse_asleep: bool,
     is_charging: bool,
-    /// The arguments behind the zone.
-    stored_effect: [u8; 10],
-    live_effect: [u8; 10],
-    stored_brightness: u8,
-    live_brightness: u8,
+    lost_answers: u32,
+    side_plate: u8,
     /// Whether a mouse is linked, and its product.
     slots: [[u8; 3]; 2],
+    settings: HashMap<FakeSetting, FakeValues>,
     writes: Vec<RazerReport>,
     answer: RazerReport,
 }
 
-impl FakeDock {
-    const STORED_EFFECT: [u8; 10] = [3, 1, 0x28, 1, 9, 9, 9, 9, 9, 9];
-    const CHARGE_EFFECT: [u8; 10] = [1, 1, 0x28, 1, 0, 0xFF, 0, 0, 0xFF, 0];
-    const EMPTY_SLOT: [u8; 3] = [0, 0xFF, 0xFF];
+/// A light zone or a button of one of the devices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct FakeSetting {
+    address: u8,
+    class: u8,
+    id: u8,
+    part: u8,
+}
 
+/// The arguments behind the part.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FakeValues {
+    live: [u8; 10],
+    stored: [u8; 10],
+}
+
+const DOCK_ADDRESS: u8 = 0xE0;
+const MOUSE_ADDRESS: u8 = 0x00;
+const ADDRESS_BITS: u8 = 0xE0;
+const READ_BIT: u8 = 0x80;
+const SPECTRUM: [u8; 10] = [3, 1, 0x28, 1, 9, 9, 9, 9, 9, 9];
+const CHARGE_COLOR: [u8; 10] = [1, 1, 0x28, 1, 0, 0xFF, 0, 0, 0xFF, 0];
+const EMPTY_SLOT: [u8; 3] = [0, 0xFF, 0xFF];
+const NAGA_SLOT: [u8; 3] = [1, 0x00, 0xE8];
+
+impl FakeMouseLink {
+    /// The mouse is paired and awake, and shows no light, as the user has stored it.
     pub fn new() -> Self {
-        FakeDock(Arc::new(Mutex::new(FakeDockState {
+        let mut settings = HashMap::new();
+        let mut insert = |address, class, id, part, stored| {
+            let setting = FakeSetting {
+                address,
+                class,
+                id,
+                part,
+            };
+            let live = stored;
+            settings.insert(setting, FakeValues { live, stored });
+        };
+        for (address, zone, brightness) in [
+            (DOCK_ADDRESS, 0x0F, 0xFF),
+            (MOUSE_ADDRESS, 0x01, 0),
+            (MOUSE_ADDRESS, 0x04, 0),
+            (MOUSE_ADDRESS, 0x05, 0),
+        ] {
+            insert(address, 0x0F, 0x02, zone, SPECTRUM);
+            let mut level = [0; 10];
+            level[0] = brightness;
+            insert(address, 0x0F, 0x04, zone, level);
+        }
+        for button in [0x0B, 0x0C, 0x6A, 0x80, 0x39, 0x0E, 0x34, 0x35] {
+            let function = [1, 6, 1, button, 0, 0, 0, 0, 0, 0];
+            insert(MOUSE_ADDRESS, 0x02, 0x0C, button, function);
+        }
+
+        FakeMouseLink(Arc::new(Mutex::new(FakeMouseState {
             is_gone: false,
             is_refusing: false,
+            is_mouse_asleep: false,
             is_charging: false,
-            stored_effect: Self::STORED_EFFECT,
-            live_effect: Self::STORED_EFFECT,
-            stored_brightness: 0xFF,
-            live_brightness: 0xFF,
-            slots: [Self::EMPTY_SLOT; 2],
+            lost_answers: 0,
+            side_plate: 3,
+            slots: [NAGA_SLOT, EMPTY_SLOT],
+            settings,
             writes: Vec::new(),
             answer: RazerReport::new(),
         })))
+    }
+
+    /// A dock that no mouse is paired to.
+    pub fn without_mouse() -> Self {
+        let link = Self::new();
+        {
+            let mut state = link.state();
+            state.slots = [EMPTY_SLOT; 2];
+            state.is_mouse_asleep = true;
+        }
+        link
     }
 
     pub fn unplug(&self) {
@@ -258,31 +318,93 @@ impl FakeDock {
         self.state().is_refusing = true;
     }
 
-    /// Puts a linked mouse on the dock, which then shows its charge as a colour.
+    /// The next commands have no effect and get no answer.
+    pub fn lose_answers(&self, count: u32) {
+        self.state().lost_answers = count;
+    }
+
+    pub fn fall_asleep(&self) {
+        let mut state = self.state();
+        state.is_mouse_asleep = true;
+        state.slots[0][0] = 0;
+    }
+
+    /// The live settings of the mouse are gone then.
+    pub fn wake(&self) {
+        let mut state = self.state();
+        state.is_mouse_asleep = false;
+        state.slots[0] = NAGA_SLOT;
+        state.forget_live(|setting| setting.address == MOUSE_ADDRESS);
+    }
+
+    /// The mouse and the dock show the charge as a colour.
     pub fn charge(&self) {
         let mut state = self.state();
         state.is_charging = true;
-        state.slots[0] = [1, 0x00, 0xE8];
-        state.live_effect = Self::CHARGE_EFFECT;
+        for (setting, values) in &mut state.settings {
+            if (setting.class, setting.id) == (0x0F, 0x02) {
+                values.live = CHARGE_COLOR;
+            }
+        }
     }
 
-    /// Takes it off again, which brings the stored light back.
     pub fn end_charging(&self) {
         let mut state = self.state();
         state.is_charging = false;
-        state.live_effect = state.stored_effect;
-        state.live_brightness = state.stored_brightness;
+        state.forget_live(|setting| setting.class == 0x0F);
+    }
+
+    /// `plate` is the number by which the mouse tells it.
+    pub fn fit_side_plate(&self, plate: u8) {
+        self.state().side_plate = plate;
     }
 
     /// The number of the effect that shows, and the brightness.
-    pub fn light(&self) -> (u8, u8) {
-        let state = self.state();
-        (state.live_effect[0], state.live_brightness)
+    pub fn dock_light(&self) -> (u8, u8) {
+        self.light(DOCK_ADDRESS, 0x0F)
     }
 
-    pub fn has_stored_light(&self) -> bool {
+    /// That of the logo.
+    pub fn mouse_light(&self) -> (u8, u8) {
+        self.light(MOUSE_ADDRESS, 0x04)
+    }
+
+    fn light(&self, address: u8, part: u8) -> (u8, u8) {
         let state = self.state();
-        state.stored_effect == Self::STORED_EFFECT && state.stored_brightness == 0xFF
+        let live = |id| {
+            let setting = FakeSetting {
+                address,
+                class: 0x0F,
+                id,
+                part,
+            };
+            state.settings[&setting].live[0]
+        };
+        (live(0x02), live(0x04))
+    }
+
+    /// The numbers of the buttons that do not do what the mouse has stored.
+    pub fn changed_buttons(&self) -> Vec<u8> {
+        let state = self.state();
+        let mut buttons: Vec<u8> = state
+            .settings
+            .iter()
+            .filter(|(setting, values)| {
+                setting.class == 0x02 && values.live[1..] != values.stored[1..]
+            })
+            .map(|(setting, _)| setting.part)
+            .collect();
+        buttons.sort();
+        buttons
+    }
+
+    pub fn has_stored_settings(&self) -> bool {
+        let new = Self::new();
+        let (state, new) = (self.state(), new.state());
+        state
+            .settings
+            .iter()
+            .all(|(setting, values)| values.stored == new.settings[setting].stored)
     }
 
     /// Every command that is not a read, oldest first.
@@ -290,18 +412,74 @@ impl FakeDock {
         self.state().writes.clone()
     }
 
-    fn state(&self) -> MutexGuard<'_, FakeDockState> {
+    fn state(&self) -> MutexGuard<'_, FakeMouseState> {
         self.0.lock().expect("another test thread panicked")
     }
 }
 
-impl Default for FakeDock {
+impl Default for FakeMouseLink {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl ControlNode for FakeDock {
+impl FakeMouseState {
+    fn forget_live(&mut self, is_lost: impl Fn(&FakeSetting) -> bool) {
+        for (setting, values) in &mut self.settings {
+            if is_lost(setting) {
+                values.live = values.stored;
+            }
+        }
+    }
+
+    fn execute(&mut self, report: &RazerReport, answer: &mut RazerReport) {
+        let arguments = &report.arguments;
+        let is_write = report.command_id & READ_BIT == 0;
+        match (report.command_class, report.command_id) {
+            (0x00, 0x87) => answer.arguments[..2].copy_from_slice(&[2, 2]),
+            (0x00, 0xB9) => answer.arguments[0] = self.side_plate,
+            (0x00, 0xBF) => {
+                answer.arguments[0] = 2;
+                answer.arguments[1..7].copy_from_slice(self.slots.as_flattened());
+            }
+            (0x00, 0x41) => self.slots[0] = [0, arguments[1], arguments[2]],
+            (0x00, 0x42) => {
+                let mouse = [arguments[0], arguments[1]];
+                for slot in &mut self.slots {
+                    if slot[1..] == mouse {
+                        *slot = EMPTY_SLOT;
+                    }
+                }
+            }
+            (0x07, 0x80) => answer.arguments[1] = 0xFF,
+            (0x07, 0x84) => answer.arguments[1] = self.is_charging.into(),
+            (class @ (0x0F | 0x02), id) => {
+                let (store, part) = (arguments[0], arguments[1]);
+                let value: [u8; 10] = arguments[2..12].try_into().expect("ten bytes");
+                for (setting, values) in &mut self.settings {
+                    // A write to the zone 0 is for all zones.
+                    let is_meant = setting.address == report.transaction_id & ADDRESS_BITS
+                        && (setting.class, setting.id) == (class, id & !READ_BIT)
+                        && (setting.part == part || (is_write && class == 0x0F && part == 0));
+                    let value_in_store = match store {
+                        0 => &mut values.live,
+                        _ => &mut values.stored,
+                    };
+                    match (is_meant, is_write) {
+                        (true, true) => *value_in_store = value,
+                        (true, false) => {
+                            answer.arguments[2..12].copy_from_slice(value_in_store);
+                        }
+                        (false, _) => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl ControlNode for FakeMouseLink {
     fn set_feature(&self, report: &RazerReport) -> Result<(), HidError> {
         let mut state = self.state();
         if state.is_gone {
@@ -310,62 +488,30 @@ impl ControlNode for FakeDock {
                 source: Errno::ENODEV,
             });
         }
-
-        let mut answer = report.clone();
-        answer.status = match state.is_refusing {
-            true => Status::NotSupported,
-            false => Status::Successful,
-        } as u8;
-        let arguments = &report.arguments;
-        let is_stored = arguments[0] == 1;
-        let is_write = report.command_id & 0x80 == 0;
-        if is_write {
+        if state.lost_answers > 0 {
+            state.lost_answers -= 1;
+            return Ok(());
+        }
+        if report.command_id & READ_BIT == 0 {
             state.writes.push(report.clone());
         }
 
-        match (report.command_class, report.command_id) {
-            _ if state.is_refusing => {}
-            (0x00, 0x87) => answer.arguments[..2].copy_from_slice(&[2, 2]),
-            (0x00, 0xBF) => {
-                answer.arguments[0] = 2;
-                answer.arguments[1..7].copy_from_slice(state.slots.as_flattened());
-            }
-            (0x00, 0x41) => state.slots[0] = [0, arguments[1], arguments[2]],
-            (0x00, 0x42) => {
-                let mouse = [arguments[0], arguments[1]];
-                for slot in &mut state.slots {
-                    if slot[1..] == mouse {
-                        *slot = Self::EMPTY_SLOT;
-                    }
-                }
-            }
-            (0x0F, 0x02) => {
-                let effect = arguments[2..12].try_into().expect("ten bytes");
-                match is_stored {
-                    true => state.stored_effect = effect,
-                    false => state.live_effect = effect,
-                }
-            }
-            (0x0F, 0x04) => match is_stored {
-                true => state.stored_brightness = arguments[2],
-                false => state.live_brightness = arguments[2],
-            },
-            (0x0F, 0x82) => {
-                let effect = match is_stored {
-                    true => state.stored_effect,
-                    false => state.live_effect,
-                };
-                answer.arguments[2..12].copy_from_slice(&effect);
-            }
-            (0x0F, 0x84) => {
-                answer.arguments[2] = match is_stored {
-                    true => state.stored_brightness,
-                    false => state.live_brightness,
-                };
-            }
-            (0x07, 0x84) => answer.arguments[1] = state.is_charging.into(),
-            _ => {}
-        }
+        let mut answer = report.clone();
+        // The dock itself handles the pairing.
+        let is_for_mouse = report.transaction_id & ADDRESS_BITS != DOCK_ADDRESS
+            && !matches!(
+                (report.command_class, report.command_id),
+                (0x00, 0x41..=0x46)
+            );
+        let status = if state.is_refusing {
+            Status::NotSupported
+        } else if is_for_mouse && state.is_mouse_asleep {
+            Status::Timeout
+        } else {
+            state.execute(report, &mut answer);
+            Status::Successful
+        };
+        answer.status = status as u8;
         state.answer = answer;
         Ok(())
     }

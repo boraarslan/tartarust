@@ -73,6 +73,24 @@ key-02 = { type = "key", keys = ["KEY_LEFTCTRL"] }
 key-03 = { type = "key", keys = ["KEY_R"] }
 key-06 = { type = "switch_profile", name = "default" }
 
+# The Naga V3 Pro has profiles of its own, with the same binds and links as the keypad. Its controls are
+# plate12-01 to plate12-12, plate6-01 to plate6-06, dpi-up, dpi-down, scroll-mode, ai-prompt,
+# ring-finger, profile-button, tilt-left and tilt-right. One without a bind does what it does by itself.
+# One that has only a hypershift bind does nothing without Hypershift.
+[naga]
+default_profile = "default"
+
+[naga.profiles.default.base]
+plate12-01 = { type = "key", keys = ["KEY_F5"] }
+ring-finger = { type = "hypershift" }
+
+[naga.profiles.default.hypershift]
+plate12-01 = { type = "key", keys = ["KEY_LEFTSHIFT", "KEY_F5"] }
+
+# What is not given here stays as the mouse has it stored.
+[naga.profiles.default.lighting]
+effect = { effect = "static", color = { r = 0, g = 0, b = 255 } }
+
 # The light of the Mouse Dock Pro: static, breathing, spectrum, wave or none. What is not given here
 # stays as the dock has it stored.
 [dock]

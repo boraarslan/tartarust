@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::io;
 use std::sync::Arc;
@@ -9,13 +10,14 @@ use evdev::InputEvent;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::{oneshot, watch};
 
-use tartarust_ipc::{DaemonState, Problem, Refusal};
+use tartarust_ipc::{DaemonState, MouseLink, Problem, Refusal};
 
+use crate::controls::LinkKind;
 use crate::device::DeviceCommand;
-use crate::dock::{DockEvent, DockMessage};
 use crate::engine::{Command, Engine};
 use crate::ipc_server::{EngineMessage, Reply};
 use crate::key_machine::Frame;
+use crate::mouse_link::{LinkEvent, LinkMessage, Wishes};
 use crate::services::ServiceRequest;
 
 /// Writes to the virtual keyboard.
@@ -29,8 +31,10 @@ pub struct EngineOutputs {
     pub write_frame: Option<WriteFrame>,
     /// `None` while no keypad is attached.
     pub device: Option<Sender<DeviceCommand>>,
-    /// `None` while no dock is plugged in.
-    pub dock: Option<Sender<DockMessage>>,
+    /// What the mouse can be reached through, and the dock.
+    pub mouse_links: HashMap<MouseLink, Sender<LinkMessage>>,
+    /// What the links were told last.
+    pub wishes: Wishes,
     pub services: UnboundedSender<ServiceRequest>,
     /// The newest state. Slow readers skip older ones.
     pub state: watch::Sender<Arc<DaemonState>>,
@@ -60,7 +64,7 @@ pub fn spawn_engine(
                 // On every pass, so that a flood of messages cannot hold up a macro.
                 let due = engine.run_due(now);
                 outputs.write_frames(due.frames);
-                outputs.run_commands(&engine, due.commands);
+                outputs.run_commands(&engine, due.commands, due.has_new_state);
 
                 let message = match received {
                     Ok(message) => message,
@@ -74,7 +78,7 @@ pub fn spawn_engine(
                             outputs.write_frames(outcome.frames);
                             engine.key_delays.record(read_at.elapsed());
                         }
-                        outputs.run_commands(&engine, outcome.commands);
+                        outputs.run_commands(&engine, outcome.commands, outcome.has_new_state);
                         continue;
                     }
                     EngineMessage::GetKeyDelays(reply_sender) => {
@@ -129,35 +133,38 @@ pub fn spawn_engine(
                         outputs.device = None;
                         outputs.write_frames([engine.detach()]);
                     }
-                    EngineMessage::Resumed => {
+                    EngineMessage::Resumed(LinkKind::Keypad) => {
                         // The keypad may have lost it with the power.
                         outputs.send_to_device([engine.active_lighting_command()]);
-                        if let Some(dock) = &outputs.dock {
-                            let _ = dock.send(DockMessage::Resumed);
+                    }
+                    EngineMessage::Resumed(LinkKind::Mouse(link)) => {
+                        if let Some(messages) = outputs.mouse_links.get(&link) {
+                            let _ = messages.send(LinkMessage::Resumed);
                         }
                     }
                     EngineMessage::Focus(focus) => {
                         outputs.send_to_device(engine.on_focus(focus));
                     }
                     EngineMessage::PairMouse(reply_sender) => {
-                        outputs.ask_dock(DockMessage::Pair(reply_sender));
+                        outputs.ask_dock(LinkMessage::Pair(reply_sender));
                     }
                     EngineMessage::UnpairMouse(mouse, reply_sender) => {
-                        outputs.ask_dock(DockMessage::Unpair(mouse, reply_sender));
+                        outputs.ask_dock(LinkMessage::Unpair(mouse, reply_sender));
                     }
-                    EngineMessage::Dock(event) => {
+                    EngineMessage::MouseLink(link, event) => {
                         match &event {
-                            DockEvent::Attached { messages, .. } => {
-                                let light = engine.settings.live().dock.clone();
-                                let _ = messages.send(DockMessage::Start(light));
-                                outputs.dock = Some(messages.clone());
+                            LinkEvent::Attached(messages) => {
+                                let _ = messages.send(LinkMessage::Wishes(engine.wishes()));
+                                outputs.mouse_links.insert(link, messages.clone());
                             }
-                            DockEvent::Detached => outputs.dock = None,
-                            DockEvent::Slots(_) | DockEvent::Pairing(_) => {}
+                            LinkEvent::Detached => {
+                                outputs.mouse_links.remove(&link);
+                            }
+                            LinkEvent::Dock(_) | LinkEvent::Mouse(_) => {}
                         }
-                        engine.on_dock(event);
+                        outputs.write_frames([engine.on_mouse_link(link, event)]);
                     }
-                    EngineMessage::DockAnswer {
+                    EngineMessage::LinkAnswer {
                         outcome,
                         reply_sender,
                     } => {
@@ -200,12 +207,12 @@ impl EngineOutputs {
         }
     }
 
-    fn ask_dock(&self, message: DockMessage) {
-        let unsent = match &self.dock {
+    fn ask_dock(&self, message: LinkMessage) {
+        let unsent = match self.mouse_links.get(&MouseLink::Dock) {
             Some(dock) => dock.send(message).err().map(|error| error.0),
             None => Some(message),
         };
-        if let Some(DockMessage::Pair(reply_sender) | DockMessage::Unpair(_, reply_sender)) = unsent
+        if let Some(LinkMessage::Pair(reply_sender) | LinkMessage::Unpair(_, reply_sender)) = unsent
         {
             let _ = reply_sender.send(Err(Refusal::NoDock));
         }
@@ -213,20 +220,26 @@ impl EngineOutputs {
 
     /// Publishes before it replies, so that the client never hears of the change too late.
     fn finish_change(
-        &self,
+        &mut self,
         engine: &Engine,
         outcome: Result<Vec<DeviceCommand>, Refusal>,
         reply_sender: Reply,
     ) {
         let outcome = outcome.map(|commands| self.send_to_device(commands));
-        if let Some(dock) = &self.dock {
-            let _ = dock.send(DockMessage::Light(engine.settings.live().dock.clone()));
-        }
         self.publish(engine);
         let _ = reply_sender.send(outcome);
     }
 
-    fn publish(&self, engine: &Engine) {
+    /// Tells the clients and the mouse links what is new.
+    fn publish(&mut self, engine: &Engine) {
+        let wishes = engine.wishes();
+        if wishes != self.wishes {
+            for messages in self.mouse_links.values() {
+                let _ = messages.send(LinkMessage::Wishes(wishes.clone()));
+            }
+            self.wishes = wishes;
+        }
+
         let state = engine.state();
         self.state.send_if_modified(|published| {
             let is_new = **published != state;
@@ -238,11 +251,10 @@ impl EngineOutputs {
     }
 
     /// A key can switch the profile, which is part of the state.
-    fn run_commands(&self, engine: &Engine, commands: Vec<Command>) {
-        if commands.is_empty() {
-            return;
+    fn run_commands(&mut self, engine: &Engine, commands: Vec<Command>, has_new_state: bool) {
+        if has_new_state {
+            self.publish(engine);
         }
-        self.publish(engine);
         for command in commands {
             match command {
                 Command::DeviceCommand(device_command) => self.send_to_device([device_command]),
@@ -270,7 +282,8 @@ mod tests {
         let outputs = EngineOutputs {
             write_frame: Some(Box::new(|_| panic!("a panic for the test"))),
             device: None,
-            dock: None,
+            mouse_links: HashMap::new(),
+            wishes: Wishes::default(),
             services: tokio::sync::mpsc::unbounded_channel().0,
             state: watch::channel(Arc::new(engine.state())).0,
         };

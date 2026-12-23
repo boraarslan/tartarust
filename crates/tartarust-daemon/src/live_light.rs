@@ -1,0 +1,109 @@
+//! The light of a device that has stored one itself. The driver shows another one while the user wants
+//! it, and never changes the stored one.
+
+use tartarust_hid::{ControlNode, HidError, MouseControl};
+use tartarust_ipc::config::LiveLight;
+use tartarust_protocol::RazerReport;
+use tartarust_protocol::mouse_link::{self, Address, LightSetting, LightZone, Store};
+
+use crate::device::effect_reports;
+
+pub struct LightWriter {
+    address: Address,
+    zones: Vec<LightZone>,
+    wanted: LiveLight,
+    has_to_write_effect: bool,
+    has_to_write_brightness: bool,
+}
+
+impl LightWriter {
+    pub fn new(address: Address, zones: &[LightZone]) -> Self {
+        LightWriter {
+            address,
+            zones: zones.to_vec(),
+            wanted: LiveLight::default(),
+            has_to_write_effect: false,
+            has_to_write_brightness: false,
+        }
+    }
+
+    /// Only what has changed is written.
+    pub fn want(&mut self, wanted: LiveLight) {
+        self.has_to_write_effect |= wanted.effect != self.wanted.effect;
+        self.has_to_write_brightness |= wanted.brightness != self.wanted.brightness;
+        self.wanted = wanted;
+    }
+
+    /// The device shows the stored light again.
+    pub fn on_live_light_lost(&mut self) {
+        self.has_to_write_effect = self.wanted.effect.is_some();
+        self.has_to_write_brightness = self.wanted.brightness.is_some();
+    }
+
+    /// Leaves the light alone until [`LightWriter::on_live_light_lost`].
+    pub fn wait_for_charge(&mut self) {
+        self.has_to_write_effect = false;
+        self.has_to_write_brightness = false;
+    }
+
+    /// An earlier daemon may have left a light behind that nobody wants any more.
+    pub fn look_for_leftovers<Node: ControlNode>(&mut self, control: &mut MouseControl<Node>) {
+        let zones = self.zones.clone();
+        let mut is_other_light = |setting| {
+            zones.iter().any(|zone| {
+                let mut read =
+                    |store| control.command(mouse_link::get_light(*zone, setting, store));
+                match (read(Store::Live), read(Store::Stored)) {
+                    (Ok(live), Ok(stored)) => !mouse_link::is_same_light(&live, &stored),
+                    _ => false,
+                }
+            })
+        };
+        self.has_to_write_effect |= is_other_light(LightSetting::Effect);
+        self.has_to_write_brightness |= is_other_light(LightSetting::Brightness);
+    }
+
+    /// Writes one setting. `None` if there is nothing to write. After an error it is still to be written,
+    /// unless the device has refused it.
+    pub fn write_next<Node: ControlNode>(
+        &mut self,
+        control: &mut MouseControl<Node>,
+    ) -> Option<Result<(), HidError>> {
+        let (setting, wanted) = if std::mem::take(&mut self.has_to_write_effect) {
+            let effect = self.wanted.effect.as_ref().map(effect_reports);
+            let for_device = |report| mouse_link::set_effect(self.address, report);
+            let reports = effect.map(|reports| reports.into_iter().map(for_device).collect());
+            (LightSetting::Effect, reports)
+        } else if std::mem::take(&mut self.has_to_write_brightness) {
+            let level = self.wanted.brightness;
+            let report = level.map(|level| vec![mouse_link::set_brightness(self.address, level)]);
+            (LightSetting::Brightness, report)
+        } else {
+            return None;
+        };
+
+        let reports: Result<Vec<RazerReport>, HidError> = match wanted {
+            Some(reports) => Ok(reports),
+            None => self
+                .zones
+                .iter()
+                .map(|zone| {
+                    let request = mouse_link::get_light(*zone, setting, Store::Stored);
+                    let stored = control.command(request)?;
+                    Ok(mouse_link::show_light(*zone, &stored))
+                })
+                .collect(),
+        };
+        let outcome = reports.and_then(|reports| {
+            let mut reports = reports.into_iter();
+            reports.try_for_each(|report| control.command(report).map(drop))
+        });
+        if outcome.as_ref().is_err_and(|error| !error.is_rejection()) {
+            match setting {
+                LightSetting::Effect => self.has_to_write_effect = true,
+                LightSetting::Brightness => self.has_to_write_brightness = true,
+            }
+        }
+        Some(outcome)
+    }
+}

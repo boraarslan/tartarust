@@ -1,24 +1,26 @@
 //! Decides what the keypad does: which profile is active, what its keys type and how it lights up.
 
+use std::collections::BTreeMap;
 use std::time::Instant;
 
 use tartarust_ipc::config::{Config, InputMode};
-use tartarust_ipc::model::Profile;
+use tartarust_ipc::model::{BindAction, Profile};
 use tartarust_ipc::names::ProfileName;
 use tartarust_ipc::{
-    DaemonState, DockState, Edit, FocusState, KeypadPresence, KeypadState, NagaPresence, NagaState,
-    Problem, ProfileChange, Refusal, RemappedDevice,
+    DaemonState, DockState, Edit, FocusState, KeypadPresence, KeypadState, MouseLink, MouseState,
+    NagaPresence, NagaState, Problem, ProfileChange, Refusal, RemappedDevice,
 };
-use tartarust_protocol::control::GridKey;
+use tartarust_protocol::control::{ControlId, GridKey};
+use tartarust_protocol::naga::SpecialButton;
 
 use crate::actuator::ActuationUpdate;
 use crate::controls::{ControlEvent, LinkKind};
 use crate::device::DeviceCommand;
-use crate::dock::DockEvent;
 use crate::input_thread::InputMessage;
 use crate::key_delay::KeyDelayHistogram;
 use crate::key_machine::{Frame, KeyCommand, KeyMachine, KeyOutcome, Keymap};
 use crate::link::AnalogLink;
+use crate::mouse_link::{LinkEvent, MouseReport, NagaWishes, Wishes};
 use crate::selection::ProfileSelection;
 use crate::settings::SettingsStore;
 
@@ -32,6 +34,8 @@ pub enum Command {
 pub struct Outcome {
     pub frames: Vec<Frame>,
     pub commands: Vec<Command>,
+    /// Another profile may be active.
+    pub has_new_state: bool,
 }
 
 struct ActiveProfile {
@@ -75,6 +79,9 @@ pub struct Engine {
     keypad: KeypadState,
     analog_link: Option<AnalogLink>,
     dock: Option<DockState>,
+    /// The links through which the mouse is known, awake or not.
+    mice: BTreeMap<MouseLink, MouseReport>,
+    last_mouse: Option<MouseState>,
     problems: Vec<Problem>,
     pub key_delays: KeyDelayHistogram,
 }
@@ -89,6 +96,8 @@ impl Engine {
             keypad: KeypadState::default(),
             analog_link: None,
             dock: None,
+            mice: BTreeMap::new(),
+            last_mouse: None,
             problems: Vec::new(),
             key_delays: KeyDelayHistogram::default(),
         }
@@ -127,22 +136,71 @@ impl Engine {
         self.keys.release_link(LinkKind::Keypad)
     }
 
-    pub fn on_dock(&mut self, event: DockEvent) {
-        match (event, &mut self.dock) {
-            (DockEvent::Attached { firmware, .. }, _) => {
-                self.dock = Some(DockState {
-                    firmware,
-                    ..DockState::default()
-                });
-                self.solve(|problem| matches!(problem, Problem::DockUnusable { .. }));
+    /// Returns the releases of what the link held if it is gone.
+    pub fn on_mouse_link(&mut self, link: MouseLink, event: LinkEvent) -> Frame {
+        match event {
+            LinkEvent::Attached(_) => self.solve_link(link),
+            LinkEvent::Dock(state) => self.dock = Some(state),
+            LinkEvent::Mouse(Some(report)) => {
+                if report.is_online {
+                    self.last_mouse = Some(report.state.clone());
+                }
+                self.mice.insert(link, report);
             }
-            (DockEvent::Detached, _) => {
-                self.dock = None;
-                self.solve(|problem| matches!(problem, Problem::DockUnusable { .. }));
+            LinkEvent::Mouse(None) => {
+                self.mice.remove(&link);
             }
-            (DockEvent::Slots(slots), Some(dock)) => dock.slots = slots,
-            (DockEvent::Pairing(pairing), Some(dock)) => dock.pairing = pairing,
-            (_, None) => {}
+            LinkEvent::Detached => {
+                self.solve_link(link);
+                self.mice.remove(&link);
+                if link == MouseLink::Dock {
+                    self.dock = None;
+                }
+                return self.keys.release_link(LinkKind::Mouse(link));
+            }
+        }
+        Frame::new()
+    }
+
+    fn solve_link(&mut self, link: MouseLink) {
+        self.solve(|problem| match problem {
+            Problem::DockUnusable { .. } => link == MouseLink::Dock,
+            Problem::MouseUnusable { link: other, .. } => *other == link,
+            _ => false,
+        });
+    }
+
+    fn naga_state(&self) -> NagaState {
+        let mut online = self.mice.iter().filter(|(_, report)| report.is_online);
+        let presence = match (online.next(), self.mice.is_empty()) {
+            (Some((link, _)), _) => NagaPresence::Online { link: *link },
+            (None, false) => NagaPresence::Asleep,
+            (None, true) => NagaPresence::Absent,
+        };
+        NagaState {
+            active_profile: self.naga_profile.name.clone(),
+            presence,
+            mouse: self.last_mouse.clone(),
+        }
+    }
+
+    /// A special button only sends a key if something is bound to it, in either layer.
+    pub fn wishes(&self) -> Wishes {
+        let config = self.settings.live();
+        let profile = &config.naga.profiles[&self.naga_profile.name];
+        let is_bound = |button: &SpecialButton| {
+            let control = ControlId::Naga(button.control());
+            let layers = [&profile.base, &profile.hypershift];
+            layers
+                .into_iter()
+                .any(|layer| !matches!(layer.get(&control), None | Some(BindAction::Passthrough)))
+        };
+        Wishes {
+            dock: config.dock.clone(),
+            naga: NagaWishes {
+                light: profile.lighting.clone(),
+                buttons: SpecialButton::all().filter(is_bound).collect(),
+            },
         }
     }
 
@@ -210,10 +268,12 @@ impl Engine {
 
     fn run_key_commands(&mut self, outcome: KeyOutcome) -> Outcome {
         let mut commands = Vec::new();
+        let mut has_new_state = false;
         for command in outcome.commands {
             match command {
                 KeyCommand::SwitchProfile(device, name) => {
                     if self.settings.live().has_profile(device, &name) {
+                        has_new_state = true;
                         let device_commands = self.choose_profile(device, &name);
                         commands.extend(device_commands.into_iter().map(Command::DeviceCommand));
                     }
@@ -226,6 +286,7 @@ impl Engine {
         Outcome {
             frames: outcome.frames,
             commands,
+            has_new_state,
         }
     }
 
@@ -351,11 +412,7 @@ impl Engine {
                 has_pressure,
                 ..self.keypad.clone()
             },
-            naga: NagaState {
-                active_profile: self.naga_profile.name.clone(),
-                presence: NagaPresence::Absent,
-                mouse: None,
-            },
+            naga: self.naga_state(),
             dock: self.dock.clone(),
             problems,
         }
@@ -384,7 +441,7 @@ mod tests {
         BindAction, Effect, KeyActuation, Layer, LightingState, Macro, MacroName, MacroStep, Rgb,
         SecondStep, Settings, ThumbAxisMode,
     };
-    use tartarust_protocol::control::{ControlId, ThumbDirection};
+    use tartarust_protocol::control::{NagaControl, ThumbDirection};
 
     impl Engine {
         fn key(&mut self, code: KeyCode, value: i32) -> Outcome {
@@ -732,6 +789,95 @@ mod tests {
         let mut config = config_with("default", profiles);
         config.auto_switch = auto_switch;
         Engine::new(config)
+    }
+
+    #[test]
+    fn the_mouse_is_reached_through_the_best_link_that_works() {
+        let mut engine = single_profile_engine();
+        let report = |is_online, battery_percent| {
+            LinkEvent::Mouse(Some(MouseReport {
+                is_online,
+                state: MouseState {
+                    battery_percent,
+                    ..MouseState::default()
+                },
+            }))
+        };
+        let naga = |engine: &Engine| {
+            let naga = engine.state().naga;
+            (
+                naga.presence,
+                naga.mouse.and_then(|mouse| mouse.battery_percent),
+            )
+        };
+        let online = |link| NagaPresence::Online { link };
+        assert_eq!(naga(&engine), (NagaPresence::Absent, None));
+        engine.on_mouse_link(MouseLink::Dock, report(true, Some(80)));
+        assert_eq!(naga(&engine), (online(MouseLink::Dock), Some(80)));
+        engine.on_mouse_link(MouseLink::Cable, report(true, Some(81)));
+        engine.on_mouse_link(MouseLink::Dock, report(false, Some(80)));
+        assert_eq!(naga(&engine), (online(MouseLink::Cable), Some(81)));
+
+        engine.on_mouse_link(MouseLink::Cable, LinkEvent::Detached);
+        assert_eq!(naga(&engine), (NagaPresence::Asleep, Some(81)));
+        engine.on_mouse_link(MouseLink::Dock, LinkEvent::Mouse(None));
+        assert_eq!(naga(&engine).0, NagaPresence::Absent);
+    }
+
+    /// A move from one link to another while a button is held.
+    #[test]
+    fn a_lost_mouse_link_releases_only_its_own_keys() {
+        let mut engine = single_profile_engine();
+        engine.key(KeyCode::KEY_Q, 1);
+        let button = ControlEvent {
+            key: HoldKey {
+                link: LinkKind::Mouse(MouseLink::Dongle),
+                control: "plate12-01".parse().unwrap(),
+                stage: Stage::First,
+            },
+            is_down: true,
+        };
+        engine.on_control(button, Instant::now());
+        let cable = engine.on_mouse_link(MouseLink::Cable, LinkEvent::Detached);
+        assert!(cable.is_empty());
+        let dongle = engine.on_mouse_link(MouseLink::Dongle, LinkEvent::Detached);
+        let released: Vec<(u16, i32)> = dongle
+            .iter()
+            .map(|event| (event.code(), event.value()))
+            .collect();
+        assert_eq!(released, [(KeyCode::KEY_1.0, 0)]);
+    }
+
+    #[test]
+    fn only_bound_buttons_are_taken_from_the_mouse() {
+        let mut engine = single_profile_engine();
+        let bind = |engine: &mut Engine, control: &str, layer, action| {
+            let bind = Edit::SetBind {
+                profile: "default".into(),
+                layer,
+                control: control.parse().unwrap(),
+                action: Some(action),
+            };
+            engine.edit(bind).unwrap();
+        };
+        assert!(engine.wishes().naga.buttons.is_empty());
+        bind(
+            &mut engine,
+            "dpi-up",
+            Layer::Hypershift,
+            key_action(&["KEY_A"]),
+        );
+        bind(&mut engine, "tilt-left", Layer::Base, BindAction::Disable);
+        bind(
+            &mut engine,
+            "tilt-right",
+            Layer::Base,
+            BindAction::Passthrough,
+        );
+        bind(&mut engine, "plate6-01", Layer::Base, BindAction::Disable);
+        let buttons = engine.wishes().naga.buttons;
+        let controls: Vec<NagaControl> = buttons.iter().map(|button| button.control()).collect();
+        assert_eq!(controls, [NagaControl::DpiUp, NagaControl::TiltLeft]);
     }
 
     #[test]

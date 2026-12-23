@@ -1,4 +1,5 @@
-//! One thread reads everything the keypad sends, so it alone decides which keys are held.
+//! One thread reads everything that a keypad or a mouse link sends, so it alone decides which keys are
+//! held.
 //!
 //! The keypad sends the thumb keys on one interface and the grid on another. In DRIVER mode the grid
 //! sends only pressure reports, not even the space key arrives as a normal key (recorded with firmware
@@ -24,11 +25,12 @@ use nix::sys::timerfd::{ClockId, Expiration, TimerFd, TimerFlags, TimerSetTimeFl
 use tokio::sync::watch;
 
 use tartarust_hid::{AnalogReader, InputReport};
+use tartarust_protocol::control::ControlId;
 use tartarust_protocol::device::DeviceMode;
+use tartarust_protocol::naga::SidePlate;
 
 use crate::actuator::{ActuationUpdate, Actuator};
-use crate::controls::{ControlEvent, HoldKey, keypad_control};
-use crate::device::DeviceCommand;
+use crate::controls::{ControlEvent, HoldKey, LinkKind, Stage, keypad_control, naga_control};
 use crate::input::{DeviceNode, NKRO_INTERFACE};
 use crate::ipc_server::{EngineMessage, Pressures};
 
@@ -42,6 +44,12 @@ const YEAR_2242_SECONDS: i64 = 1 << 33;
 
 pub enum InputMessage {
     Actuation(ActuationUpdate),
+    /// The mouse has another one now, or tells it for the first time.
+    SidePlate(Option<SidePlate>),
+    /// The device does not send the release of this key any more.
+    Release(KeyCode),
+    /// The mouse is out of reach, with all its releases.
+    ReleaseAll,
     Stop,
 }
 
@@ -88,7 +96,21 @@ pub struct PressureInput {
     pub pressures: watch::Sender<Pressures>,
 }
 
-pub struct KeypadInput {
+/// What the thread that owns the control node has to know.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputNotice {
+    /// The nodes are grabbed.
+    Grabbed,
+    /// The keypad is or may be in another mode.
+    WantsMode(DeviceMode),
+    /// The thread ends.
+    Ended,
+}
+
+pub type Notify = Arc<dyn Fn(InputNotice) + Send + Sync>;
+
+pub struct LinkInput {
+    pub kind: LinkKind,
     pub nodes: Vec<DeviceNode>,
     pub pressure: Option<PressureInput>,
     /// [`crate::input::grab`] outside of tests.
@@ -102,20 +124,19 @@ pub struct InputThread {
 }
 
 impl InputThread {
-    /// The thread tells the device thread when it has grabbed the nodes and when it ends.
     pub fn spawn(
-        input: KeypadInput,
+        input: LinkInput,
         (messages, receiver): (InputSender, InputReceiver),
         engine_sender: Sender<EngineMessage>,
-        device_sender: Sender<DeviceCommand>,
+        notify: Notify,
     ) -> Self {
         let thread = thread::Builder::new()
             .name("tartarust-input".into())
             .spawn(move || {
                 let outcome = catch_unwind(AssertUnwindSafe(|| {
-                    InputLoop::new(input, receiver, engine_sender, device_sender.clone())?.run()
+                    InputLoop::new(input, receiver, engine_sender, notify.clone())?.run()
                 }));
-                let _ = device_sender.send(DeviceCommand::Stop);
+                notify(InputNotice::Ended);
                 outcome.unwrap_or_else(|_| Err(anyhow!("the input thread panicked")))
             })
             .expect("spawning input thread");
@@ -123,6 +144,10 @@ impl InputThread {
             messages,
             thread: Some(thread),
         }
+    }
+
+    pub fn sender(&self) -> InputSender {
+        self.messages.clone()
     }
 
     /// Returns why the thread has ended, if not because of this call.
@@ -151,6 +176,8 @@ enum Source {
 }
 
 struct InputLoop {
+    kind: LinkKind,
+    side_plate: Option<SidePlate>,
     nodes: Vec<DeviceNode>,
     /// The keys that were sent to the engine as pressed, per node.
     held_keys: Vec<HashSet<KeyCode>>,
@@ -163,15 +190,15 @@ struct InputLoop {
     pressure_doubt: Option<Instant>,
     resume_timer: TimerFd,
     engine_sender: Sender<EngineMessage>,
-    device_sender: Sender<DeviceCommand>,
+    notify: Notify,
 }
 
 impl InputLoop {
     fn new(
-        input: KeypadInput,
+        input: LinkInput,
         messages: InputReceiver,
         engine_sender: Sender<EngineMessage>,
-        device_sender: Sender<DeviceCommand>,
+        notify: Notify,
     ) -> Result<Self> {
         // The kernel cancels such a timer when the clock jumps, which it does on every resume.
         let resume_timer = TimerFd::new(
@@ -187,6 +214,8 @@ impl InputLoop {
             .context("setting the resume timer")?;
 
         Ok(InputLoop {
+            kind: input.kind,
+            side_plate: None,
             held_keys: vec![HashSet::new(); input.nodes.len()],
             unknown_keys: HashSet::new(),
             nodes: input.nodes,
@@ -197,7 +226,7 @@ impl InputLoop {
             pressure_doubt: None,
             resume_timer,
             engine_sender,
-            device_sender,
+            notify,
         })
     }
 
@@ -207,8 +236,10 @@ impl InputLoop {
         let nodes: Vec<Source> = (0..self.nodes.len()).map(Source::Node).collect();
         let sources = [&nodes[..], &[Source::Messages]].concat();
         while !self.try_grab()? {
-            tracing::info!("a key is held; the keypad is taken over once it is released");
-            let _ = self.engine_sender.send(EngineMessage::KeyHeld);
+            tracing::info!(kind = ?self.kind, "a key is held; the device is taken over once it is released");
+            if self.kind == LinkKind::Keypad {
+                let _ = self.engine_sender.send(EngineMessage::KeyHeld);
+            }
             self.wait(&sources, PollTimeout::NONE)?;
             if self.read_messages(Instant::now()).is_break() {
                 return Ok(ControlFlow::Break(()));
@@ -218,7 +249,7 @@ impl InputLoop {
         // The desktop has already got these.
         self.discard_events(&nodes)?;
 
-        let _ = self.device_sender.send(DeviceCommand::Grabbed);
+        (self.notify)(InputNotice::Grabbed);
         Ok(ControlFlow::Continue(()))
     }
 
@@ -369,10 +400,13 @@ impl InputLoop {
             }
             return;
         }
+        self.on_key(index, code, value, read_at);
+    }
 
-        let Some(control) = keypad_control(code) else {
+    fn on_key(&mut self, index: usize, code: KeyCode, value: i32, read_at: Instant) {
+        let Some(control) = self.control_of(code) else {
             if self.unknown_keys.insert(code) {
-                tracing::warn!(?code, "ignoring a key that the keypad is not known to have");
+                tracing::warn!(kind = ?self.kind, ?code, "ignoring a key that the device is not known to have");
             }
             return;
         };
@@ -383,11 +417,47 @@ impl InputLoop {
             _ => false,
         };
         if has_changed {
-            let event = ControlEvent {
-                key: HoldKey::keypad(control),
-                is_down: value == 1,
-            };
+            let event = self.event(control, value == 1);
             send_events(&self.engine_sender, [event], read_at);
+        }
+    }
+
+    fn control_of(&self, code: KeyCode) -> Option<ControlId> {
+        match self.kind {
+            LinkKind::Keypad => keypad_control(code),
+            LinkKind::Mouse(_) => naga_control(code, self.side_plate),
+        }
+    }
+
+    fn event(&self, control: ControlId, is_down: bool) -> ControlEvent {
+        ControlEvent {
+            key: HoldKey {
+                link: self.kind,
+                control,
+                stage: Stage::First,
+            },
+            is_down,
+        }
+    }
+
+    fn change_side_plate(&mut self, side_plate: Option<SidePlate>, read_at: Instant) {
+        // Before the change, or the released controls would be others than the pressed ones.
+        self.release_keys(|_| true, read_at);
+        self.side_plate = side_plate;
+    }
+
+    /// For keys whose release will not be reported.
+    fn release_keys(&mut self, is_lost: impl Fn(KeyCode) -> bool, read_at: Instant) {
+        for index in 0..self.held_keys.len() {
+            let released: Vec<KeyCode> = self.held_keys[index]
+                .extract_if(|code| is_lost(*code))
+                .collect();
+            let controls = released
+                .into_iter()
+                .filter_map(|code| self.control_of(code));
+            let events: Vec<ControlEvent> =
+                controls.map(|control| self.event(control, false)).collect();
+            send_events(&self.engine_sender, events, read_at);
         }
     }
 
@@ -409,7 +479,7 @@ impl InputLoop {
                 DeviceMode::Normal
             }
         };
-        let _ = self.device_sender.send(DeviceCommand::SetMode(mode));
+        (self.notify)(InputNotice::WantsMode(mode));
     }
 
     fn read_pressure(&mut self, read_at: Instant) -> Result<()> {
@@ -437,7 +507,8 @@ impl InputLoop {
 
     fn read_messages(&mut self, read_at: Instant) -> ControlFlow<()> {
         let _ = self.messages.wake.read();
-        for message in self.messages.messages.try_iter() {
+        let messages: Vec<InputMessage> = self.messages.messages.try_iter().collect();
+        for message in messages {
             match message {
                 InputMessage::Actuation(update) => {
                     if let Some(pressure) = &mut self.pressure {
@@ -445,6 +516,9 @@ impl InputLoop {
                         send_events(&self.engine_sender, release, read_at);
                     }
                 }
+                InputMessage::SidePlate(side_plate) => self.change_side_plate(side_plate, read_at),
+                InputMessage::Release(code) => self.release_keys(|held| held == code, read_at),
+                InputMessage::ReleaseAll => self.release_keys(|_| true, read_at),
                 InputMessage::Stop => return ControlFlow::Break(()),
             }
         }
@@ -477,25 +551,14 @@ impl InputLoop {
     fn on_resume(&mut self, read_at: Instant) {
         // Fails with ECANCELED, which arms the timer for the next time.
         let _ = self.resume_timer.wait();
-        tracing::info!("back from sleep; checking the keypad");
+        tracing::info!(kind = ?self.kind, "back from sleep; checking the device");
 
-        for held in &mut self.held_keys {
-            let releases = held
-                .drain()
-                .filter_map(keypad_control)
-                .map(|control| ControlEvent {
-                    key: HoldKey::keypad(control),
-                    is_down: false,
-                });
-            send_events(&self.engine_sender, releases, read_at);
-        }
+        self.release_keys(|_| true, read_at);
         if self.pressure.is_some() {
             self.release_pressure_keys(read_at);
-            let _ = self
-                .device_sender
-                .send(DeviceCommand::SetMode(DeviceMode::Driver));
+            (self.notify)(InputNotice::WantsMode(DeviceMode::Driver));
         }
-        let _ = self.engine_sender.send(EngineMessage::Resumed);
+        let _ = self.engine_sender.send(EngineMessage::Resumed(self.kind));
     }
 }
 
@@ -553,8 +616,8 @@ mod tests {
     use evdev::{AttributeSet, KeyEvent};
     use tartarust_hid::fake::FakePressure;
 
-    use tartarust_ipc::KeyActuation;
-    use tartarust_protocol::control::{ControlId, GridKey};
+    use tartarust_ipc::{KeyActuation, MouseLink};
+    use tartarust_protocol::control::GridKey;
 
     const KEY_01: usize = 0;
     const KEY_12: usize = 11;
@@ -562,17 +625,22 @@ mod tests {
     struct Harness {
         input_loop: InputLoop,
         engine_receiver: Receiver<EngineMessage>,
-        device_receiver: Receiver<DeviceCommand>,
+        notice_receiver: Receiver<InputNotice>,
     }
 
     impl Harness {
         fn new(nodes: Vec<DeviceNode>, reader: Option<AnalogReader>) -> Self {
+            Self::of(LinkKind::Keypad, nodes, reader)
+        }
+
+        fn of(kind: LinkKind, nodes: Vec<DeviceNode>, reader: Option<AnalogReader>) -> Self {
             let mut actuator = Actuator::default();
             for key in GridKey::all() {
                 let settings = KeyActuation::default();
                 actuator.update(&ActuationUpdate { key, settings });
             }
-            let input = KeypadInput {
+            let input = LinkInput {
+                kind,
                 nodes,
                 pressure: reader.map(|reader| PressureInput {
                     reader,
@@ -582,17 +650,18 @@ mod tests {
                 grab: |_| Ok(()),
             };
             let (engine_sender, engine_receiver) = mpsc::channel();
-            let (device_sender, device_receiver) = mpsc::channel();
+            let (notice_sender, notice_receiver) = mpsc::channel();
+            let notify = move |notice| notice_sender.send(notice).unwrap();
             Harness {
                 input_loop: InputLoop::new(
                     input,
                     input_channel().unwrap().1,
                     engine_sender,
-                    device_sender,
+                    Arc::new(notify),
                 )
                 .unwrap(),
                 engine_receiver,
-                device_receiver,
+                notice_receiver,
             }
         }
 
@@ -610,8 +679,8 @@ mod tests {
                 .collect()
         }
 
-        fn sent_commands(&self) -> Vec<DeviceCommand> {
-            self.device_receiver.try_iter().collect()
+        fn sent_notices(&self) -> Vec<InputNotice> {
+            self.notice_receiver.try_iter().collect()
         }
     }
 
@@ -625,14 +694,54 @@ mod tests {
 
         harness.input_loop.on_resume(Instant::now());
         assert_eq!(
-            harness.sent_commands(),
-            [DeviceCommand::SetMode(DeviceMode::Driver)]
+            harness.sent_notices(),
+            [InputNotice::WantsMode(DeviceMode::Driver)]
         );
         assert_eq!(harness.sent_keys(), [(KEY_01, false)]);
 
         pressure.send(0, 0xFF);
         harness.input_loop.read_pressure(Instant::now()).unwrap();
         assert_eq!(harness.sent_keys(), [(KEY_01, true)]);
+    }
+
+    /// The released control is the one that was pressed, although the same key means another one now.
+    #[test]
+    fn a_held_button_goes_up_with_its_side_plate() {
+        let mut harness = Harness::of(LinkKind::Mouse(MouseLink::Dock), Vec::new(), None);
+        let input_loop = &mut harness.input_loop;
+        input_loop.held_keys = vec![HashSet::new()];
+        let now = Instant::now();
+        input_loop.side_plate = Some(SidePlate::Twelve);
+        input_loop.on_key(0, KeyCode::KEY_1, 1, now);
+        input_loop.on_key(0, KeyCode::KEY_F13, 1, now);
+        input_loop.release_keys(|held| held == KeyCode::KEY_F13, now);
+        input_loop.change_side_plate(Some(SidePlate::Six), now);
+        input_loop.on_key(0, KeyCode::KEY_1, 1, now);
+
+        let events: Vec<(String, bool)> = harness
+            .engine_receiver
+            .try_iter()
+            .filter_map(|message| match message {
+                EngineMessage::Input { event, .. } => {
+                    Some((event.key.control.to_string(), event.is_down))
+                }
+                _ => None,
+            })
+            .collect();
+        let events: Vec<(&str, bool)> = events
+            .iter()
+            .map(|(control, is_down)| (control.as_str(), *is_down))
+            .collect();
+        assert_eq!(
+            events,
+            [
+                ("plate12-01", true),
+                ("dpi-up", true),
+                ("dpi-up", false),
+                ("plate12-01", false),
+                ("plate6-01", true)
+            ]
+        );
     }
 
     #[test]
@@ -697,14 +806,14 @@ mod tests {
                 .on_driver_mode_lost(start + Duration::from_secs(2 * seconds));
         }
         assert_eq!(
-            harness.sent_commands(),
+            harness.sent_notices(),
             [
                 DeviceMode::Driver,
                 DeviceMode::Driver,
                 DeviceMode::Driver,
                 DeviceMode::Normal
             ]
-            .map(DeviceCommand::SetMode)
+            .map(InputNotice::WantsMode)
         );
         let messages: Vec<EngineMessage> = harness.engine_receiver.try_iter().collect();
         assert!(matches!(

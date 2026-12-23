@@ -61,6 +61,12 @@ impl HidError {
             if matches!(Status::from_u8(*status), Some(Status::Failure | Status::NotSupported)))
     }
 
+    /// The dock or the dongle works, but the mouse behind it sleeps, is off or out of reach.
+    pub fn is_asleep(&self) -> bool {
+        matches!(self, HidError::DeviceStatus { status }
+            if Status::from_u8(*status) == Some(Status::Timeout))
+    }
+
     /// The device was unplugged.
     pub fn is_gone(&self) -> bool {
         matches!(

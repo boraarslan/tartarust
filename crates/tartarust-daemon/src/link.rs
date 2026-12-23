@@ -2,6 +2,7 @@
 //! ends, also by a panic, both end, and the supervisor may start a new link.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 
@@ -12,9 +13,12 @@ use tartarust_hid::{AnalogReader, ControlNode, KeypadControl, Transport};
 use tartarust_protocol::device::DeviceMode;
 
 use crate::actuator::Actuator;
+use crate::controls::LinkKind;
 use crate::device::{self, DeviceCommand, Owner};
 use crate::input::DeviceNode;
-use crate::input_thread::{InputSender, InputThread, KeypadInput, PressureInput, input_channel};
+use crate::input_thread::{
+    InputNotice, InputSender, InputThread, LinkInput, PressureInput, input_channel,
+};
 use crate::ipc_server::{EngineMessage, Pressures};
 
 pub struct LinkParts<Node: ControlNode> {
@@ -124,7 +128,8 @@ fn run<Node: ControlNode>(
             Some(_) => DeviceMode::Driver,
             None => DeviceMode::Normal,
         };
-        let input = KeypadInput {
+        let input = LinkInput {
+            kind: LinkKind::Keypad,
             nodes: parts.nodes,
             pressure: parts.reader.map(|reader| PressureInput {
                 reader,
@@ -133,11 +138,20 @@ fn run<Node: ControlNode>(
             }),
             grab: parts.grab,
         };
+        let device_sender = commands.clone();
+        let notify = move |notice| {
+            let command = match notice {
+                InputNotice::Grabbed => DeviceCommand::Grabbed,
+                InputNotice::WantsMode(mode) => DeviceCommand::SetMode(mode),
+                InputNotice::Ended => DeviceCommand::Stop,
+            };
+            let _ = device_sender.send(command);
+        };
         let input_thread = InputThread::spawn(
             input,
             (input_sender, messages),
             engine_sender.clone(),
-            commands.clone(),
+            Arc::new(notify),
         );
 
         let attachment = Attachment {

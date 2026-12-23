@@ -12,6 +12,7 @@ pub mod device;
 pub mod dock;
 pub mod error;
 pub mod lighting;
+pub mod mouse_link;
 pub mod naga;
 pub mod report;
 
@@ -33,18 +34,20 @@ mod tests {
             assert!(rule.contains(&format!("SUBSYSTEM==\"{subsystem}\", {ids}")));
         }
 
-        let dock = format!("ATTRS{{idProduct}}==\"{:04x}\"", dock::PRODUCT_ID);
-        let mut dock_lines = rule.lines().filter(|line| line.contains(&dock));
-        assert!(
-            dock_lines
-                .next()
-                .unwrap()
-                .starts_with("SUBSYSTEM==\"hidraw\"")
-        );
-        assert_eq!(
-            dock_lines.next(),
-            None,
-            "the pointer is behind its input nodes"
-        );
+        let mouse_links = [
+            mouse_link::DOCK_PRODUCT_ID,
+            mouse_link::NAGA_CABLE_PRODUCT_ID,
+            mouse_link::NAGA_DONGLE_PRODUCT_ID,
+        ];
+        for product in mouse_links.map(|product| format!("{product:04x}")) {
+            let is_meant = |line: &&str| line.contains(&product) && !line.starts_with('#');
+            let lines: Vec<&str> = rule.lines().filter(is_meant).collect();
+            assert_eq!(lines.len(), 2, "{product}");
+            assert!(lines[0].starts_with("SUBSYSTEM==\"hidraw\""));
+            assert!(
+                lines[1].contains("ENV{ID_USB_INTERFACE_NUM}==\"02\""),
+                "only the side plate: the pointer stays closed"
+            );
+        }
     }
 }

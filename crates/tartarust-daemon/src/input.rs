@@ -4,6 +4,9 @@ use anyhow::{Context, bail};
 use evdev::raw_stream::RawDevice;
 use evdev::{KeyCode, RelativeAxisCode};
 
+use tartarust_protocol::mouse_link::{
+    DOCK_PRODUCT_ID, NAGA_CABLE_PRODUCT_ID, NAGA_DONGLE_PRODUCT_ID,
+};
 use tartarust_protocol::{PRODUCT_ID, VENDOR_ID};
 
 const SYSFS_INPUT_DIRECTORY: &str = "/sys/class/input";
@@ -13,6 +16,9 @@ const SYSFS_INPUT_DIRECTORY: &str = "/sys/class/input";
 pub const BOOT_INTERFACE: u8 = 0x00;
 /// USB `bInterfaceNumber` of the N-key rollover keyboard, which sends the grid.
 pub const NKRO_INTERFACE: u8 = 0x01;
+
+/// USB `bInterfaceNumber` of the side plate's keyboard, on the cable, the dongle and the dock.
+const MOUSE_KEYS_INTERFACE: u8 = 0x02;
 
 pub fn is_tartarus(device: &RawDevice) -> bool {
     let usb_ids = device.input_id();
@@ -67,6 +73,58 @@ pub fn find_keyboards() -> anyhow::Result<Vec<DeviceNode>> {
     let mut nodes = discover()?;
     nodes.retain(|node| node.kind == NodeKind::Keyboard);
     Ok(nodes)
+}
+
+/// The keys of the side plate, which the special buttons send as well. The other interfaces have the
+/// pointer, so nothing else of the device is opened.
+pub fn find_mouse_keys(product: u16) -> anyhow::Result<DeviceNode> {
+    let entries = std::fs::read_dir(SYSFS_INPUT_DIRECTORY).context("listing the input devices")?;
+    let is_wanted = |name: &std::ffi::OsString| {
+        let has_id = |file: &str, id: u16| {
+            let path = Path::new(SYSFS_INPUT_DIRECTORY)
+                .join(name)
+                .join("device/id");
+            std::fs::read_to_string(path.join(file))
+                .is_ok_and(|text| u16::from_str_radix(text.trim(), 16) == Ok(id))
+        };
+        name.to_string_lossy().starts_with("event")
+            && has_id("vendor", VENDOR_ID)
+            && has_id("product", product)
+            && interface_number(Path::new(name)) == Some(MOUSE_KEYS_INTERFACE)
+    };
+    let mut names = entries
+        .flatten()
+        .map(|entry| entry.file_name())
+        .filter(is_wanted);
+    let (Some(name), None) = (names.next(), names.next()) else {
+        bail!("its keyboard was not found");
+    };
+
+    let node = open_node(Path::new("/dev/input").join(name)).context(
+        "its keyboard cannot be opened; is the udev rule installed? (sudo scripts/install-udev.sh)",
+    )?;
+    if !is_mouse_keys(&node) {
+        bail!("{} is not a plain keyboard", node.path.display());
+    }
+    Ok(node)
+}
+
+fn is_mouse_keys(node: &DeviceNode) -> bool {
+    let usb_ids = node.device.input_id();
+    let products = [
+        NAGA_CABLE_PRODUCT_ID,
+        NAGA_DONGLE_PRODUCT_ID,
+        DOCK_PRODUCT_ID,
+    ];
+    let has_axes = node
+        .device
+        .supported_relative_axes()
+        .is_some_and(|axes| axes.iter().next().is_some());
+    usb_ids.vendor() == VENDOR_ID
+        && products.contains(&usb_ids.product())
+        && node.interface == Some(MOUSE_KEYS_INTERFACE)
+        && node.kind == NodeKind::Keyboard
+        && !has_axes
 }
 
 /// Opens by path with no vendor/product filter, for the loopback test's uinput
@@ -124,19 +182,18 @@ fn is_keyboard_key(code: KeyCode) -> bool {
 /// A grab takes the device away from the whole system, so the USB id is checked
 /// again here. Grab only after the virtual output device exists, or keys are lost.
 pub fn grab(node: &mut DeviceNode) -> anyhow::Result<()> {
-    if !is_tartarus(&node.device) {
+    if !is_tartarus(&node.device) && !is_mouse_keys(node) {
         let usb_ids = node.device.input_id();
         tracing::error!(
             path = %node.path.display(),
             vendor = format_args!("{:#06x}", usb_ids.vendor()),
             product = format_args!("{:#06x}", usb_ids.product()),
             name = node.device.name().unwrap_or("<unnamed>"),
-            "refusing to grab: not the Tartarus Pro ({VENDOR_ID:#06x}:{PRODUCT_ID:#06x}); \
-             the daemon only ever grabs the Tartarus, never another device",
+            "refusing to grab: neither the Tartarus Pro nor the side plate of the Naga V3 Pro",
         );
         bail!(
-            "refusing to EVIOCGRAB {}: USB id {:#06x}:{:#06x} is not the Tartarus Pro \
-             ({VENDOR_ID:#06x}:{PRODUCT_ID:#06x})",
+            "refusing to EVIOCGRAB {}: USB id {:#06x}:{:#06x} is neither the Tartarus Pro \
+             ({VENDOR_ID:#06x}:{PRODUCT_ID:#06x}) nor the side plate of the Naga V3 Pro",
             node.path.display(),
             usb_ids.vendor(),
             usb_ids.product(),

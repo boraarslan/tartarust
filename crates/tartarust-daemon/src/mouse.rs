@@ -1,0 +1,202 @@
+//! The Naga V3 Pro behind one link. Asleep it answers nothing, and after that all its live settings are
+//! gone.
+
+use std::collections::BTreeSet;
+use std::time::{Duration, Instant};
+
+use evdev::KeyCode;
+
+use tartarust_hid::{ControlNode, HidError, MouseControl};
+use tartarust_ipc::MouseState;
+use tartarust_protocol::mouse_link::{self, Address, Store};
+use tartarust_protocol::naga::{self, SpecialButton};
+use tartarust_protocol::{RazerReport, device};
+
+use crate::controls::special_key;
+use crate::live_light::LightWriter;
+use crate::mouse_link::NagaWishes;
+
+/// A mouse that has just woken takes up to a second to answer.
+const RETRY_PAUSE: Duration = Duration::from_millis(100);
+const WAKE_TIME: Duration = Duration::from_secs(3);
+
+pub struct MousePart {
+    address: Address,
+    pub is_online: bool,
+    pub state: MouseState,
+    light: LightWriter,
+    wanted_buttons: BTreeSet<SpecialButton>,
+    /// Those that send a key now.
+    written_buttons: BTreeSet<SpecialButton>,
+    /// Before that, a key of a special button would reach the focused window.
+    pub are_keys_grabbed: bool,
+    has_been_online: bool,
+    /// When to ask again, and until when.
+    waking: Option<(Instant, Instant)>,
+}
+
+impl MousePart {
+    pub fn new(address: Address, wishes: &NagaWishes, are_keys_grabbed: bool) -> Self {
+        let mut light = LightWriter::new(address, &mouse_link::mouse_zones(address));
+        light.want(wishes.light.clone());
+        MousePart {
+            address,
+            is_online: false,
+            state: MouseState::default(),
+            light,
+            wanted_buttons: wishes.buttons.clone(),
+            written_buttons: BTreeSet::new(),
+            are_keys_grabbed,
+            has_been_online: false,
+            waking: None,
+        }
+    }
+
+    pub fn deadline(&self) -> Option<Instant> {
+        self.waking.map(|(next_try, _)| next_try)
+    }
+
+    pub fn want(&mut self, wishes: &NagaWishes) {
+        self.light.want(wishes.light.clone());
+        self.wanted_buttons = wishes.buttons.clone();
+    }
+
+    /// Its live settings are the stored ones again.
+    pub fn on_link_up<Node: ControlNode>(&mut self, control: &mut MouseControl<Node>) {
+        self.is_online = false;
+        self.written_buttons.clear();
+        self.light.on_live_light_lost();
+        self.waking = Some((Instant::now(), Instant::now() + WAKE_TIME));
+        self.ask(control);
+    }
+
+    pub fn on_link_down(&mut self) {
+        self.is_online = false;
+        self.waking = None;
+    }
+
+    /// Asks for everything that the mouse has to tell. It is online if it answers.
+    pub fn ask<Node: ControlNode>(&mut self, control: &mut MouseControl<Node>) {
+        let side_plate = match control.command(naga::get_side_plate(self.address)) {
+            Ok(answer) => naga::parse_side_plate(&answer),
+            Err(error) => {
+                tracing::debug!(%error, "the mouse does not answer");
+                let now = Instant::now();
+                self.waking = self
+                    .waking
+                    .filter(|(_, until)| now < *until)
+                    .map(|(_, until)| (now + RETRY_PAUSE, until));
+                return;
+            }
+        };
+        self.waking = None;
+        self.is_online = true;
+        self.state.side_plate = side_plate;
+        self.read_battery(control);
+        let firmware = control.command(mouse_link::get_firmware_version(self.address));
+        self.state.firmware = firmware
+            .ok()
+            .map(|answer| device::parse_firmware_version(&answer).to_string());
+
+        if !std::mem::replace(&mut self.has_been_online, true) {
+            self.look_for_leftovers(control);
+        }
+        if self.state.is_charging {
+            self.light.wait_for_charge();
+        }
+    }
+
+    pub fn read_battery<Node: ControlNode>(&mut self, control: &mut MouseControl<Node>) {
+        if let Ok(answer) = control.command(naga::get_battery(self.address)) {
+            self.state.battery_percent = Some(naga::parse_battery_percent(&answer));
+        }
+        if let Ok(answer) = control.command(mouse_link::get_charging(self.address)) {
+            self.state.is_charging = mouse_link::parse_charging(&answer);
+        }
+    }
+
+    /// The mouse showed its charge until now.
+    pub fn on_charging_ended(&mut self) {
+        self.light.on_live_light_lost();
+    }
+
+    /// An earlier daemon may have been killed.
+    fn look_for_leftovers<Node: ControlNode>(&mut self, control: &mut MouseControl<Node>) {
+        for button in SpecialButton::all() {
+            let mut read = |store| control.command(button.get_function(self.address, store));
+            if let (Ok(live), Ok(stored)) = (read(Store::Live), read(Store::Stored))
+                && !SpecialButton::is_same_function(&live, &stored)
+            {
+                self.written_buttons.insert(button);
+            }
+        }
+        self.light.look_for_leftovers(control);
+    }
+
+    /// Lets every button do again what it does by itself.
+    pub fn give_back_buttons<Node: ControlNode>(&mut self, control: &mut MouseControl<Node>) {
+        self.wanted_buttons.clear();
+        while let Some(Ok(_)) = self.write_next_button(control) {}
+    }
+
+    /// Writes one setting. `None` if there is nothing to write.
+    pub fn write_next<Node: ControlNode>(
+        &mut self,
+        control: &mut MouseControl<Node>,
+    ) -> Option<Result<Written, HidError>> {
+        if !self.is_online {
+            return None;
+        }
+        self.write_next_button(control).or_else(|| {
+            let written = self.light.write_next(control)?;
+            Some(written.map(|()| Written::Light))
+        })
+    }
+
+    fn write_next_button<Node: ControlNode>(
+        &mut self,
+        control: &mut MouseControl<Node>,
+    ) -> Option<Result<Written, HidError>> {
+        if !self.is_online {
+            return None;
+        }
+        let mut missing = self.wanted_buttons.difference(&self.written_buttons);
+        if self.are_keys_grabbed
+            && let Some(button) = missing.next().copied()
+        {
+            let outcome = control.command(button.send_key(self.address));
+            if is_settled(&outcome) {
+                self.written_buttons.insert(button);
+            }
+            return Some(outcome.map(|_| Written::Button));
+        }
+
+        let button = *self
+            .written_buttons
+            .difference(&self.wanted_buttons)
+            .next()?;
+        let stored = control.command(button.get_function(self.address, Store::Stored));
+        let outcome =
+            stored.and_then(|stored| control.command(button.set_function(self.address, &stored)));
+        if is_settled(&outcome) {
+            self.written_buttons.remove(&button);
+        }
+        Some(outcome.map(|_| Written::ButtonGivenBack(special_key(button))))
+    }
+}
+
+/// What the device has refused is not tried again.
+fn is_settled(outcome: &Result<RazerReport, HidError>) -> bool {
+    match outcome {
+        Ok(_) => true,
+        Err(error) => error.is_rejection(),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Written {
+    Light,
+    Button,
+    /// If it was held, the mouse does not tell its release any more.
+    ButtonGivenBack(KeyCode),
+}

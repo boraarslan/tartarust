@@ -2,6 +2,7 @@
 // Every test binary compiles this module and uses only a part of it.
 #![allow(dead_code)]
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -16,6 +17,7 @@ use tartarust_daemon::engine::Engine;
 use tartarust_daemon::input::{self, DeviceNode};
 use tartarust_daemon::ipc_server::{self, EngineMessage, Pressures, Sources};
 use tartarust_daemon::link::{Link, LinkParts};
+use tartarust_daemon::mouse_link::Wishes;
 use tartarust_daemon::output;
 use tartarust_daemon::pipeline::{self, EngineOutputs};
 use tartarust_daemon::services;
@@ -53,6 +55,8 @@ pub fn uinput_available() -> bool {
 /// A keyboard whose USB id is 0000:0000.
 pub fn build_keyboard(name: &str) -> VirtualDevice {
     let keys: AttributeSet<KeyCode> = (KeyCode::KEY_ESC.0..=KeyCode::KEY_DOWN.0)
+        // What the special buttons of the mouse send.
+        .chain(KeyCode::KEY_F13.0..=KeyCode::KEY_F20.0)
         .map(KeyCode)
         .chain([INERT_KEY])
         .collect();
@@ -129,7 +133,8 @@ impl Loopback {
                 virtual_keyboard.emit(frame)
             })),
             device: None,
-            dock: None,
+            mouse_links: HashMap::new(),
+            wishes: Wishes::default(),
             services: tokio::sync::mpsc::unbounded_channel().0,
             state: watch::channel(Arc::new(engine.state())).0,
         };
@@ -294,7 +299,8 @@ impl TestDaemon {
                 Ok(())
             })),
             device: None,
-            dock: None,
+            mouse_links: HashMap::new(),
+            wishes: Wishes::default(),
             services: service_sender,
             state: state_sender,
         };

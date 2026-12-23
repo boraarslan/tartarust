@@ -25,8 +25,11 @@ socket.
   machines. A profile linked to an application is active while that application
   has the focus; after that, the profile you chose last is active again.
 - **Macros** — recorded key/button/delay sequences.
-- **Mouse Dock Pro** — its light, and pairing a mouse to it (CLI only so far). The
-  driver changes what the dock shows, never what it has stored.
+- **Naga V3 Pro** — bind the 6 and 12 button side plates and eight more buttons, set
+  its light, and see battery and side plate, over cable, dongle or Mouse Dock Pro.
+  Pointer, wheel and the main buttons stay with the desktop. CLI and config only so far.
+- **Mouse Dock Pro** — its light, and pairing a mouse to it.
+  The driver changes what the mouse and the dock do now, never what they have stored.
 - **Analog actuation** — per-key actuation points / dual-step, working out of
   the box: the byte→key map is a device-family constant and ships built into
   the daemon (see [`docs/research/03-analog-actuation.md`](docs/research/03-analog-actuation.md)).
@@ -140,9 +143,19 @@ tartarust profile switch "MMO Grind"
 tartarust brightness 200
 tartarust lighting set static --color 00ff00
 tartarust auto-switch on
-tartarust bind key-01 KEY_LEFTCTRL KEY_C       # in the active profile; lasts until
-tartarust unbind key-01                        # a restart without `profile save`
-tartarust profile save
+tartarust bind key-01 KEY_LEFTCTRL KEY_C       # in the active profile
+tartarust unbind key-01
+tartarust profile save                         # or the changes end with the daemon
+
+# The Naga V3 Pro. It has profiles of its own: add --device mouse
+# Controls: plate12-01 to -12, plate6-01 to -06, dpi-up, dpi-down, scroll-mode, ai-prompt,
+# ring-finger, profile-button, tilt-left, tilt-right
+tartarust bind plate12-01 KEY_F5
+tartarust bind dpi-up --action '{ type = "macro", name = "hello" }'
+tartarust unbind dpi-up                        # it changes the DPI again
+tartarust profile create Work --device mouse
+tartarust profile link Work firefox --device mouse
+tartarust lighting set static --color 0000ff --device mouse
 
 # The Mouse Dock Pro: its light, and the mice paired to it
 tartarust lighting set static --color 00ff00 --device dock

@@ -1,0 +1,1096 @@
+//! One USB device through which the computer reaches the mouse: its cable, its dongle, or the Mouse Dock
+//! Pro. A thread owns the control node, one reads the notices, and one the keys of the side plate, which
+//! the special buttons send as well. The pointer has an interface of its own, which nobody opens.
+
+use std::collections::BTreeSet;
+use std::convert::Infallible;
+use std::io::Read;
+use std::ops::ControlFlow;
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use tokio::sync::oneshot;
+
+use tartarust_hid::{ControlNode, HidError, MouseControl, open_notices};
+use tartarust_ipc::config::LiveLight;
+use tartarust_ipc::{DockState, MouseLink, MouseProduct, MouseState, Problem, Refusal};
+use tartarust_protocol::mouse_link::{
+    Address, DOCK_PRODUCT_ID, NAGA_CABLE_PRODUCT_ID, NAGA_DONGLE_PRODUCT_ID, Notice,
+};
+use tartarust_protocol::naga::SpecialButton;
+
+use crate::controls::LinkKind;
+use crate::dock::DockPart;
+use crate::input::{self, DeviceNode};
+use crate::input_thread::{
+    InputMessage, InputNotice, InputSender, InputThread, LinkInput, input_channel,
+};
+use crate::ipc_server::{EngineMessage, Reply};
+use crate::mouse::{MousePart, Written};
+use crate::supervisor::Hotplug;
+
+const RETRY_PAUSE: Duration = Duration::from_secs(5);
+/// How long the keys may take to appear after the control node.
+const KEYS_TIME: Duration = Duration::from_secs(2);
+const NOTICE_BUFFER_LENGTH: usize = 64;
+
+struct LinkModel {
+    link: MouseLink,
+    product: u16,
+    control_interface: u8,
+}
+
+const MODELS: [LinkModel; 3] = [
+    LinkModel {
+        link: MouseLink::Cable,
+        product: NAGA_CABLE_PRODUCT_ID,
+        control_interface: 0x03,
+    },
+    LinkModel {
+        link: MouseLink::Dongle,
+        product: NAGA_DONGLE_PRODUCT_ID,
+        control_interface: 0x03,
+    },
+    LinkModel {
+        link: MouseLink::Dock,
+        product: DOCK_PRODUCT_ID,
+        control_interface: 0x00,
+    },
+];
+
+/// What the devices should do now. Each link takes from it what it can reach.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Wishes {
+    pub dock: LiveLight,
+    pub naga: NagaWishes,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct NagaWishes {
+    pub light: LiveLight,
+    /// Those with a bind. The others do what they do by themselves.
+    pub buttons: BTreeSet<SpecialButton>,
+}
+
+pub enum LinkMessage {
+    Wishes(Wishes),
+    /// The devices may have lost their live settings with the power.
+    Resumed,
+    Pair(Reply),
+    Unpair(MouseProduct, Reply),
+    Notice(Notice),
+    KeysGrabbed,
+    KeysLost,
+    Unplugged,
+    /// Gives the buttons back and ends the link.
+    Stop,
+}
+
+pub enum LinkEvent {
+    Attached(Sender<LinkMessage>),
+    Dock(DockState),
+    /// `None` if the dock has no Naga.
+    Mouse(Option<MouseReport>),
+    Detached,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MouseReport {
+    pub is_online: bool,
+    pub state: MouseState,
+}
+
+pub struct LinkParts<Node: ControlNode, Notices> {
+    pub control: MouseControl<Node>,
+    pub notices: Notices,
+    /// Without them, only the buttons cannot be bound.
+    pub keys: Option<DeviceNode>,
+    /// [`input::grab`] outside of tests.
+    pub grab: fn(&mut DeviceNode) -> Result<()>,
+}
+
+/// Keeps a link for everything that is plugged in. Start it only when the virtual keyboard exists, or keys
+/// are lost.
+pub async fn supervise_all(engine_sender: Sender<EngineMessage>) -> Infallible {
+    let [cable, dongle, dock] = MODELS.map(|model| supervise(model, engine_sender.clone()));
+    tokio::select! {
+        never = cable => never,
+        never = dongle => never,
+        never = dock => never,
+    }
+}
+
+async fn supervise(model: LinkModel, engine_sender: Sender<EngineMessage>) -> Infallible {
+    let mut hotplug = Hotplug::listen();
+    let mut last_failure = None;
+    let tell = |event| {
+        let _ = engine_sender.send(EngineMessage::MouseLink(model.link, event));
+    };
+    loop {
+        let control = MouseControl::open(model.product, model.control_interface);
+        let parts = control.and_then(|control| Ok((control, open_notices(model.product)?)));
+        match parts {
+            Ok((control, notices)) => {
+                last_failure = None;
+                let keys = find_keys(&model, &mut hotplug, &engine_sender).await;
+                let parts = LinkParts {
+                    control,
+                    notices,
+                    keys,
+                    grab: input::grab,
+                };
+                let mut link = MouseLinkThread::spawn(model.link, parts, engine_sender.clone());
+                // An error means that the thread has panicked, which is an end, too.
+                let _ = (&mut link.ended).await;
+                tell(LinkEvent::Detached);
+                tokio::time::sleep(RETRY_PAUSE).await;
+            }
+            Err(HidError::DeviceNotFound) => {
+                tell(LinkEvent::Detached);
+                hotplug.wait().await;
+            }
+            Err(error) => {
+                let reason = error.to_string();
+                if last_failure.as_ref() != Some(&reason) {
+                    tracing::warn!(link = ?model.link, "cannot use this device yet: {reason}");
+                    let reason = reason.clone();
+                    let problem = match model.link {
+                        MouseLink::Dock => Problem::DockUnusable { reason },
+                        link => Problem::MouseUnusable { link, reason },
+                    };
+                    let _ = engine_sender.send(EngineMessage::Problem(problem));
+                }
+                last_failure = Some(reason);
+                let _ = tokio::time::timeout(RETRY_PAUSE, hotplug.wait()).await;
+            }
+        }
+    }
+}
+
+/// udev sets up one node after another, so this one can be missing or closed for a moment.
+async fn find_keys(
+    model: &LinkModel,
+    hotplug: &mut Hotplug,
+    engine_sender: &Sender<EngineMessage>,
+) -> Option<DeviceNode> {
+    let deadline = tokio::time::Instant::now() + KEYS_TIME;
+    loop {
+        let error = match input::find_mouse_keys(model.product) {
+            Ok(node) => return Some(node),
+            Err(error) => error,
+        };
+        if tokio::time::timeout_at(deadline, hotplug.wait())
+            .await
+            .is_err()
+        {
+            let reason = format!("{error:#}");
+            tracing::warn!(link = ?model.link, "the buttons of the mouse cannot be bound: {reason}");
+            let link = model.link;
+            let problem = Problem::MouseUnusable { link, reason };
+            let _ = engine_sender.send(EngineMessage::Problem(problem));
+            return None;
+        }
+    }
+}
+
+/// Dropping it gives the buttons back to the mouse and ends the link.
+pub struct MouseLinkThread {
+    messages: Sender<LinkMessage>,
+    /// Hears of the end.
+    pub ended: oneshot::Receiver<()>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl MouseLinkThread {
+    pub fn spawn<Node: ControlNode + Send + 'static>(
+        link: MouseLink,
+        parts: LinkParts<Node, impl Read + Send + 'static>,
+        engine_sender: Sender<EngineMessage>,
+    ) -> Self {
+        let (message_sender, messages) = mpsc::channel();
+        read_notices(parts.notices, message_sender.clone());
+
+        let (ended_sender, ended) = oneshot::channel();
+        let own_sender = message_sender.clone();
+        let (control, keys, grab) = (parts.control, parts.keys, parts.grab);
+        let thread = thread::Builder::new()
+            .name("tartarust-mouse".into())
+            .spawn(move || {
+                let keys = keys.map(|node| {
+                    spawn_keys_thread(link, node, grab, &engine_sender, own_sender.clone())
+                });
+                let mut owner = Owner::new(link, control, engine_sender);
+                owner.input = keys.as_ref().map(InputThread::sender);
+                owner.tell(LinkEvent::Attached(own_sender));
+                owner.run(&messages);
+                // The buttons are given back now, so the keys may go to the desktop again.
+                drop(keys);
+                let _ = ended_sender.send(());
+            })
+            .expect("spawning the thread of a mouse link");
+        MouseLinkThread {
+            messages: message_sender,
+            ended,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for MouseLinkThread {
+    fn drop(&mut self) {
+        let _ = self.messages.send(LinkMessage::Stop);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn read_notices(mut notices: impl Read + Send + 'static, messages: Sender<LinkMessage>) {
+    thread::Builder::new()
+        .name("tartarust-mouse-notices".into())
+        .spawn(move || {
+            let mut report = [0; NOTICE_BUFFER_LENGTH];
+            while let Ok(length @ 1..) = notices.read(&mut report) {
+                if let Some(notice) = Notice::decode(&report[..length])
+                    && messages.send(LinkMessage::Notice(notice)).is_err()
+                {
+                    return;
+                }
+            }
+            let _ = messages.send(LinkMessage::Unplugged);
+        })
+        .expect("spawning the thread for the notices of a mouse link");
+}
+
+fn spawn_keys_thread(
+    link: MouseLink,
+    node: DeviceNode,
+    grab: fn(&mut DeviceNode) -> Result<()>,
+    engine_sender: &Sender<EngineMessage>,
+    messages: Sender<LinkMessage>,
+) -> InputThread {
+    let input = LinkInput {
+        kind: LinkKind::Mouse(link),
+        nodes: vec![node],
+        pressure: None,
+        grab,
+    };
+    let notify = move |notice| {
+        let message = match notice {
+            InputNotice::Grabbed => LinkMessage::KeysGrabbed,
+            InputNotice::Ended => LinkMessage::KeysLost,
+            InputNotice::WantsMode(_) => return,
+        };
+        let _ = messages.send(message);
+    };
+    let channel = input_channel().expect("creating a wake-up descriptor");
+    InputThread::spawn(input, channel, engine_sender.clone(), Arc::new(notify))
+}
+
+/// The only owner of the link's control node.
+struct Owner<Node: ControlNode> {
+    link: MouseLink,
+    control: MouseControl<Node>,
+    engine_sender: Sender<EngineMessage>,
+    input: Option<InputSender>,
+    wishes: Wishes,
+    are_keys_grabbed: bool,
+    has_started: bool,
+    dock: Option<DockPart>,
+    mouse: Option<MousePart>,
+    /// What the engine was told last.
+    told: (Option<DockState>, Option<MouseReport>),
+}
+
+impl<Node: ControlNode> Owner<Node> {
+    fn new(
+        link: MouseLink,
+        control: MouseControl<Node>,
+        engine_sender: Sender<EngineMessage>,
+    ) -> Self {
+        Owner {
+            link,
+            control,
+            engine_sender,
+            input: None,
+            wishes: Wishes::default(),
+            are_keys_grabbed: false,
+            has_started: false,
+            dock: None,
+            mouse: None,
+            told: (None, None),
+        }
+    }
+
+    fn run(&mut self, messages: &Receiver<LinkMessage>) {
+        loop {
+            let deadlines = [
+                self.dock.as_ref().and_then(|dock| dock.deadline),
+                self.mouse.as_ref().and_then(MousePart::deadline),
+            ];
+            let message = match deadlines.into_iter().flatten().min() {
+                Some(deadline) => {
+                    messages.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                }
+                None => messages.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            };
+            let next = match message {
+                Ok(message) => self.handle(message),
+                Err(RecvTimeoutError::Timeout) => ControlFlow::Continue(()),
+                Err(RecvTimeoutError::Disconnected) => ControlFlow::Break(()),
+            };
+            if next.is_break() {
+                return;
+            }
+            self.run_due(Instant::now());
+            self.report();
+
+            // A slider produces values faster than a device takes them, so newer ones come first.
+            loop {
+                for message in messages.try_iter() {
+                    if self.handle(message).is_break() {
+                        return;
+                    }
+                }
+                self.report();
+                if !self.write_next() {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn handle(&mut self, message: LinkMessage) -> ControlFlow<()> {
+        match message {
+            LinkMessage::Wishes(wishes) => {
+                self.wishes = wishes;
+                match self.has_started {
+                    true => {
+                        if let Some(dock) = &mut self.dock {
+                            dock.light.want(self.wishes.dock.clone());
+                        }
+                        if let Some(mouse) = &mut self.mouse {
+                            mouse.want(&self.wishes.naga);
+                        }
+                    }
+                    false => self.start(),
+                }
+            }
+            LinkMessage::Resumed => {
+                if let Some(dock) = &mut self.dock {
+                    dock.light.on_live_light_lost();
+                }
+                if let Some(mouse) = &mut self.mouse {
+                    mouse.on_link_up(&mut self.control);
+                }
+            }
+            LinkMessage::Pair(reply_sender) => {
+                let outcome = match &mut self.dock {
+                    Some(dock) => dock.search(&mut self.control),
+                    None => Err(Refusal::NoDock),
+                };
+                self.answer(outcome, reply_sender);
+            }
+            LinkMessage::Unpair(mouse, reply_sender) => {
+                let outcome = match &mut self.dock {
+                    Some(dock) => dock.unpair(mouse, &mut self.control),
+                    None => Err(Refusal::NoDock),
+                };
+                self.look_for_mouse();
+                self.answer(outcome, reply_sender);
+            }
+            LinkMessage::Notice(notice) => self.on_notice(notice),
+            LinkMessage::KeysGrabbed => {
+                self.are_keys_grabbed = true;
+                if let Some(mouse) = &mut self.mouse {
+                    mouse.are_keys_grabbed = true;
+                }
+            }
+            LinkMessage::KeysLost | LinkMessage::Stop => {
+                if let Some(mouse) = &mut self.mouse {
+                    mouse.give_back_buttons(&mut self.control);
+                }
+                return ControlFlow::Break(());
+            }
+            LinkMessage::Unplugged => return ControlFlow::Break(()),
+        }
+        ControlFlow::Continue(())
+    }
+
+    /// With the first wishes, so that nothing is written before they are known.
+    fn start(&mut self) {
+        self.has_started = true;
+        if self.link == MouseLink::Dock {
+            let mut dock = DockPart::new(&mut self.control);
+            dock.light.want(self.wishes.dock.clone());
+            self.dock = Some(dock);
+        }
+        self.look_for_mouse();
+        if let Some(mouse) = &mut self.mouse {
+            mouse.ask(&mut self.control);
+        }
+
+        let is_charging = self
+            .mouse
+            .as_ref()
+            .is_some_and(|mouse| mouse.is_online && mouse.state.is_charging);
+        if let Some(dock) = &mut self.dock {
+            match is_charging {
+                // The dock shows the charge of the mouse, and tells when that ends.
+                true => dock.light.wait_for_charge(),
+                false => dock.light.look_for_leftovers(&mut self.control),
+            }
+        }
+    }
+
+    /// On its cable and dongle the mouse is always the first one. On the dock it is where it was paired.
+    fn look_for_mouse(&mut self) {
+        let address = match &self.dock {
+            None => Some(Address::FirstMouse),
+            Some(dock) => {
+                let mut slots = dock.state.slots.iter();
+                let is_naga = |slot: &Option<_>| {
+                    slot.is_some_and(|mouse: tartarust_ipc::PairedMouse| {
+                        mouse.product == MouseProduct::NAGA_V3_PRO
+                    })
+                };
+                match slots.position(is_naga) {
+                    Some(0) => Some(Address::FirstMouse),
+                    Some(1) => Some(Address::SecondMouse),
+                    _ => None,
+                }
+            }
+        };
+        match (address, &self.mouse) {
+            (None, _) => self.mouse = None,
+            (Some(address), None) => {
+                let naga = &self.wishes.naga;
+                self.mouse = Some(MousePart::new(address, naga, self.are_keys_grabbed));
+            }
+            (Some(_), Some(_)) => {}
+        }
+    }
+
+    fn on_notice(&mut self, notice: Notice) {
+        // Before the first wishes nothing is known that could change. The start asks for all of it.
+        if !self.has_started {
+            return;
+        }
+        match notice {
+            Notice::LinkUp | Notice::LinkDown => {
+                if let Some(dock) = &mut self.dock {
+                    dock.read_slots(&mut self.control);
+                }
+                self.look_for_mouse();
+                match &mut self.mouse {
+                    Some(mouse) if notice == Notice::LinkUp => mouse.on_link_up(&mut self.control),
+                    Some(_) => self.on_mouse_lost(),
+                    None => {}
+                }
+            }
+            Notice::SidePlate(side_plate) => {
+                if let Some(mouse) = &mut self.mouse {
+                    mouse.state.side_plate = Some(side_plate);
+                }
+            }
+            Notice::Battery => {
+                if let Some(mouse) = &mut self.mouse {
+                    mouse.read_battery(&mut self.control);
+                }
+            }
+            Notice::Charging(is_charging) => {
+                if let Some(mouse) = &mut self.mouse {
+                    mouse.state.is_charging = is_charging;
+                    mouse.read_battery(&mut self.control);
+                }
+                if !is_charging {
+                    if let Some(dock) = &mut self.dock {
+                        dock.light.on_live_light_lost();
+                    }
+                    if let Some(mouse) = &mut self.mouse {
+                        mouse.on_charging_ended();
+                    }
+                }
+            }
+            Notice::MouseFound(product) => {
+                if let Some(dock) = &mut self.dock {
+                    dock.on_mouse_found(product, &mut self.control);
+                }
+            }
+            Notice::Paired => {
+                if let Some(dock) = &mut self.dock {
+                    dock.on_paired(&mut self.control);
+                }
+                self.look_for_mouse();
+            }
+        }
+    }
+
+    /// No release will come any more.
+    fn on_mouse_lost(&mut self) {
+        if let Some(mouse) = &mut self.mouse {
+            mouse.on_link_down();
+        }
+        if let Some(input) = &self.input {
+            input.send(InputMessage::ReleaseAll);
+        }
+    }
+
+    fn run_due(&mut self, now: Instant) {
+        let is_due = |deadline: Option<Instant>| deadline.is_some_and(|deadline| deadline <= now);
+        if let Some(dock) = &mut self.dock
+            && is_due(dock.deadline)
+        {
+            dock.give_up_pairing(&mut self.control);
+        }
+        if let Some(mouse) = &mut self.mouse
+            && is_due(mouse.deadline())
+        {
+            mouse.ask(&mut self.control);
+        }
+    }
+
+    /// Writes one setting and returns false if there is none to write.
+    fn write_next(&mut self) -> bool {
+        if !self.has_started {
+            return false;
+        }
+        let from_dock = self
+            .dock
+            .as_mut()
+            .and_then(|dock| dock.light.write_next(&mut self.control))
+            .map(|outcome| outcome.map(|()| Written::Light));
+        let written = from_dock.or_else(|| self.mouse.as_mut()?.write_next(&mut self.control));
+        match written {
+            None => return false,
+            Some(Ok(Written::ButtonGivenBack(code))) => {
+                if let Some(input) = &self.input {
+                    input.send(InputMessage::Release(code));
+                }
+            }
+            Some(Ok(Written::Light | Written::Button)) => {}
+            Some(Err(error)) if error.is_asleep() => self.on_mouse_lost(),
+            Some(Err(error)) if error.is_rejection() => {
+                tracing::warn!(link = ?self.link, %error, "the device refuses a setting");
+            }
+            Some(Err(error)) => {
+                tracing::warn!(link = ?self.link, %error, "a setting waits for the next message");
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Tells the engine and the input thread what has changed.
+    fn report(&mut self) {
+        let dock = self.dock.as_ref().map(|dock| dock.state.clone());
+        if let Some(state) = &dock
+            && dock != self.told.0
+        {
+            self.tell(LinkEvent::Dock(state.clone()));
+            self.told.0 = dock;
+        }
+
+        let mouse = self.mouse.as_ref().map(|mouse| MouseReport {
+            is_online: mouse.is_online,
+            state: mouse.state.clone(),
+        });
+        if mouse != self.told.1 {
+            let side_plate = |report: &Option<MouseReport>| report.as_ref()?.state.side_plate;
+            let has_new_plate = side_plate(&mouse) != side_plate(&self.told.1);
+            if let Some(input) = &self.input
+                && has_new_plate
+            {
+                input.send(InputMessage::SidePlate(side_plate(&mouse)));
+            }
+            self.told.1 = mouse.clone();
+            self.tell(LinkEvent::Mouse(mouse));
+        }
+    }
+
+    fn tell(&self, event: LinkEvent) {
+        let _ = self
+            .engine_sender
+            .send(EngineMessage::MouseLink(self.link, event));
+    }
+
+    /// Through the engine, so that the client gets the new state first.
+    fn answer(&mut self, outcome: Result<(), Refusal>, reply_sender: Reply) {
+        self.report();
+        let _ = self.engine_sender.send(EngineMessage::LinkAnswer {
+            outcome,
+            reply_sender,
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::input_thread::InputReceiver;
+    use evdev::KeyCode;
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+    use tartarust_hid::Transport;
+    use tartarust_hid::fake::FakeMouseLink;
+    use tartarust_ipc::{Effect, NagaControl, Pairing, Rgb};
+    use tartarust_protocol::naga::SidePlate;
+
+    const SPECTRUM: u8 = 3;
+    const STATIC: u8 = 1;
+    const DPI_UP: u8 = 0x0B;
+    const TILT_LEFT: u8 = 0x34;
+
+    struct Harness {
+        owner: Owner<FakeMouseLink>,
+        engine: Receiver<EngineMessage>,
+        input: InputReceiver,
+    }
+
+    impl Harness {
+        fn new(fake: &FakeMouseLink) -> Self {
+            Self::of(MouseLink::Dock, fake)
+        }
+
+        fn of(link: MouseLink, fake: &FakeMouseLink) -> Self {
+            let (engine_sender, engine) = mpsc::channel();
+            let control = MouseControl::over(Transport::over(fake.clone()));
+            let mut owner = Owner::new(link, control, engine_sender);
+            let (input_sender, input) = input_channel().unwrap();
+            owner.input = Some(input_sender);
+            Harness {
+                owner,
+                engine,
+                input,
+            }
+        }
+
+        /// Handles the message and does everything that follows.
+        fn send(&mut self, message: LinkMessage) {
+            assert!(self.owner.handle(message).is_continue());
+            self.owner.report();
+            while self.owner.write_next() {}
+            self.owner.report();
+        }
+
+        /// Returns the number of writes that followed.
+        fn writes_after(&mut self, fake: &FakeMouseLink, message: LinkMessage) -> usize {
+            let before = fake.writes().len();
+            self.send(message);
+            fake.writes().len() - before
+        }
+
+        fn notice(&mut self, notice: Notice) {
+            self.send(LinkMessage::Notice(notice));
+        }
+
+        fn events(&self) -> Vec<LinkEvent> {
+            let events = self.engine.try_iter().filter_map(|message| match message {
+                EngineMessage::MouseLink(_, event) => Some(event),
+                _ => None,
+            });
+            events.collect()
+        }
+
+        /// Whether the mouse was online, for each report about it.
+        fn reported_online(&self) -> Vec<bool> {
+            let reports = self.events().into_iter().filter_map(|event| match event {
+                LinkEvent::Mouse(report) => report.map(|report| report.is_online),
+                _ => None,
+            });
+            reports.collect()
+        }
+
+        fn has_released_all(&self) -> bool {
+            let messages: Vec<InputMessage> = self.input.messages.try_iter().collect();
+            messages
+                .iter()
+                .any(|message| matches!(message, InputMessage::ReleaseAll))
+        }
+    }
+
+    fn green(brightness: Option<u8>) -> LiveLight {
+        LiveLight {
+            effect: Some(Effect::Static {
+                color: Rgb::new(0, 255, 0),
+            }),
+            brightness,
+        }
+    }
+
+    fn dock_light(light: LiveLight) -> LinkMessage {
+        LinkMessage::Wishes(Wishes {
+            dock: light,
+            ..Wishes::default()
+        })
+    }
+
+    fn nothing() -> LinkMessage {
+        LinkMessage::Wishes(Wishes::default())
+    }
+
+    fn mouse_wishes(light: LiveLight, buttons: &[NagaControl]) -> LinkMessage {
+        let is_wanted = |button: &SpecialButton| buttons.contains(&button.control());
+        LinkMessage::Wishes(Wishes {
+            naga: NagaWishes {
+                light,
+                buttons: SpecialButton::all().filter(is_wanted).collect(),
+            },
+            ..Wishes::default()
+        })
+    }
+
+    #[test]
+    fn devices_without_settings_are_left_alone() {
+        for link in [MouseLink::Cable, MouseLink::Dongle, MouseLink::Dock] {
+            let fake = FakeMouseLink::new();
+            let mut harness = Harness::of(link, &fake);
+            let messages = [
+                nothing(),
+                LinkMessage::KeysGrabbed,
+                LinkMessage::Resumed,
+                LinkMessage::Notice(Notice::Charging(false)),
+                LinkMessage::Notice(Notice::LinkDown),
+                LinkMessage::Notice(Notice::LinkUp),
+                nothing(),
+            ];
+            for message in messages {
+                assert_eq!(harness.writes_after(&fake, message), 0, "{link:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_light_is_written_once_and_taken_back() {
+        let fake = FakeMouseLink::new();
+        let mut harness = Harness::new(&fake);
+        let mut writes = |message| harness.writes_after(&fake, message);
+        assert_eq!(writes(dock_light(green(Some(40)))), 2);
+        assert_eq!(fake.dock_light(), (STATIC, 40));
+        assert_eq!(writes(dock_light(green(Some(40)))), 0);
+        assert_eq!(writes(dock_light(green(Some(41)))), 1);
+        assert_eq!(writes(LinkMessage::Resumed), 2);
+
+        // As after Discard.
+        assert_eq!(writes(nothing()), 2);
+        assert_eq!(fake.dock_light(), (SPECTRUM, 0xFF));
+        assert!(fake.has_stored_settings());
+    }
+
+    #[test]
+    fn leftovers_of_a_killed_daemon_go() {
+        let fake = FakeMouseLink::new();
+        let mut killed = Harness::new(&fake);
+        killed.send(LinkMessage::KeysGrabbed);
+        killed.send(mouse_wishes(green(Some(9)), &[NagaControl::TiltLeft]));
+        killed.send(LinkMessage::Wishes(Wishes {
+            dock: green(None),
+            naga: killed.owner.wishes.naga.clone(),
+        }));
+        assert_eq!(fake.mouse_light(), (STATIC, 9));
+        assert_eq!(fake.dock_light().0, STATIC);
+        assert_eq!(fake.changed_buttons(), [TILT_LEFT]);
+
+        Harness::new(&fake).send(nothing());
+        assert_eq!(fake.mouse_light(), (SPECTRUM, 0));
+        assert_eq!(fake.dock_light(), (SPECTRUM, 0xFF));
+        assert!(fake.changed_buttons().is_empty());
+        assert!(fake.has_stored_settings());
+    }
+
+    #[test]
+    fn the_charge_is_shown_until_the_mouse_leaves_the_dock() {
+        for (light, expected) in [(LiveLight::default(), SPECTRUM), (green(None), STATIC)] {
+            let fake = FakeMouseLink::new();
+            fake.charge();
+            let mut harness = Harness::new(&fake);
+            let wishes = Wishes {
+                dock: light.clone(),
+                naga: NagaWishes {
+                    light,
+                    ..NagaWishes::default()
+                },
+            };
+            assert_eq!(harness.writes_after(&fake, LinkMessage::Wishes(wishes)), 0);
+
+            fake.end_charging();
+            harness.notice(Notice::Charging(false));
+            assert_eq!(fake.dock_light().0, expected);
+            assert_eq!(fake.mouse_light().0, expected);
+        }
+    }
+
+    #[test]
+    fn of_many_values_only_the_newest_is_written() {
+        let fake = FakeMouseLink::new();
+        let mut harness = Harness::new(&fake);
+        for level in 0..100 {
+            let _ = harness.owner.handle(dock_light(green(Some(level))));
+        }
+        assert_eq!(harness.writes_after(&fake, dock_light(green(Some(100)))), 2);
+        assert_eq!(fake.dock_light(), (STATIC, 100));
+    }
+
+    #[test]
+    fn a_refused_setting_is_not_sent_again_and_again() {
+        let fake = FakeMouseLink::new();
+        let mut harness = Harness::new(&fake);
+        harness.send(nothing());
+        fake.refuse();
+        assert_eq!(harness.writes_after(&fake, dock_light(green(Some(1)))), 2);
+        assert_eq!(harness.writes_after(&fake, dock_light(green(Some(1)))), 0);
+    }
+
+    #[test]
+    fn lost_answers_do_not_lose_a_setting() {
+        let fake = FakeMouseLink::new();
+        let mut harness = Harness::new(&fake);
+        harness.send(LinkMessage::KeysGrabbed);
+        harness.send(nothing());
+        fake.lose_answers(20);
+        harness.send(mouse_wishes(green(Some(9)), &[NagaControl::DpiUp]));
+        assert!(
+            fake.changed_buttons().is_empty(),
+            "it does not try for ever"
+        );
+        fake.lose_answers(0);
+        harness.notice(Notice::Battery);
+        assert_eq!(fake.mouse_light(), (STATIC, 9));
+        assert_eq!(fake.changed_buttons(), [DPI_UP]);
+    }
+
+    #[test]
+    fn a_sleeping_mouse_gets_its_settings_when_it_wakes() {
+        let fake = FakeMouseLink::new();
+        fake.fall_asleep();
+        let mut harness = Harness::new(&fake);
+        harness.send(LinkMessage::KeysGrabbed);
+        harness.send(mouse_wishes(green(Some(9)), &[NagaControl::DpiUp]));
+        assert_eq!(harness.reported_online(), [false]);
+        assert_eq!(fake.mouse_light(), (SPECTRUM, 0));
+
+        // It tells that it is there before it answers.
+        harness.notice(Notice::LinkUp);
+        assert!(harness.owner.mouse.as_ref().unwrap().deadline().is_some());
+        fake.wake();
+        harness
+            .owner
+            .run_due(Instant::now() + Duration::from_secs(1));
+        harness.send(LinkMessage::KeysGrabbed);
+        assert_eq!(harness.reported_online(), [true]);
+        assert_eq!(fake.mouse_light(), (STATIC, 9));
+        assert_eq!(fake.changed_buttons(), [DPI_UP]);
+
+        fake.fall_asleep();
+        fake.wake();
+        harness.notice(Notice::LinkUp);
+        assert_eq!(fake.mouse_light(), (STATIC, 9), "it had lost it");
+        assert_eq!(fake.changed_buttons(), [DPI_UP]);
+        assert!(fake.has_stored_settings());
+    }
+
+    #[test]
+    fn a_mouse_that_does_not_come_back_is_not_asked_for_ever() {
+        let fake = FakeMouseLink::new();
+        fake.fall_asleep();
+        let mut harness = Harness::new(&fake);
+        harness.send(nothing());
+        harness.notice(Notice::LinkUp);
+        let mouse = harness.owner.mouse.as_mut().unwrap();
+        mouse.on_link_down();
+        assert_eq!(mouse.deadline(), None);
+    }
+
+    /// The first command after that finds it out, before any notice.
+    #[test]
+    fn the_keys_of_a_mouse_that_is_gone_go_up() {
+        let fake = FakeMouseLink::new();
+        let mut harness = Harness::new(&fake);
+        harness.send(mouse_wishes(green(Some(1)), &[]));
+        assert!(!harness.has_released_all());
+        fake.fall_asleep();
+        harness.send(mouse_wishes(green(Some(2)), &[]));
+        assert!(harness.has_released_all());
+        assert_eq!(harness.reported_online(), [true, false]);
+
+        fake.wake();
+        harness.notice(Notice::LinkUp);
+        assert_eq!(fake.mouse_light(), (STATIC, 2));
+        harness.notice(Notice::LinkDown);
+        assert!(harness.has_released_all());
+    }
+
+    #[test]
+    fn a_button_sends_a_key_only_while_it_is_bound_and_grabbed() {
+        let fake = FakeMouseLink::new();
+        let mut harness = Harness::new(&fake);
+        let both = [NagaControl::DpiUp, NagaControl::TiltLeft];
+        harness.send(mouse_wishes(LiveLight::default(), &both));
+        assert!(
+            fake.changed_buttons().is_empty(),
+            "its key would reach the focused window"
+        );
+        harness.send(LinkMessage::KeysGrabbed);
+        assert_eq!(fake.changed_buttons(), [DPI_UP, TILT_LEFT]);
+
+        harness.send(mouse_wishes(LiveLight::default(), &both[..1]));
+        assert_eq!(fake.changed_buttons(), [DPI_UP]);
+        let released: Vec<InputMessage> = harness.input.messages.try_iter().collect();
+        assert!(
+            released
+                .iter()
+                .any(|message| matches!(message, InputMessage::Release(KeyCode::KEY_F19))),
+            "it may have been held"
+        );
+
+        assert!(harness.owner.handle(LinkMessage::Stop).is_break());
+        assert!(fake.changed_buttons().is_empty());
+        assert!(fake.has_stored_settings());
+    }
+
+    #[test]
+    fn the_input_thread_knows_the_side_plate() {
+        let fake = FakeMouseLink::new();
+        let mut harness = Harness::new(&fake);
+        let plates = |harness: &Harness| -> Vec<Option<SidePlate>> {
+            let messages = harness.input.messages.try_iter();
+            let plates = messages.filter_map(|message| match message {
+                InputMessage::SidePlate(plate) => Some(plate),
+                _ => None,
+            });
+            plates.collect()
+        };
+        harness.send(nothing());
+        assert_eq!(plates(&harness), [Some(SidePlate::Twelve)]);
+        harness.notice(Notice::SidePlate(SidePlate::None));
+        harness.notice(Notice::SidePlate(SidePlate::Six));
+        assert_eq!(
+            plates(&harness),
+            [Some(SidePlate::None), Some(SidePlate::Six)]
+        );
+
+        fake.fit_side_plate(3);
+        harness.notice(Notice::LinkUp);
+        assert_eq!(plates(&harness), [Some(SidePlate::Twelve)]);
+    }
+
+    fn naga() -> MouseProduct {
+        MouseProduct::NAGA_V3_PRO
+    }
+
+    /// As in the capture of a pairing.
+    #[test]
+    fn a_pairing_goes_as_in_the_capture() {
+        let fake = FakeMouseLink::without_mouse();
+        let mut harness = Harness::new(&fake);
+        harness.send(nothing());
+        let captured: [&[u8]; 5] = [
+            &[5, 9, 2, 1],
+            &[5, 0x37, 1],
+            &[5, 0x37, 2, 1, 0, 0xE8],
+            &[5, 0x36, 1],
+            &[5, 0x36, 2],
+        ];
+        // Found before anybody has asked for it, so it does not count.
+        harness.notice(Notice::decode(captured[2]).unwrap());
+        let (reply_sender, _reply) = oneshot::channel();
+        harness.send(LinkMessage::Pair(reply_sender));
+        for report in captured {
+            if let Some(notice) = Notice::decode(report) {
+                harness.notice(notice);
+            }
+        }
+        let is_paired = harness.owner.mouse.is_some();
+        let (reply_sender, _reply) = oneshot::channel();
+        harness.send(LinkMessage::Unpair(naga(), reply_sender));
+        assert!(is_paired && harness.owner.mouse.is_none());
+
+        let ids: Vec<u8> = fake.writes().iter().map(|write| write.command_id).collect();
+        assert_eq!(ids, [0x46, 0x41, 0x42]);
+        let mouse = naga();
+        let mut pairings: Vec<Pairing> = harness
+            .events()
+            .into_iter()
+            .filter_map(|event| match event {
+                LinkEvent::Dock(state) => Some(state.pairing),
+                _ => None,
+            })
+            .collect();
+        pairings.dedup();
+        assert_eq!(
+            pairings,
+            [
+                Pairing::Idle,
+                Pairing::Searching,
+                Pairing::Connecting { mouse },
+                Pairing::Paired { mouse },
+                Pairing::Idle
+            ]
+        );
+    }
+
+    #[test]
+    fn a_pairing_without_a_mouse_ends() {
+        let fake = FakeMouseLink::without_mouse();
+        let mut harness = Harness::new(&fake);
+        harness.send(nothing());
+        let (reply_sender, _reply) = oneshot::channel();
+        harness.send(LinkMessage::Pair(reply_sender));
+        let pairing = |harness: &Harness| harness.owner.dock.as_ref().unwrap().state.pairing;
+        harness.owner.run_due(Instant::now());
+        assert_eq!(pairing(&harness), Pairing::Searching);
+        harness
+            .owner
+            .run_due(Instant::now() + Duration::from_secs(60));
+        assert_eq!(pairing(&harness), Pairing::NotFound);
+
+        let dock = harness.owner.dock.as_mut().unwrap();
+        let mouse = naga();
+        assert_eq!(
+            dock.unpair(mouse, &mut harness.owner.control),
+            Err(Refusal::NoSuchMouse { mouse })
+        );
+        assert!(fake.writes().iter().all(|write| write.command_id != 0x42));
+    }
+
+    #[test]
+    fn a_link_ends_with_its_device() {
+        let fake = FakeMouseLink::new();
+        let (mut notices, reader) = UnixStream::pair().unwrap();
+        let (engine_sender, engine) = mpsc::channel();
+        let parts = LinkParts {
+            control: MouseControl::over(Transport::over(fake.clone())),
+            notices: reader,
+            keys: None,
+            grab: input::grab,
+        };
+        let mut link = MouseLinkThread::spawn(MouseLink::Dongle, parts, engine_sender);
+        let time_limit = Duration::from_secs(5);
+        let next_event = || loop {
+            if let EngineMessage::MouseLink(MouseLink::Dongle, event) =
+                engine.recv_timeout(time_limit).expect("an event")
+            {
+                return event;
+            }
+        };
+        let LinkEvent::Attached(messages) = next_event() else {
+            panic!("the first event has the way back");
+        };
+        messages.send(nothing()).unwrap();
+        assert!(matches!(next_event(), LinkEvent::Mouse(Some(report)) if report.is_online));
+        notices.write_all(&[5, 0x0E, 0, 0]).unwrap();
+        assert!(matches!(next_event(), LinkEvent::Mouse(Some(report))
+            if report.state.side_plate == Some(SidePlate::None)));
+
+        fake.unplug();
+        drop(notices);
+        let deadline = Instant::now() + time_limit;
+        while link.ended.try_recv().is_err() {
+            assert!(Instant::now() < deadline, "the link has not ended");
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+}

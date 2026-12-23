@@ -305,6 +305,7 @@ fn push_frame(frames: &mut Vec<Frame>, frame: Frame) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tartarust_ipc::MouseLink;
     use tartarust_protocol::control::GridKey;
 
     fn event(key: HoldKey, is_down: bool) -> ControlEvent {
@@ -327,7 +328,7 @@ mod tests {
         let now = Instant::now();
         let on_keypad = HoldKey::keypad(ControlId::Grid(GridKey::at(0).unwrap()));
         let on_mouse = HoldKey {
-            link: LinkKind::NagaCable,
+            link: LinkKind::Mouse(MouseLink::Cable),
             ..on_keypad
         };
 

@@ -1,5 +1,5 @@
-# Lets the user at the screen use the Razer Tartarus Pro (USB 1532:0244), the commands of the Razer Mouse
-# Dock Pro (1532:00a4) and /dev/uinput, so that the tartarust daemon can grab the keypad and type through
+# Lets the user at the screen use the Razer Tartarus Pro (USB 1532:0244), the Naga V3 Pro on its cable
+# (1532:00e7) and dongle (1532:00e8), the Mouse Dock Pro (1532:00a4) and /dev/uinput, so that the tartarust daemon can grab the keypad and type through
 # a virtual keyboard without root.
 #
 # "uaccess" gives the logged-in user access. systemd reads that tag in 73-seat-late.rules, so this file
@@ -11,4 +11,8 @@
 SUBSYSTEM=="input", ATTRS{idVendor}=="1532", ATTRS{idProduct}=="0244", TAG+="uaccess", GROUP="plugdev", MODE="0660"
 SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1532", ATTRS{idProduct}=="0244", TAG+="uaccess", GROUP="plugdev", MODE="0660"
 SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1532", ATTRS{idProduct}=="00a4", TAG+="uaccess", GROUP="plugdev", MODE="0660"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1532", ATTRS{idProduct}=="00e7", TAG+="uaccess", GROUP="plugdev", MODE="0660"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1532", ATTRS{idProduct}=="00e8", TAG+="uaccess", GROUP="plugdev", MODE="0660"
+# Only the keyboard of the side plate, which is interface 2. The pointer is on another one.
+SUBSYSTEM=="input", ENV{ID_VENDOR_ID}=="1532", ENV{ID_MODEL_ID}=="00a4|00e7|00e8", ENV{ID_USB_INTERFACE_NUM}=="02", TAG+="uaccess", GROUP="plugdev", MODE="0660"
 KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", GROUP="plugdev", MODE="0660", OPTIONS+="static_node=uinput"

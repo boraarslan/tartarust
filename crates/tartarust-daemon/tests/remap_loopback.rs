@@ -3,15 +3,22 @@
 
 mod support;
 
+use std::io::Write;
+use std::os::unix::net::UnixStream;
+
 use evdev::KeyCode;
 
+use tartarust_daemon::input;
+use tartarust_daemon::mouse_link::{LinkParts, MouseLinkThread};
+use tartarust_hid::fake::FakeMouseLink;
+use tartarust_hid::{MouseControl, Transport};
 use tartarust_ipc::config::Config;
 use tartarust_ipc::model::{BindAction, Macro, MacroStep, Profile, ThumbAxisMode};
-use tartarust_ipc::{ControlId, RemappedDevice};
+use tartarust_ipc::{ControlId, MouseLink, RemappedDevice};
 
 use support::{
     Loopback, build_keyboard, node_path, open_with_retry, press, release, source_node, tap,
-    uinput_available,
+    uinput_available, wait_until,
 };
 
 fn key(name: &str) -> BindAction {
@@ -269,4 +276,54 @@ fn two_nodes_feed_one_engine() {
         &[(KeyCode::KEY_ESC, 1), (KeyCode::KEY_ESC, 0)],
         "thumb node",
     );
+}
+
+#[test]
+fn side_plate_and_special_buttons_of_the_mouse_are_remapped() {
+    const DPI_UP: u8 = 0x0B;
+
+    if !uinput_available() {
+        return;
+    }
+    let mut config = Config::default_single();
+    let profile = config.naga.profiles.get_mut("default").unwrap();
+    for (control, action) in [("plate12-01", key("KEY_B")), ("dpi-up", key("KEY_F1"))] {
+        profile.base.insert(control.parse().unwrap(), action);
+    }
+    let mut loopback = Loopback::start(config);
+    let mut side_plate = build_keyboard("tartarust-test-plate");
+    let mouse = FakeMouseLink::new();
+    let (mut notices, reader) = UnixStream::pair().unwrap();
+    let parts = LinkParts {
+        control: MouseControl::over(Transport::over(mouse.clone())),
+        notices: reader,
+        keys: Some(source_node(&node_path(&mut side_plate), None)),
+        grab: input::grab_unchecked,
+    };
+    let link = MouseLinkThread::spawn(MouseLink::Dock, parts, loopback.engine_sender.clone());
+    // Written only after the grab.
+    wait_until("the bound button", || mouse.changed_buttons() == [DPI_UP]);
+
+    let typed = |code| [(code, 1), (code, 0)];
+    tap(&mut side_plate, KeyCode::KEY_1);
+    loopback.expect_keys(&typed(KeyCode::KEY_B), "a bound key of the plate");
+    tap(&mut side_plate, KeyCode::KEY_2);
+    loopback.expect_keys(&typed(KeyCode::KEY_2), "one without a bind types itself");
+    tap(&mut side_plate, KeyCode::KEY_F13);
+    loopback.expect_keys(&typed(KeyCode::KEY_F1), "DPI up");
+
+    press(&mut side_plate, KeyCode::KEY_1);
+    loopback.expect_keys(&[(KeyCode::KEY_B, 1)], "held");
+    notices.write_all(&[5, 0x0E, 4]).unwrap();
+    loopback.expect_keys(&[(KeyCode::KEY_B, 0)], "goes up with the plate");
+    release(&mut side_plate, KeyCode::KEY_1);
+    tap(&mut side_plate, KeyCode::KEY_1);
+    loopback.expect_keys(&typed(KeyCode::KEY_1), "the other plate has no bind");
+
+    drop(link);
+    assert!(
+        mouse.changed_buttons().is_empty(),
+        "the buttons are given back"
+    );
+    assert!(mouse.has_stored_settings());
 }

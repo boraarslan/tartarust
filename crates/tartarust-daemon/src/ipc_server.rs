@@ -15,14 +15,14 @@ use tokio::sync::{oneshot, watch};
 use tartarust_ipc::config::Config;
 use tartarust_ipc::{
     BUILD_VERSION, DaemonState, Edit, FocusState, Greeting, GreetingReply, KeyDelays,
-    MAX_LINE_BYTES, MouseProduct, PROTOCOL_VERSION, Problem, ProfileName, Refusal, RemappedDevice,
-    Request, ServerMessage,
+    MAX_LINE_BYTES, MouseLink, MouseProduct, PROTOCOL_VERSION, Problem, ProfileName, Refusal,
+    RemappedDevice, Request, ServerMessage,
 };
 use tartarust_protocol::ANALOG_KEY_COUNT;
 
-use crate::controls::ControlEvent;
-use crate::dock::DockEvent;
+use crate::controls::{ControlEvent, LinkKind};
 use crate::link::Attachment;
+use crate::mouse_link::LinkEvent;
 use crate::pipeline::WriteFrame;
 
 /// For a client that did not subscribe.
@@ -55,14 +55,14 @@ pub enum EngineMessage {
     PressureLost,
     /// The keypad is gone, and with it the releases of the keys it held.
     Detached,
-    /// The system is back from sleep, and every key counts as released.
-    Resumed,
+    /// The system is back from sleep, and every key of the link counts as released.
+    Resumed(LinkKind),
     Focus(FocusState),
     PairMouse(Reply),
     UnpairMouse(MouseProduct, Reply),
-    Dock(DockEvent),
+    MouseLink(MouseLink, LinkEvent),
     /// The engine passes it on after it has published what has changed.
-    DockAnswer {
+    LinkAnswer {
         outcome: Result<(), Refusal>,
         reply_sender: Reply,
     },

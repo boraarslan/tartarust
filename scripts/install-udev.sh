@@ -54,8 +54,8 @@ udevadm control --reload
 udevadm trigger --subsystem-match=input --subsystem-match=hidraw --subsystem-match=misc
 
 echo
-echo "Done. The Tartarus Pro, the Mouse Dock Pro's hidraw nodes and /dev/uinput should"
-echo "now be accessible to your user."
+echo "Done. The Tartarus Pro, the Naga V3 Pro (not its pointer), the Mouse Dock Pro and"
+echo "/dev/uinput should now be accessible to your user."
 echo
 echo "Note: on many distros the input event nodes and /dev/uinput already default"
 echo "to GROUP=input (mode 660). If your user is in the 'input' group, the daemon"

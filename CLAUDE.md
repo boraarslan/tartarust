@@ -58,8 +58,9 @@ cargo build --bin tartarust-ui && ./scripts/headless-screenshot.sh ./target/debu
   (`$XDG_RUNTIME_DIR/tartarust.sock`, override
   `TARTARUST_SOCKET`). Only grab the supported devices, matched by exact USB ID:
   the Tartarus Pro (`1532:0244`) and the Naga V3 Pro (`1532:00e7` cable,
-  `1532:00e8` dongle, `1532:00a4` Mouse Dock Pro). The daemon also owns the control node of the dock,
-  but never opens its input nodes: the pointer is there.
+  `1532:00e8` dongle, `1532:00a4` Mouse Dock Pro). Of the mouse and
+  the dock, the daemon opens only the keyboard node of the side plate (interface 2), never the pointer,
+  and it writes only live values, never what the device has stored.
 - **Tests never type on the desktop.** Press a key of a uinput keyboard only after it was grabbed; the
   helpers in `crates/tartarust-daemon/tests/support/mod.rs` check that.
 - CI (`.github/workflows/ci.yml`) gates on `cargo fmt --all --check`,
