@@ -1,20 +1,3 @@
-//! The `tartarust-daemon` binary entry point — the single device owner + IPC
-//! server. Lives in the lib (not a crate-local `main.rs`) so the workspace's
-//! root package can expose it as a thin `src/bin/` shim and one
-//! `cargo install --path .` ships every binary.
-//!
-//! Subcommands:
-//!   * `run` — discover + grab the device, load config, run the remap engine
-//!     AND the IPC server (the normal daemon mode).
-//!   * `discover` — list the Tartarus input nodes (no grab; safe).
-//!   * `discover-keys` — grab + print key events for building a config.
-//!
-//! Concurrency model: one tokio runtime hosts the IPC server and the signal
-//! handler. The engine is the single state authority on its own OS thread,
-//! consuming an `EngineMessage` channel fed by the input reader threads and the IPC
-//! tasks. The uinput output device and the hidraw device each have their own
-//! owner thread. Nothing shares the device behind a lock.
-
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -40,11 +23,8 @@ use crate::tray;
 
 const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Set true while the device is in DRIVER (analog) mode. Read by the grab-safety
-/// panic hook to decide whether it must send a best-effort NORMAL command before
-/// `abort()` — `abort()` skips Drop, and unlike a grab, fd-close does NOT take
-/// the device out of DRIVER mode (only an explicit NORMAL command does), so a
-/// panic in analog mode would otherwise strand the keypad mute until replug.
+/// Set while the device may be in DRIVER mode. Closing the fd does not leave that
+/// mode, so the panic hook has to send NORMAL before `abort()`.
 static ANALOG_ARMED: AtomicBool = AtomicBool::new(false);
 
 /// Razer Tartarus Pro remap + control daemon.
@@ -52,11 +32,11 @@ static ANALOG_ARMED: AtomicBool = AtomicBool::new(false);
 #[command(name = "tartarust-daemon", version, about)]
 struct Cli {
     #[command(subcommand)]
-    command: Cmd,
+    command: DaemonCommand,
 }
 
 #[derive(Debug, Subcommand)]
-enum Cmd {
+enum DaemonCommand {
     /// Run the remap engine + IPC server (the normal daemon mode).
     Run {
         /// Path to the config file. Defaults to the XDG config location.
@@ -69,8 +49,6 @@ enum Cmd {
     DiscoverKeys,
 }
 
-/// Binary entry point: parse args, dispatch to the subcommand. Called by the
-/// root package's `src/bin/tartarust-daemon.rs` shim.
 pub fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -79,19 +57,17 @@ pub fn main() -> Result<()> {
         )
         .init();
 
-    let cli = Cli::parse();
-    match cli.command {
-        Cmd::Run { config } => run(config),
-        Cmd::Discover => discover(),
-        Cmd::DiscoverKeys => discover_keys(),
+    let arguments = Cli::parse();
+    match arguments.command {
+        DaemonCommand::Run { config } => run(config),
+        DaemonCommand::Discover => discover(),
+        DaemonCommand::DiscoverKeys => discover_keys(),
     }
 }
 
-// ============================ config path ==============================
-
 fn default_config_path() -> Result<PathBuf> {
     let base = match std::env::var("XDG_CONFIG_HOME") {
-        Ok(xdg) if !xdg.is_empty() => PathBuf::from(xdg),
+        Ok(config_home) if !config_home.is_empty() => PathBuf::from(config_home),
         _ => {
             let home = std::env::var("HOME").context("HOME not set; pass --config")?;
             PathBuf::from(home).join(".config")
@@ -100,54 +76,29 @@ fn default_config_path() -> Result<PathBuf> {
     Ok(base.join("tartarust").join("config.toml"))
 }
 
-// ============================ run (daemon) =============================
-
 fn run(config_path: Option<PathBuf>) -> Result<()> {
-    // Grab-safety: while the device is grabbed, a panic on ANY thread (reader,
-    // engine, output) must tear down the whole process, not just that thread —
-    // otherwise the keypad stays grabbed (EVIOCGRAB held by the surviving
-    // process) and the user is locked out. Abort closes all fds, releasing the
-    // grab and destroying uinput. Installed only for the daemon mode.
     install_grab_safety_panic_hook();
 
     let config_path = match config_path {
-        Some(p) => p,
+        Some(explicit_path) => explicit_path,
         None => default_config_path()?,
     };
     let config = Config::load(&config_path).context("loading config")?;
     tracing::info!(path = %config_path.display(), profile = %config.default_profile, "config loaded");
 
-    // Do ALL fallible setup that can fail with an early `Err(?)` return BEFORE
-    // we grab the device or spawn the engine. Otherwise, a failure here would
-    // drop `output` whose `Drop` joins the output thread — and the engine thread
-    // holds an `out_tx` clone, so that join would DEADLOCK while still holding
-    // the EVIOCGRAB, locking the user out of the keypad. By front-loading the
-    // tokio-runtime build, the signal registration, and the socket bind, any
-    // failure happens while nothing is grabbed and no engine thread exists, so
-    // the handles drop cleanly.
-    let rt = tokio::runtime::Builder::new_multi_thread()
+    // Do the fallible setup before grabbing or spawning the engine: a later early
+    // return would drop `output`, whose Drop joins a thread that is still waiting
+    // on the engine's sender, and deadlock while the keypad is grabbed.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .context("building tokio runtime")?;
 
-    // Install the shutdown signal handlers NOW — before the DRIVER-mode entry
-    // and the grabs below. `tokio::signal::unix::signal()` registers the OS
-    // handler at creation time (it needs the runtime context, hence
-    // `rt.enter()`), so a SIGINT/SIGTERM/SIGHUP arriving anywhere in the
-    // remaining startup — device discovery, grabs, the awaited D-Bus tray
-    // registration — is QUEUED and drained by `wait_for_shutdown_signal`'s
-    // select, taking the normal NORMAL-restore shutdown path, instead of
-    // terminating the process at the default disposition. That default-
-    // disposition death runs no Drop, and in analog mode the device is already
-    // in DRIVER mode from the very start of setup: fd-close releases a grab
-    // but does NOT exit DRIVER mode (see [`ANALOG_ARMED`]), so the keypad
-    // would stay mute until replug. `SignalKind::interrupt()` replaces
-    // `tokio::signal::ctrl_c()` because `ctrl_c` only installs its handler
-    // when first polled — too late for this window. Tradeoff: a SIGTERM during
-    // a HUNG startup no longer kills the process — it is honored once the
-    // select is reached (SIGKILL remains the escape hatch).
-    let (mut sig_int, mut sig_term, mut sig_hup) = {
-        let _rt_guard = rt.enter();
+    // Registered before DRIVER mode and the grabs, so a signal during startup is
+    // queued: the default disposition runs no Drop and would leave DRIVER mode
+    // on. `ctrl_c()` only registers when first polled, which is too late.
+    let (mut interrupt_signal, mut terminate_signal, mut hangup_signal) = {
+        let _runtime_guard = runtime.enter();
         (
             signal(SignalKind::interrupt()).context("installing SIGINT handler")?,
             signal(SignalKind::terminate()).context("installing SIGTERM handler")?,
@@ -156,78 +107,27 @@ fn run(config_path: Option<PathBuf>) -> Result<()> {
     };
 
     let socket = tartarust_ipc::socket_path();
-    // `_socket_lock` is the single-instance startup lock; it must stay alive for
-    // the daemon's whole lifetime (the kernel releases it on process exit).
-    let (listener, _socket_lock) = rt
+    let (listener, _socket_lock) = runtime
         .block_on(ipc_server::bind(&socket))
         .context("binding IPC socket")?;
 
-    // Build the output (uinput) and device (hidraw) owner threads, so the grab
-    // below never drops physical events with nowhere to send them.
     let output = output::spawn().context("starting output device")?;
-    let out_tx = output.sender();
+    let output_sender = output.sender();
     let device = device::spawn();
 
-    // The engine channel: input readers + IPC tasks both feed it.
-    let (engine_tx, engine_rx) = mpsc::channel::<EngineMessage>();
+    let (engine_sender, engine_receiver) = mpsc::channel::<EngineMessage>();
 
-    // Acquire the physical input source(s). Digital mode grabs + reads the NKRO
-    // keyboard node. Analog (DRIVER) mode is HYBRID: the grid goes digitally
-    // silent (pressure only, synthesized by the analog source), but the
-    // thumb-area keys (thumb button = KEY_LEFTALT, thumbpad arrows) keep
-    // emitting classic digital reports on the boot keyboard interface — so
-    // analog mode ALSO grabs the keyboard nodes and reads the boot one, or
-    // thumb-area binds would be silently dead (raw events leaking to the OS).
-    // Every source feeds the SAME engine channel with `EngineMessage::Input`, so the
-    // engine, binds, Hypershift, and macros are identical on top of any path.
-    // The handles are kept alive for the daemon's lifetime and torn down
-    // explicitly before exit (see the shutdown block).
-    //
-    // `analog_ipc` carries the analog mode's live IPC wiring (pressure snapshot +
-    // SetActuation update channel) so the engine can serve `GetAnalogState` /
-    // `SetActuation`; `None` in digital mode.
-    //
-    // `grab_holds`: grabbed-but-unread keyboard nodes (analog mode's dupe
-    // suppressors). INVARIANT: a grabbed-but-unread `DeviceNode` owns the fd, and
-    // dropping it releases the EVIOCGRAB — the raw events would leak back to the
-    // OS. So `run` holds them until process exit (like the analog source handle);
-    // exit closes the fds and the kernel releases the grabs.
     let mut analog_ipc = None;
+    // Dropping a node releases its grab, so grabbed-but-unread nodes have to live
+    // until the process exits.
     let mut grab_holds: Vec<input::DeviceNode> = Vec::new();
     let analog = match config.input_mode {
         InputMode::Digital => {
-            // Discover + grab the physical nodes. From here on, an early `?`
-            // return that drops `output`/`device` could deadlock-on-join while
-            // grabbed — so there are deliberately NO `?` early-returns past this
-            // point until the engine is spawned. `discover_required` runs before
-            // any grab; `grab` failures abort the loop, but we have not yet handed
-            // `out_tx` to an engine thread, so the output thread's channel closes
-            // when `output` drops and its join completes.
             let nodes = input::discover_required()?;
-            // Grab ONLY keyboard nodes — but ALL of them. The Tartarus exposes
-            // TWO keyboard interfaces and the firmware SPLITS the keys across
-            // them: the 20-key grid arrives on the N-key-rollover keyboard
-            // (interface 1) while the entire thumb cluster — 8-way pad arrows
-            // and the thumb button's modifier bit — arrives ONLY on the 6KRO
-            // boot keyboard (interface 0). Verified by passive capture on
-            // fw v1.02 (2026-07-23); see `input::plan_grabs` for the full
-            // rationale. Earlier revisions skipped the boot node assuming it
-            // merely double-emitted interface 1's keys — which silently killed
-            // every thumb-area remap and leaked those keys past the grab to
-            // the focused window.
-            // Pointer/Other stay ungrabbed: grabbing the Pointer node would
-            // suppress the thumbpad's mouse movement/scroll, and grabbing the
-            // Other (consumer-control) node would swallow its keys (volume
-            // etc.) — both with no benefit, since neither is read.
-            // `input::grab` re-verifies the USB id is exactly the Tartarus Pro
-            // right before EVIOCGRAB (defense in depth). The selection lives in
-            // `input::plan_grabs` (pure + unit-tested with hand-built
-            // `(kind, interface)` tuples); here we only consume its
-            // index-aligned decision over the owned nodes.
             let plan = input::plan_grabs(
                 &nodes
                     .iter()
-                    .map(|n| (n.kind, n.interface))
+                    .map(|node| (node.kind, node.interface))
                     .collect::<Vec<_>>(),
             );
             if plan.warn_rollover {
@@ -237,9 +137,7 @@ fn run(config_path: Option<PathBuf>) -> Result<()> {
                      at 6 (grabbing the available keyboard node(s) as a fallback)"
                 );
             }
-            // Digital mode claims no keys for the analog source, so readers get
-            // an empty, never-written drop-set (the filter — and its single
-            // writer, the analog source — is a hybrid-analog concern).
+
             let no_drop: analog_source::ClaimedKeys = Arc::new(RwLock::new(HashSet::new()));
             let mut grabbed_any = false;
             for (mut node, do_grab) in nodes.into_iter().zip(plan.grab) {
@@ -251,9 +149,6 @@ fn run(config_path: Option<PathBuf>) -> Result<()> {
                     );
                     continue;
                 }
-                // `plan_grabs` grabs every keyboard node, so this cannot fire
-                // today; it guards against the plan and this loop ever
-                // disagreeing about the node list.
                 if !do_grab {
                     tracing::warn!(
                         path = %node.path.display(),
@@ -262,8 +157,7 @@ fn run(config_path: Option<PathBuf>) -> Result<()> {
                     continue;
                 }
                 input::grab(&mut node).context("grabbing device node")?;
-                // Reader thread forwards key events as EngineMessage::Input.
-                pipeline::spawn_reader(node, engine_tx.clone(), no_drop.clone());
+                pipeline::spawn_reader(node, engine_sender.clone(), no_drop.clone());
                 grabbed_any = true;
             }
             if !grabbed_any {
@@ -274,72 +168,36 @@ fn run(config_path: Option<PathBuf>) -> Result<()> {
             None
         }
         InputMode::Analog => {
-            // HYBRID: spawn the analog source FIRST — it owns the AnalogReader
-            // (entering DRIVER mode) and derives key-down/up from raw pressure,
-            // forwarding the same `EngineMessage::Input` events as the digital
-            // readers. `ANALOG_ARMED` arms the panic hook's NORMAL restore. The
-            // `?` here is only safe while NOTHING is grabbed yet: it happens
-            // before the engine thread takes `out_tx`, so `output`/`device` drop
-            // without a deadlock.
             tracing::info!(
                 "input_mode = analog: enabling DRIVER mode (hybrid: grid analog + \
                  thumb-area digital keys via evdev grab)"
             );
-            // Shared analog IPC plumbing: the snapshot the source writes + the
-            // channel SetActuation edits flow down. The engine gets clones below.
             let snapshot = analog_source::AnalogSnapshot::new();
-            let (update_tx, update_rx) = mpsc::channel::<analog_source::ActuationUpdate>();
-            // The LIVE claimed-key drop set for the digital readers below: every
-            // key the analog source can synthesize from pressure right now. The
-            // source is its single writer — `spawn` seeds it from the BUILT
-            // actuator before returning (so it mirrors exactly what analog
-            // synthesizes: entries the actuator skips claim nothing, and their
-            // digital events keep flowing) and republishes it after every
-            // applied SetActuation (which CAN change or remove a second_action
-            // key name — a startup-fixed set would keep dropping a key nothing
-            // synthesizes anymore, killing it until restart). A digital
-            // duplicate of a claimed key (spacebar: analog byte 19 AND possibly
-            // a digital boot-report key) must never double-feed the engine.
+            let (update_sender, update_receiver) =
+                mpsc::channel::<analog_source::ActuationUpdate>();
             let drop_keys: analog_source::ClaimedKeys = Arc::new(RwLock::new(HashSet::new()));
+            // Started before anything is grabbed, so this `?` cannot deadlock.
             let source = analog_source::spawn(
                 config.analog.clone(),
-                engine_tx.clone(),
-                // Hand the source the SAME global the panic hook reads, so
-                // arming/disarming DRIVER mode is visible to it from any thread.
+                engine_sender.clone(),
                 &ANALOG_ARMED,
                 snapshot.clone(),
-                update_rx,
+                update_receiver,
                 drop_keys.clone(),
             )
             .context("starting analog input source (is the device plugged in and accessible?)")?;
-            analog_ipc = Some((snapshot, update_tx));
+            analog_ipc = Some((snapshot, update_sender));
 
-            // Now the digital half: grab EVERY keyboard node (ungrabbed, the
-            // thumb-area raw events — or any digital dupe of an analog key —
-            // would leak to the OS) and read only the boot node, which carries
-            // the thumb events in DRIVER mode. `plan_grabs_analog` is the pure,
-            // unit-tested decision; this loop only consumes its index-aligned
-            // masks. Error discipline mirrors the digital arm: every `?` below
-            // fires before the engine thread takes `out_tx`, so dropping
-            // `output` joins cleanly. Additionally, any `?` from here drops
-            // `source`, whose Drop signals + joins the analog worker — running
-            // the reader's Drop on that thread's stack, i.e. the same NORMAL
-            // restore as the shutdown block's `stop_and_join`. The NORMAL-
-            // restore-on-every-exit invariant holds on every path.
             let nodes = input::discover_required()?;
             let plan = input::plan_grabs_analog(
                 &nodes
                     .iter()
-                    .map(|n| (n.kind, n.interface))
+                    .map(|node| (node.kind, node.interface))
                     .collect::<Vec<_>>(),
             );
             let mut read_any = false;
             for ((mut node, do_grab), do_read) in nodes.into_iter().zip(plan.grab).zip(plan.read) {
                 if !do_grab {
-                    // Only non-keyboard nodes are unplanned in analog mode:
-                    // grabbing the Pointer node would suppress the thumbpad's
-                    // mouse modes, and Other (consumer-control) keys pass
-                    // through — same rationale as digital mode.
                     tracing::debug!(
                         path = %node.path.display(),
                         kind = ?node.kind,
@@ -349,17 +207,9 @@ fn run(config_path: Option<PathBuf>) -> Result<()> {
                 }
                 input::grab(&mut node).context("grabbing device node")?;
                 if do_read {
-                    // Reader thread forwards the thumb-area digital keys as
-                    // EngineMessage::Input, minus the analog-claimed drop set.
-                    pipeline::spawn_reader(node, engine_tx.clone(), drop_keys.clone());
+                    pipeline::spawn_reader(node, engine_sender.clone(), drop_keys.clone());
                     read_any = true;
                 } else {
-                    // Grabbed as a pure dupe suppressor (e.g. the NKRO node, in
-                    // case it mirrors thumb events): its events reach neither
-                    // the OS nor the engine. INVARIANT: keep the node alive —
-                    // dropping it closes the fd, which releases the EVIOCGRAB
-                    // and leaks the raw events back to the OS. `grab_holds`
-                    // lives until process exit.
                     tracing::info!(
                         path = %node.path.display(),
                         "grabbed without reading (digital dupe suppressor in analog mode)",
@@ -377,106 +227,70 @@ fn run(config_path: Option<PathBuf>) -> Result<()> {
         }
     };
 
-    // Prime the device-info cache (connection state) before serving.
-    let info = device.query_info();
-    let _ = engine_tx.send(EngineMessage::DeviceInfo(info));
+    let device_info = device.query_info();
+    let _ = engine_sender.send(EngineMessage::DeviceInfo(device_info));
 
-    // Read the tray opt-out before `config` is moved into the engine below.
     let tray_enabled = config.tray;
 
-    // The engine runs on its own thread, owning all state + the output/device
-    // handles. It applies the startup profile's lighting once up. The handle is
-    // intentionally not joined (see the shutdown comment below).
     let mut engine = Engine::new(config);
-    // In analog mode, wire the live IPC handles so GetAnalogState/SetActuation
-    // reach the running source. Digital mode leaves them unset.
-    if let Some((snapshot, update_tx)) = analog_ipc.take() {
-        engine.set_analog_ipc(snapshot, update_tx);
+    if let Some((snapshot, update_sender)) = analog_ipc.take() {
+        engine.set_analog_ipc(snapshot, update_sender);
     }
-    // The shutdown channel: SIGINT/SIGTERM, the tray's Quit item, AND
-    // `Request::Shutdown` over IPC all feed the same select, so every exit
-    // takes the NORMAL-restore + grab-release path. Created before the engine
-    // spawns so the engine loop can signal it.
-    let (quit_tx, mut quit_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let (quit_sender, mut quit_receiver) = tokio::sync::mpsc::unbounded_channel::<()>();
     let _engine_thread = pipeline::spawn_engine(
         engine,
-        engine_rx,
-        out_tx,
+        engine_receiver,
+        output_sender,
         device,
         config_path,
         DAEMON_VERSION,
-        quit_tx.clone(),
+        quit_sender.clone(),
     );
 
-    // Run the pre-bound IPC server + signal handling on the runtime built above.
-    rt.block_on(async {
-        let server_tx = engine_tx.clone();
-        tokio::spawn(async move { ipc_server::serve(listener, server_tx).await });
+    runtime.block_on(async {
+        let server_sender = engine_sender.clone();
+        tokio::spawn(async move { ipc_server::serve(listener, server_sender).await });
 
-        // Per-application auto-switch: watch the focused window's app class and
-        // feed changes to the engine (which decides whether to switch profiles).
-        appfocus::spawn(engine_tx.clone());
+        appfocus::spawn(engine_sender.clone());
 
-        // Optional system tray. Spawned AFTER the device is grabbed and the IPC
-        // server is up. Its "Quit" item shuts the daemon down by sending on
-        // `quit_tx` (shared with SIGINT/SIGTERM and IPC Shutdown above). Keep
-        // `_tray_handle` bound for the rest of the daemon's life: dropping it
-        // would tear the tray service down.
+        // Dropping the handle tears the tray down.
         let _tray_handle = if tray_enabled {
-            tray::spawn(quit_tx).await
+            tray::spawn(quit_sender).await
         } else {
             tracing::info!("system tray disabled by config (tray = false)");
             None
         };
 
-        wait_for_shutdown_signal(&mut sig_int, &mut sig_term, &mut sig_hup, &mut quit_rx).await;
+        wait_for_shutdown_signal(
+            &mut interrupt_signal,
+            &mut terminate_signal,
+            &mut hangup_signal,
+            &mut quit_receiver,
+        )
+        .await;
     });
 
-    // Shutdown. In ANALOG mode we MUST restore NORMAL before `process::exit`
-    // (which skips Drop). The analog source's reader is owned by its worker
-    // thread, so cooperatively joining that thread runs the reader's Drop on its
-    // own stack — sending NORMAL with the proven re-enumeration recovery. The
-    // analog `poll()` has a timeout, so unlike the digital reader (which blocks
-    // forever in `fetch_events`) this thread IS joinable: `stop_and_join` signals
-    // it and waits. This is the deterministic happy-path NORMAL restore; the
-    // panic hook covers the abort path.
     tracing::info!("signal received; shutting down");
+    // `process::exit` skips Drop, so the analog source is joined first to
+    // restore NORMAL mode.
     if let Some(source) = analog {
         tracing::info!("restoring device to NORMAL mode (joining analog source)");
         source.stop_and_join();
     }
 
-    // Exit the process directly. We cannot cooperatively join the ENGINE thread:
-    // the reader threads (digital mode's NKRO reader; analog mode's thumb-area
-    // boot reader) block forever in `fetch_events()` on the idle grabbed device,
-    // holding `engine_tx` clones, so `engine_rx` never closes. Exiting closes
-    // those fds — the kernel releases every EVIOCGRAB (the read nodes AND the
-    // unread `grab_holds` dupe suppressors) and destroys the uinput device — so
-    // the only thing needing manual cleanup is the socket. (In analog mode the
-    // source is already joined above, restoring NORMAL; the engine thread is
-    // still detached for the same uniform-teardown reason.)
+    // The engine thread cannot be joined: reader threads block in `fetch_events`
+    // while holding its senders. Exiting closes their fds and releases the grabs.
     ipc_server::cleanup(&socket);
     std::process::exit(0);
 }
 
-/// Install a panic hook that aborts the whole process on any thread panic, after
-/// restoring device safety invariants that `abort()` would otherwise skip.
-///
-/// With the device grabbed, a panicking worker thread that merely unwinds would
-/// leave the rest of the process (and its `EVIOCGRAB`) alive — stranding the
-/// keypad. Chaining to the default hook (so the panic is still logged) then
-/// `abort()`ing guarantees fd close, which releases the grab and destroys the
-/// virtual device.
-///
-/// `abort()` also skips every `Drop`, including the analog `DriverModeGuard`'s
-/// NORMAL restore. For a grab, fd-close is enough (the kernel drops the grab);
-/// for DRIVER mode it is NOT — only an explicit NORMAL command exits it. So when
-/// [`ANALOG_ARMED`] is set we send a best-effort NORMAL here, before `abort()`,
-/// or a panic in analog mode would leave the keypad mute until replug.
+/// Aborts on any thread panic, since unwinding one thread would leave the process
+/// and its grab alive. `abort()` skips the Drop that leaves DRIVER mode, so the
+/// hook sends NORMAL first.
 fn install_grab_safety_panic_hook() {
     let default_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        default_hook(info);
+    std::panic::set_hook(Box::new(move |panic_info| {
+        default_hook(panic_info);
         if ANALOG_ARMED.load(Ordering::SeqCst) {
             eprintln!(
                 "tartarust-daemon: panic in analog mode — sending NORMAL before abort \
@@ -495,33 +309,21 @@ fn install_grab_safety_panic_hook() {
     }));
 }
 
-/// Await SIGINT, SIGTERM, SIGHUP, or a tray "Quit" request — whichever comes
-/// first. The three signal streams are created — and their OS handlers
-/// installed — by `run` right after the runtime is built, BEFORE any grab or
-/// DRIVER-mode entry, so a signal delivered mid-startup is queued and drained
-/// here instead of killing the process at the default disposition (which skips
-/// every Drop and would strand an analog-mode keypad in DRIVER mode — mute
-/// until replug). SIGHUP matters: closing the terminal the daemon was launched
-/// from must take this same shutdown path.
 async fn wait_for_shutdown_signal(
-    sig_int: &mut Signal,
-    sig_term: &mut Signal,
-    sig_hup: &mut Signal,
-    quit_rx: &mut tokio::sync::mpsc::UnboundedReceiver<()>,
+    interrupt_signal: &mut Signal,
+    terminate_signal: &mut Signal,
+    hangup_signal: &mut Signal,
+    quit_receiver: &mut tokio::sync::mpsc::UnboundedReceiver<()>,
 ) {
     tokio::select! {
-        _ = sig_int.recv() => {}
-        _ = sig_term.recv() => {}
-        _ = sig_hup.recv() => {}
-        // Tray "Quit". `Some(())` (NOT `None`) so that a closed channel — the
-        // tray was disabled or failed to start, dropping the only sender —
-        // *disables* this branch rather than firing it, leaving us waiting on the
-        // signals above. Without this guard the daemon would shut down on startup.
-        Some(()) = quit_rx.recv() => {}
+        _ = interrupt_signal.recv() => {}
+        _ = terminate_signal.recv() => {}
+        _ = hangup_signal.recv() => {}
+        // Matching `Some` disables this branch if the channel closes, instead of
+        // shutting down.
+        Some(()) = quit_receiver.recv() => {}
     }
 }
-
-// ============================ discover ================================
 
 fn discover() -> Result<()> {
     let nodes = input::discover_required()?;
@@ -540,19 +342,16 @@ fn discover() -> Result<()> {
 
 fn discover_keys() -> Result<()> {
     let nodes = input::discover_required()?;
-    // Same narrow grab surface as the daemon's run mode: keyboard nodes only,
-    // and skip the 6KRO boot keyboard when the NKRO node is present — both
-    // interfaces emit each keypress, so grabbing both prints every key twice.
     let plan = input::plan_grabs(
         &nodes
             .iter()
-            .map(|n| (n.kind, n.interface))
+            .map(|node| (node.kind, node.interface))
             .collect::<Vec<_>>(),
     );
     let grab_count = nodes
         .iter()
         .zip(&plan.grab)
-        .filter(|(n, g)| n.kind == NodeKind::Keyboard && **g)
+        .filter(|(node, planned)| node.kind == NodeKind::Keyboard && **planned)
         .count();
     println!("Grabbing {grab_count} Tartarus node(s). Press keys on the keypad.");
     println!("Each line is: <down|up|repeat>  <KEY_NAME>  (code <n>)");
@@ -566,8 +365,8 @@ fn discover_keys() -> Result<()> {
         input::grab(&mut node).context("grabbing device for discovery")?;
         handles.push(thread::spawn(move || print_keys(node.device)));
     }
-    for h in handles {
-        let _ = h.join();
+    for reader_thread in handles {
+        let _ = reader_thread.join();
     }
     Ok(())
 }
@@ -577,22 +376,22 @@ fn print_keys(mut device: Device) {
         match device.fetch_events() {
             Ok(events) => {
                 for event in events {
-                    if let EventSummary::Key(_, key, value) = event.destructure() {
+                    if let EventSummary::Key(_, key_code, value) = event.destructure() {
                         let edge = match value {
                             1 => "down",
                             0 => "up",
                             2 => "repeat",
                             other => {
-                                println!("?{other}   {key:?}  (code {})", key.0);
+                                println!("?{other}   {key_code:?}  (code {})", key_code.0);
                                 continue;
                             }
                         };
-                        println!("{edge:<6} {key:?}  (code {})", key.0);
+                        println!("{edge:<6} {key_code:?}  (code {})", key_code.0);
                     }
                 }
             }
-            Err(err) => {
-                eprintln!("read error: {err}");
+            Err(error) => {
+                eprintln!("read error: {error}");
                 return;
             }
         }

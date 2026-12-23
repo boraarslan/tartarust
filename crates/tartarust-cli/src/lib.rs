@@ -1,20 +1,6 @@
-//! `tartarust` — command-line client for the daemon.
-//!
-//! Lib-only crate: the whole binary lives here behind [`main`], and the
-//! workspace's root package exposes it as the `tartarust` bin via a thin
-//! `src/bin/` shim, so one `cargo install --path .` ships every binary.
-//!
-//! Two families of subcommands:
-//!   * **Device-owner passthroughs** (`discover`, `discover-keys`, `run`) shell
-//!     out to the `tartarust-daemon` binary — it is the process that grabs the
-//!     device. These need a terminal and are not socket calls.
-//!   * **Socket commands** (`ping`, `info`, `profile`, `lighting`, `brightness`)
-//!     talk to a running daemon over the `tartarust-ipc` Unix socket (newline-
-//!     delimited JSON) and print the reply.
-
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::Command as ProcCommand;
+use std::process::Command as ProcessCommand;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -29,14 +15,13 @@ use tartarust_ipc::{Request, Response};
 /// Command-line client for the Razer Tartarus Pro daemon.
 #[derive(Debug, Parser)]
 #[command(name = "tartarust", version, about)]
-struct Cli {
+struct CommandLine {
     #[command(subcommand)]
-    command: Cmd,
+    command: CliCommand,
 }
 
 #[derive(Debug, Subcommand)]
-enum Cmd {
-    // ---- device-owner passthroughs (shell out to the daemon) ----
+enum CliCommand {
     /// List the Tartarus Pro input nodes (does not grab; safe while in use).
     Discover,
     /// Print each key event from the keypad (for building your config).
@@ -48,7 +33,6 @@ enum Cmd {
         config: Option<PathBuf>,
     },
 
-    // ---- socket commands (talk to a running daemon) ----
     /// Liveness check.
     Ping,
     /// Show daemon + device info (firmware, serial, connection).
@@ -56,12 +40,12 @@ enum Cmd {
     /// Profile operations.
     Profile {
         #[command(subcommand)]
-        op: ProfileOp,
+        operation: ProfileOperation,
     },
     /// Lighting operations.
     Lighting {
         #[command(subcommand)]
-        op: LightingOp,
+        operation: LightingOperation,
     },
     /// Set the device brightness (0–255).
     Brightness {
@@ -77,12 +61,12 @@ enum Cmd {
     /// Macro operations.
     Macro {
         #[command(subcommand)]
-        op: MacroOp,
+        operation: MacroOperation,
     },
 }
 
 #[derive(Debug, Subcommand)]
-enum ProfileOp {
+enum ProfileOperation {
     /// List all profiles and which is active.
     List,
     /// Switch the active profile.
@@ -119,7 +103,7 @@ enum ProfileOp {
 }
 
 #[derive(Debug, Subcommand)]
-enum MacroOp {
+enum MacroOperation {
     /// List all macro names.
     List,
     /// Show one macro's full body (its steps).
@@ -130,7 +114,7 @@ enum MacroOp {
 }
 
 #[derive(Debug, Subcommand)]
-enum LightingOp {
+enum LightingOperation {
     /// Show the active profile's lighting.
     Get,
     /// Set the active profile's lighting effect.
@@ -143,25 +127,20 @@ enum LightingOp {
     },
 }
 
-/// Binary entry point: parse args, dispatch. Called by the root package's
-/// `src/bin/tartarust.rs` shim.
 pub fn main() -> Result<()> {
-    let cli = Cli::parse();
-    match cli.command {
-        // Passthroughs.
-        Cmd::Discover => run_daemon(&["discover".into()]),
-        Cmd::DiscoverKeys => run_daemon(&["discover-keys".into()]),
-        Cmd::Run { config } => {
-            let mut args = vec![OsString::from("run")];
+    let command_line = CommandLine::parse();
+    match command_line.command {
+        CliCommand::Discover => run_daemon(&["discover".into()]),
+        CliCommand::DiscoverKeys => run_daemon(&["discover-keys".into()]),
+        CliCommand::Run { config } => {
+            let mut arguments = vec![OsString::from("run")];
             if let Some(path) = config {
-                args.push("--config".into());
-                // OsString end-to-end: paths are arbitrary bytes on Linux, and
-                // a lossy conversion here would hand the daemon a mangled path.
-                args.push(path.into_os_string());
+                arguments.push("--config".into());
+                // Not lossy: paths are arbitrary bytes on Linux.
+                arguments.push(path.into_os_string());
             }
-            run_daemon(&args)
+            run_daemon(&arguments)
         }
-        // Socket commands run on a small tokio runtime.
         other => tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -170,43 +149,40 @@ pub fn main() -> Result<()> {
     }
 }
 
-async fn socket_command(cmd: Cmd) -> Result<()> {
+async fn socket_command(command: CliCommand) -> Result<()> {
     let socket = tartarust_ipc::socket_path();
-    match cmd {
-        Cmd::Ping => {
+    match command {
+        CliCommand::Ping => {
             print_response(send(&socket, &Request::Ping).await?);
         }
-        Cmd::Info => {
+        CliCommand::Info => {
             print_response(send(&socket, &Request::GetDeviceInfo).await?);
         }
-        Cmd::Profile { op } => match op {
-            ProfileOp::List => print_response(send(&socket, &Request::ListProfiles).await?),
-            ProfileOp::Switch { name } => {
+        CliCommand::Profile { operation } => match operation {
+            ProfileOperation::List => print_response(send(&socket, &Request::ListProfiles).await?),
+            ProfileOperation::Switch { name } => {
                 print_response(send(&socket, &Request::SwitchProfile { name }).await?)
             }
-            ProfileOp::Export { name, output } => export_profile(&socket, name, output).await?,
-            ProfileOp::Save => {
+            ProfileOperation::Export { name, output } => {
+                export_profile(&socket, name, output).await?
+            }
+            ProfileOperation::Save => {
                 print_response(send(&socket, &Request::SaveProfile { name: None }).await?)
             }
-            ProfileOp::Import {
+            ProfileOperation::Import {
                 file,
                 rename,
                 force,
                 no_save,
             } => import_profiles(&socket, &file, rename, force, no_save).await?,
         },
-        Cmd::Lighting { op } => match op {
-            LightingOp::Get => {
+        CliCommand::Lighting { operation } => match operation {
+            LightingOperation::Get => {
                 print_response(send(&socket, &Request::GetLighting { profile: None }).await?)
             }
-            LightingOp::Set { effect, color } => {
-                // Validate the args BEFORE any round-trip, so a bad --color
-                // errors cleanly even with no daemon running.
+            LightingOperation::Set { effect, color } => {
+                // Before any round-trip, so a bad --color errors even with no daemon running.
                 let effect = build_effect(&effect, color.as_deref())?;
-                // `set` changes only the effect — fetch the profile's current
-                // brightness first so it is preserved. Anything but a Lighting
-                // reply is fatal: exiting zero here would report success for a
-                // SetLighting that was never sent.
                 let brightness = match send(&socket, &Request::GetLighting { profile: None })
                     .await?
                 {
@@ -228,34 +204,30 @@ async fn socket_command(cmd: Cmd) -> Result<()> {
                 );
             }
         },
-        Cmd::Brightness { level } => {
+        CliCommand::Brightness { level } => {
             print_response(send(&socket, &Request::SetBrightness { level }).await?);
         }
-        Cmd::AutoSwitch { state } => {
+        CliCommand::AutoSwitch { state } => {
             let enabled = state == "on";
             print_response(send(&socket, &Request::SetAutoSwitch { enabled }).await?);
         }
-        Cmd::Macro { op } => match op {
-            MacroOp::List => print_response(send(&socket, &Request::ListMacros).await?),
-            MacroOp::Get { name } => {
+        CliCommand::Macro { operation } => match operation {
+            MacroOperation::List => print_response(send(&socket, &Request::ListMacros).await?),
+            MacroOperation::Get { name } => {
                 print_response(send(&socket, &Request::GetMacro { name }).await?)
             }
         },
-        // Passthroughs handled in main().
-        Cmd::Discover | Cmd::DiscoverKeys | Cmd::Run { .. } => unreachable!(),
+        CliCommand::Discover | CliCommand::DiscoverKeys | CliCommand::Run { .. } => unreachable!(),
     }
     Ok(())
 }
 
-/// `profile export`: fetch the bundle from the daemon and write it as TOML.
-/// With no `--output` the TOML goes to stdout (pipe-friendly, nothing else on
-/// stdout); with one, a confirmation line is printed instead.
+/// Without `--output`, stdout carries only the TOML so it can be piped.
 async fn export_profile(socket: &Path, name: String, output: Option<PathBuf>) -> Result<()> {
     match send(socket, &Request::ExportProfile { name: name.clone() }).await? {
         Response::ProfileExport(bundle) => {
             let toml = tartarust_ipc::bundle::to_toml(&bundle).map_err(anyhow::Error::msg)?;
             match output {
-                // `-o -` means stdout, mirroring `import -` reading stdin.
                 Some(path) if path != Path::new("-") => {
                     std::fs::write(&path, &toml)
                         .with_context(|| format!("writing {}", path.display()))?;
@@ -277,9 +249,6 @@ async fn export_profile(socket: &Path, name: String, output: Option<PathBuf>) ->
     }
 }
 
-/// `profile import`: parse the file, push the profile(s) into the daemon, and
-/// (unless `--no-save`) commit the daemon's config to disk so the import
-/// survives a restart — the point of moving profiles between installs.
 async fn import_profiles(
     socket: &Path,
     file: &Path,
@@ -292,6 +261,7 @@ async fn import_profiles(
     } else {
         std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?
     };
+
     let entries = match tartarust_ipc::bundle::parse(&text).map_err(anyhow::Error::msg)? {
         ImportSource::Bundle(bundle) => vec![(bundle.profile, bundle.macros)],
         ImportSource::Config(entries) => {
@@ -301,19 +271,17 @@ async fn import_profiles(
             entries
         }
     };
-    // SaveProfile persists the daemon's ENTIRE live config — including any
-    // unrelated session edits the user has deliberately not saved. Snapshot
-    // that state up front so the auto-save below can refuse to piggyback them.
+
+    // SaveProfile persists the whole live config, including session edits the user has not saved, so
+    // record whether there were any before importing.
     let had_unsaved = match send(socket, &Request::GetStatus).await? {
         Response::Status(status) => status.unsaved_changes,
         Response::Error { message } => bail!("querying daemon status: {message}"),
         other => bail!("unexpected daemon reply: {other:?} — daemon/CLI version mismatch?"),
     };
-    // Don't stop at a rejection: with a multi-profile config file, later
-    // profiles may import fine — and whatever DID land is live in the daemon,
-    // so the save step below must still run or the successes would silently
-    // evaporate on the next daemon restart. That is also why a TRANSPORT
-    // failure breaks instead of bubbling out with `?`.
+
+    // A failure must not skip the save below: the profiles that did import are live but unsaved. So a
+    // transport error breaks out of the loop instead of returning with `?`.
     let total = entries.len();
     let mut imported = 0usize;
     let mut failures = Vec::new();
@@ -348,21 +316,20 @@ async fn import_profiles(
                 failures.push(shown);
                 break;
             }
-            Err(e) => {
-                eprintln!("error: importing `{shown}`: {e:#}");
+            Err(error) => {
+                eprintln!("error: importing `{shown}`: {error:#}");
                 failures.push(shown);
                 break;
             }
         }
     }
+
     if imported > 0 {
         if no_save {
             println!(
                 "session-only (--no-save): `tartarust profile save` or the UI's Save keeps it"
             );
         } else if had_unsaved {
-            // Saving would commit those unrelated edits too — leave the
-            // decision to the user rather than silently widening the write.
             println!(
                 "NOT auto-saving: the daemon already holds unsaved session edits, and a save \
                  commits the whole config. Run `tartarust profile save` to persist everything, \
@@ -374,41 +341,35 @@ async fn import_profiles(
                     bail!("import applied but saving the config failed: {message}")
                 }
                 Ok(_) => println!("saved to the daemon's config"),
-                Err(e) => bail!(
-                    "import applied but saving failed: {e:#} — the imported profile(s) are \
+                Err(error) => bail!(
+                    "import applied but saving failed: {error:#} — the imported profile(s) are \
                      live but unsaved"
                 ),
             }
         }
     }
-    // The `break` arms above abandon the loop mid-file: name every profile
-    // that was never even sent, so the report accounts for the whole file
-    // rather than just the attempted prefix.
+
     let unattempted: Vec<String> = remaining.map(|(profile, _)| profile.name).collect();
     if !failures.is_empty() || !unattempted.is_empty() {
-        let mut msg = format!(
+        let mut message = format!(
             "{} of {total} profile(s) failed to import: {}",
             failures.len(),
             failures.join(", ")
         );
         if !unattempted.is_empty() {
-            msg.push_str(&format!(
+            message.push_str(&format!(
                 "; {} profile(s) not attempted after the error: {}",
                 unattempted.len(),
                 unattempted.join(", ")
             ));
         }
-        bail!(msg);
+        bail!(message);
     }
     Ok(())
 }
 
-/// Build an [`Effect`] from an effect name and optional hex color.
-///
-/// `--color` is rejected for effects that cannot carry one — silently
-/// accepting it would let the user believe the color took effect.
 fn build_effect(effect: &str, color: Option<&str>) -> Result<Effect> {
-    let parsed_color = color.map(parse_hex).transpose()?;
+    let parsed_color = color.map(parse_color).transpose()?;
     let need_color = || parsed_color.unwrap_or(Rgb::new(0, 255, 0));
     Ok(match effect {
         "none" | "spectrum" | "wave" if parsed_color.is_some() => bail!(
@@ -427,11 +388,11 @@ fn build_effect(effect: &str, color: Option<&str>) -> Result<Effect> {
             color: need_color(),
         },
         "breathing" => Effect::Breathing {
-            colors: parsed_color.map(|c| vec![c]).unwrap_or_default(),
+            colors: parsed_color.map(|parsed| vec![parsed]).unwrap_or_default(),
         },
         "starlight" => Effect::Starlight {
             speed: 2,
-            colors: parsed_color.map(|c| vec![c]).unwrap_or_default(),
+            colors: parsed_color.map(|parsed| vec![parsed]).unwrap_or_default(),
         },
         other => bail!(
             "unknown effect `{other}` (try: none, static, spectrum, wave, reactive, breathing, starlight)"
@@ -439,31 +400,29 @@ fn build_effect(effect: &str, color: Option<&str>) -> Result<Effect> {
     })
 }
 
-/// Parse `RRGGBB` (optionally `#RRGGBB`) into an [`Rgb`].
-fn parse_hex(s: &str) -> Result<Rgb> {
-    let s = s.strip_prefix('#').unwrap_or(s);
-    // Require hex digits only — `from_str_radix` alone would also accept a
-    // leading `+` per pair, silently misreading typos like `+1+2+3`.
-    if s.len() != 6 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
-        bail!("color must be 6 hex digits (RRGGBB), got `{s}`");
+fn parse_color(text: &str) -> Result<Rgb> {
+    let text = text.strip_prefix('#').unwrap_or(text);
+
+    // `from_str_radix` alone also accepts a leading `+`.
+    if text.len() != 6 || !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        bail!("color must be 6 hex digits (RRGGBB), got `{text}`");
     }
-    let byte = |i: usize| u8::from_str_radix(&s[i..i + 2], 16);
+
+    let channel_at = |offset: usize| u8::from_str_radix(&text[offset..offset + 2], 16);
     Ok(Rgb::new(
-        byte(0).context("bad red")?,
-        byte(2).context("bad green")?,
-        byte(4).context("bad blue")?,
+        channel_at(0).context("bad red")?,
+        channel_at(2).context("bad green")?,
+        channel_at(4).context("bad blue")?,
     ))
 }
 
-/// Print a response in a readable form, exiting non-zero on `Error`.
-fn print_response(resp: Response) {
-    match resp {
+fn print_response(response: Response) {
+    match response {
         Response::Error { message } => {
             eprintln!("error: {message}");
             std::process::exit(1);
         }
         other => {
-            // Pretty JSON is the most faithful rendering for a scriptable CLI.
             println!(
                 "{}",
                 serde_json::to_string_pretty(&other).unwrap_or_else(|_| format!("{other:?}"))
@@ -472,18 +431,10 @@ fn print_response(resp: Response) {
     }
 }
 
-/// Cap on one full request/reply round-trip in [`send`]. Generous because a
-/// degraded-but-alive device can legitimately hold a reply for several seconds
-/// (the daemon retries hidraw ioctls with multi-second kernel timeouts).
+/// Generous because a degraded device can hold a reply for several seconds while the daemon retries
+/// hidraw ioctls.
 const SEND_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Connect, send one request, read one response (newline-delimited JSON).
-///
-/// The whole round-trip is bounded by [`SEND_TIMEOUT`]: a wedged daemon (one
-/// whose listener still accepts but whose request loop is stuck, e.g. blocked
-/// in a device ioctl) must fail the command — `ping` especially — rather than
-/// hang it forever. Connect errors still surface immediately with their own
-/// context; only a genuine stall hits the timeout.
 async fn send(socket: &Path, request: &Request) -> Result<Response> {
     tokio::time::timeout(SEND_TIMEOUT, async {
         let stream = UnixStream::connect(socket).await.with_context(|| {
@@ -492,6 +443,7 @@ async fn send(socket: &Path, request: &Request) -> Result<Response> {
                 socket.display()
             )
         })?;
+
         let (read_half, mut write_half) = stream.into_split();
         let mut line = serde_json::to_string(request)?;
         line.push('\n');
@@ -500,7 +452,7 @@ async fn send(socket: &Path, request: &Request) -> Result<Response> {
 
         let mut reader = BufReader::new(read_half).lines();
         match reader.next_line().await? {
-            Some(resp) => Ok(serde_json::from_str(&resp)?),
+            Some(reply) => Ok(serde_json::from_str(&reply)?),
             None => bail!("daemon closed the connection without replying"),
         }
     })
@@ -513,12 +465,10 @@ async fn send(socket: &Path, request: &Request) -> Result<Response> {
     })?
 }
 
-/// Run the `tartarust-daemon` binary with `args`, inheriting stdio. Prefers a
-/// sibling binary next to this one, falling back to `PATH`.
-fn run_daemon(args: &[OsString]) -> Result<()> {
+fn run_daemon(arguments: &[OsString]) -> Result<()> {
     let program = sibling_daemon().unwrap_or_else(|| PathBuf::from("tartarust-daemon"));
-    let status = ProcCommand::new(&program)
-        .args(args)
+    let status = ProcessCommand::new(&program)
+        .args(arguments)
         .status()
         .with_context(|| {
             format!(
@@ -530,9 +480,9 @@ fn run_daemon(args: &[OsString]) -> Result<()> {
 }
 
 fn sibling_daemon() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    let dir = exe.parent()?;
-    let candidate = dir.join("tartarust-daemon");
+    let executable = std::env::current_exe().ok()?;
+    let directory = executable.parent()?;
+    let candidate = directory.join("tartarust-daemon");
     candidate.exists().then_some(candidate)
 }
 
@@ -541,19 +491,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_hex_accepts_plain_and_hash_prefixed() {
-        assert_eq!(parse_hex("a0b0c0").unwrap(), Rgb::new(0xA0, 0xB0, 0xC0));
-        assert_eq!(parse_hex("#FF0000").unwrap(), Rgb::new(0xFF, 0x00, 0x00));
+    fn parse_color_accepts_plain_and_hash_prefixed() {
+        assert_eq!(parse_color("a0b0c0").unwrap(), Rgb::new(0xA0, 0xB0, 0xC0));
+        assert_eq!(parse_color("#FF0000").unwrap(), Rgb::new(0xFF, 0x00, 0x00));
     }
 
     #[test]
-    fn parse_hex_rejects_signs_and_non_hex() {
-        // `from_str_radix` alone would accept these as Rgb(1,2,3) / Rgb(10,11,12).
-        assert!(parse_hex("+1+2+3").is_err());
-        assert!(parse_hex("+A0B0C").is_err());
-        assert!(parse_hex("gg0000").is_err());
-        assert!(parse_hex("12345").is_err());
-        assert!(parse_hex("1234567").is_err());
+    fn parse_color_rejects_signs_and_non_hexadecimal() {
+        assert!(parse_color("+1+2+3").is_err());
+        assert!(parse_color("+A0B0C").is_err());
+        assert!(parse_color("gg0000").is_err());
+        assert!(parse_color("12345").is_err());
+        assert!(parse_color("1234567").is_err());
     }
 
     #[test]
