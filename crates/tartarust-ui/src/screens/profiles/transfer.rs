@@ -33,7 +33,6 @@ pub async fn export_profile(
     let path = parse_path(file_path).ok_or("enter a destination path")?;
     let exported = store
         .read_with(context, |state, _| Bundle::of(&state.config, &name))
-        .map_err(|error| error.to_string())?
         .map_err(|refusal| refusal.to_string())?;
     let contents = exported.to_toml();
 

@@ -6,8 +6,8 @@ use std::time::Instant;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyView, Context, Div, Entity, FontWeight, ScrollDelta, ScrollWheelEvent, Stateful, Window,
-    div, px, transparent_black,
+    AnyView, Context, Div, Entity, FontWeight, ScrollDelta, ScrollEvent, Stateful, Window, div, px,
+    transparent_black,
 };
 use tartarust_ipc::{KeypadPresence, ProfileName};
 
@@ -127,7 +127,7 @@ impl Shell {
 
     fn zoom_on_scroll(
         &mut self,
-        event: &ScrollWheelEvent,
+        event: &ScrollEvent,
         _window: &mut Window,
         context: &mut Context<Self>,
     ) {
@@ -200,8 +200,8 @@ impl Render for Shell {
             .text_scaled(13.)
             .text_color(palette::ink())
             // In the capture phase, so a click on an input can focus it again afterwards.
-            .capture_any_mouse_down(|_, window, _| window.blur())
-            .on_scroll_wheel(context.listener(Self::zoom_on_scroll))
+            .capture_any_mouse_down(|_, window, app_context| window.blur(app_context))
+            .on_scroll(context.listener(Self::zoom_on_scroll))
             .child(self.masthead(&chrome, context))
             .child(self.tab_rail(context))
             .child(

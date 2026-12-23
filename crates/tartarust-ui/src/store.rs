@@ -50,7 +50,7 @@ pub fn connect(store: &Entity<AppState>, app_context: &mut App) {
                 };
 
                 let is_offline = link == Link::Offline;
-                let _ = store.update(context, |state, context| {
+                store.update(context, |state, context| {
                     if state.link != link {
                         context.notify();
                     }
@@ -91,13 +91,13 @@ async fn talk(store: &Entity<AppState>, client: Client, context: &mut AsyncApp) 
         }
     });
 
-    let _ = store.update(context, |state, context| {
+    store.update(context, |state, context| {
         state.connection = Some(Arc::new(writer));
         state.on_connected(daemon_build);
         send_next(state, context);
     });
     while let Ok(message) = messages.recv().await {
-        let _ = store.update(context, |state, context| {
+        store.update(context, |state, context| {
             // The calibration screen redraws itself.
             if !matches!(message, ServerMessage::Pressure { .. }) {
                 context.notify();
@@ -221,7 +221,7 @@ async fn control_daemon(store: &Entity<AppState>, action: ServiceAction, context
         .background_executor()
         .spawn(async move { service::control(action) })
         .await;
-    let _ = store.update(context, |state, context| {
+    store.update(context, |state, context| {
         state.start_failure = outcome.err().map(|error| error.to_string());
         context.notify();
     });

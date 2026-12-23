@@ -47,13 +47,12 @@ impl Gallery {
         let slider = byte_slider(192.);
         let drift_slider = byte_slider(64.);
         context
-            .subscribe(
-                &slider,
-                |gallery: &mut Self, _, SliderEvent::Change(value), context| {
+            .subscribe(&slider, |gallery: &mut Self, _, event, context| {
+                if let SliderEvent::Change(value) = event {
                     gallery.slider_value = value.start();
                     context.notify();
-                },
-            )
+                }
+            })
             .detach();
 
         Self {

@@ -10,8 +10,9 @@ description = "GPUI desktop UI for the Tartarus Pro (Synapse-style, original dar
 [dependencies]
 tartarust-ipc = { workspace = true }
 # Pinned exactly, because gpui breaks between patch versions.
-gpui = "=0.2.2"
-gpui-component = "=0.5.1"
+gpui = "=0.3.0"
+gpui_platform = { version = "=0.3.0", features = ["wayland", "x11"] }
+gpui-component = "=1.1.0"
 async-channel = "2"
 shlex = "1.3"
 tracing = { workspace = true }

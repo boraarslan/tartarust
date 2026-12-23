@@ -40,12 +40,11 @@ impl Lighting {
                 .default_value(f32::from(level))
         });
         context
-            .subscribe(
-                &brightness,
-                |lighting: &mut Self, _, SliderEvent::Change(value), context| {
+            .subscribe(&brightness, |lighting: &mut Self, _, event, context| {
+                if let SliderEvent::Change(value) = event {
                     lighting.set_brightness(value.start() as u8, context);
-                },
-            )
+                }
+            })
             .detach();
         context
             .observe_in(&store, window, |lighting, _, window, context| {

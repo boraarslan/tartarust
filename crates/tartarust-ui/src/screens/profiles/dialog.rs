@@ -122,11 +122,9 @@ impl TransferDialog {
                         .await
                     }
                     Transfer::Import { rename } => {
-                        let rename = rename
-                            .read_with(context, |input, _| input.value().trim().to_string())
-                            .ok()
-                            .filter(|name| !name.is_empty())
-                            .map(ProfileName::from);
+                        let rename =
+                            rename.read_with(context, |input, _| input.value().trim().to_string());
+                        let rename = (!rename.is_empty()).then(|| ProfileName::from(rename));
                         let options = ImportOptions { rename, overwrite };
                         transfer::import_profiles(&store, &file_path, options, context).await
                     }

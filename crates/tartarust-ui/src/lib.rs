@@ -11,9 +11,7 @@ mod shell;
 mod store;
 mod theme;
 
-use gpui::{
-    App, AppContext as _, Application, Bounds, WindowBounds, WindowDecorations, WindowOptions, size,
-};
+use gpui::{App, AppContext as _, Bounds, WindowBounds, WindowDecorations, WindowOptions, size};
 use gpui_component::Root;
 use tartarust_ipc::UI_WINDOW_CLASS;
 use tracing_subscriber::EnvFilter;
@@ -22,7 +20,7 @@ use crate::model::AppState;
 use crate::shell::Shell;
 use crate::theme::scaled;
 
-const DEFAULT_LOG_FILTER: &str = "info,naga=warn,blade_graphics=warn,zbus=warn";
+const DEFAULT_LOG_FILTER: &str = "info,naga=warn,gpui_renderer_wgpu=warn,wgpu_hal=warn,zbus=warn";
 
 pub fn run_app() {
     tracing_subscriber::fmt()
@@ -38,7 +36,7 @@ pub fn run_app() {
     }
     desktop::ensure_desktop_integration();
 
-    Application::new().run(|app_context: &mut App| {
+    gpui_platform::application().run(|app_context: &mut App| {
         gpui_component::init(app_context);
         theme::init(app_context);
 
@@ -52,20 +50,24 @@ pub fn run_app() {
         }
 
         let bounds = Bounds::centered(None, size(scaled(1280.), scaled(800.)), app_context);
+        let opened = app_context.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_decorations: Some(WindowDecorations::Client),
+                app_id: Some(UI_WINDOW_CLASS.into()),
+                ..Default::default()
+            },
+            move |window, app_context| {
+                let shell = app_context.new(|context| Shell::new(store.clone(), window, context));
+                app_context.new(|context| Root::new(shell, window, context))
+            },
+        );
         app_context
-            .open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    window_decorations: Some(WindowDecorations::Client),
-                    app_id: Some(UI_WINDOW_CLASS.into()),
-                    ..Default::default()
-                },
-                |window, app_context| {
-                    let shell =
-                        app_context.new(|context| Shell::new(store.clone(), window, context));
-                    app_context.new(|context| Root::new(shell, window, context))
-                },
-            )
-            .expect("failed to open the tartarust-ui window");
+            .spawn(async move |_| {
+                opened
+                    .await
+                    .expect("failed to open the tartarust-ui window");
+            })
+            .detach();
     });
 }

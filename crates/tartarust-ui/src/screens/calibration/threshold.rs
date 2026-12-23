@@ -72,9 +72,11 @@ impl ThresholdControl {
             .subscribe_in(
                 &slider,
                 window,
-                move |calibration, _, SliderEvent::Change(value), window, context| {
-                    let pressure = value.start().round() as u8;
-                    calibration.set_threshold(threshold, pressure, window, context);
+                move |calibration, _, event, window, context| {
+                    if let SliderEvent::Change(value) = event {
+                        let pressure = value.start().round() as u8;
+                        calibration.set_threshold(threshold, pressure, window, context);
+                    }
                 },
             )
             .detach();

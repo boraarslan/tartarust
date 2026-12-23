@@ -66,6 +66,9 @@ pub struct Hotplug {
 
 impl Hotplug {
     /// Needs a tokio runtime.
+    // The replacement of `AsyncFd::new` is `unsafe`, which this crate forbids. What it asks for holds: the
+    // socket keeps its file descriptor open until it is dropped.
+    #[expect(deprecated)]
     pub fn listen() -> Self {
         let monitor = MonitorBuilder::new()
             .and_then(|builder| builder.match_subsystem("hidraw"))
