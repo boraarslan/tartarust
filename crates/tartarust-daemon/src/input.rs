@@ -1,13 +1,17 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
-use evdev::raw_stream::{self, RawDevice};
+use evdev::raw_stream::RawDevice;
 use evdev::{KeyCode, RelativeAxisCode};
 
 use tartarust_protocol::{PRODUCT_ID, VENDOR_ID};
 
-/// USB `bInterfaceNumber` of the N-key rollover keyboard, which sends the grid. The thumb pad and the
-/// thumb button arrive on the boot keyboard, interface 0 (observed with firmware v1.02).
+const SYSFS_INPUT_DIRECTORY: &str = "/sys/class/input";
+
+/// USB `bInterfaceNumber` of the boot keyboard, which sends the thumb pad and the thumb button
+/// (recorded with firmware v1.02).
+pub const BOOT_INTERFACE: u8 = 0x00;
+/// USB `bInterfaceNumber` of the N-key rollover keyboard, which sends the grid.
 pub const NKRO_INTERFACE: u8 = 0x01;
 
 pub fn is_tartarus(device: &RawDevice) -> bool {
@@ -33,52 +37,35 @@ pub enum NodeKind {
     Other,
 }
 
+/// Opens only nodes with the keypad's USB id. An error means that one is there and cannot be opened.
 pub fn discover() -> anyhow::Result<Vec<DeviceNode>> {
     let mut nodes = Vec::new();
-    for (path, device) in raw_stream::enumerate() {
-        if is_tartarus(&device) {
-            let kind = classify(&device);
-            let interface = interface_number(&path);
-            tracing::info!(
-                path = %path.display(),
-                name = device.name().unwrap_or("<unnamed>"),
-                ?kind,
-                ?interface,
-                "found Tartarus Pro node",
-            );
-            nodes.push(DeviceNode {
-                path,
-                device,
-                kind,
-                interface,
-            });
+    for entry in std::fs::read_dir(SYSFS_INPUT_DIRECTORY)
+        .context("listing the input devices")?
+        .flatten()
+    {
+        let name = entry.file_name();
+        let is_event_node = name.to_string_lossy().starts_with("event");
+        let has_id = |file: &str, id: u16| {
+            std::fs::read_to_string(entry.path().join("device/id").join(file))
+                .is_ok_and(|text| u16::from_str_radix(text.trim(), 16) == Ok(id))
+        };
+        if is_event_node && has_id("vendor", VENDOR_ID) && has_id("product", PRODUCT_ID) {
+            let node = open_node(Path::new("/dev/input").join(&name)).context(
+                "the Tartarus Pro cannot be opened; is the udev rule installed? \
+                 (sudo scripts/install-udev.sh)",
+            )?;
+            tracing::debug!(path = %node.path.display(), kind = ?node.kind, interface = ?node.interface, "found Tartarus Pro node");
+            nodes.push(node);
         }
     }
     Ok(nodes)
 }
 
-pub fn discover_required() -> anyhow::Result<Vec<DeviceNode>> {
-    let nodes = discover().context("enumerating /dev/input")?;
-    if nodes.is_empty() {
-        bail!(
-            "no Tartarus Pro ({VENDOR_ID:#06x}:{PRODUCT_ID:#06x}) input nodes found.\n\
-             Either the device is unplugged, or /dev/input/event* is not readable by your user.\n\
-             Install the udev rule: sudo scripts/install-udev.sh (then re-login if prompted)."
-        );
-    }
-    Ok(nodes)
-}
-
 /// The nodes to grab. The pointer node is left alone, so that the wheel reaches the desktop.
-pub fn discover_keyboards() -> anyhow::Result<Vec<DeviceNode>> {
-    let mut nodes = discover_required()?;
+pub fn find_keyboards() -> anyhow::Result<Vec<DeviceNode>> {
+    let mut nodes = discover()?;
     nodes.retain(|node| node.kind == NodeKind::Keyboard);
-    if !nodes
-        .iter()
-        .any(|node| node.interface == Some(NKRO_INTERFACE))
-    {
-        tracing::warn!("the Tartarus Pro has no keyboard node for its grid");
-    }
     Ok(nodes)
 }
 
@@ -99,7 +86,7 @@ pub fn open_node(path: impl AsRef<std::path::Path>) -> anyhow::Result<DeviceNode
 
 fn interface_number(event_path: &Path) -> Option<u8> {
     let name = event_path.file_name()?;
-    let sysfs_path = Path::new("/sys/class/input").join(name).join("device");
+    let sysfs_path = Path::new(SYSFS_INPUT_DIRECTORY).join(name).join("device");
     let resolved = std::fs::canonicalize(sysfs_path).ok()?;
 
     // The USB interface directory is a few levels above the input device.

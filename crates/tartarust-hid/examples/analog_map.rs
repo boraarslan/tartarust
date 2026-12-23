@@ -61,7 +61,7 @@ fn main() -> Result<()> {
     };
 
     // Back to NORMAL when this goes out of scope.
-    let _control = KeypadControl::open(Transport::open, DeviceMode::Driver)?;
+    let _control = KeypadControl::open(Transport::open()?, DeviceMode::Driver)?;
 
     println!("DRIVER mode active on {}.", reader.input_path().display());
     println!("Press keypad keys ONE AT A TIME. Each release prints its byte index + peak.");

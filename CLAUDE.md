@@ -37,7 +37,7 @@ crates:
 ## Common commands
 
 ```sh
-cargo build --release        # all binaries (UI: gpui — needs libxkbcommon + fontconfig)
+cargo build --release        # all binaries (needs libudev; UI: gpui — needs libxkbcommon + fontconfig)
 cargo test --workspace       # unit + integration tests
 cargo install --path .       # installs tartarust-daemon, tartarust, tartarust-ui
 cargo build --bin tartarust-ui && ./scripts/headless-screenshot.sh ./target/debug/tartarust-ui

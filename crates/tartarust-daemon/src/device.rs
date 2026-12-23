@@ -1,14 +1,14 @@
 use std::ops::ControlFlow;
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::thread::{self, JoinHandle};
+use std::sync::mpsc::{Receiver, Sender};
 
-use tartarust_hid::{ControlNode, HidError, KeypadControl, Transport};
+use tartarust_hid::{ControlNode, KeypadControl, Transport};
 use tartarust_ipc::DeviceInfo;
 use tartarust_ipc::model::{Effect, LightingState, Rgb, WaveDirection};
 use tartarust_protocol::device::{self, DeviceMode};
 use tartarust_protocol::{RazerReport, lighting};
 
 use crate::ipc_server::EngineMessage;
+use crate::link::Attachment;
 
 /// Lighting works in both modes of the keypad (verified on hardware).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,90 +17,52 @@ pub enum DeviceCommand {
     ApplyLighting(LightingState),
     /// Writes only what was not written yet.
     UpdateLighting(LightingState),
+    /// The input thread has the keys for itself.
+    Grabbed,
     /// Does nothing if the keypad is in this mode already.
     SetMode(DeviceMode),
-    /// Leaves DRIVER mode and ends the thread.
+    /// Leaves DRIVER mode and ends the link.
     Stop,
 }
 
-/// The only owner of the keypad's control node. Nothing else in the daemon may wait for it, except
-/// at start and exit: a command can block for seconds. What it learns about the device goes to the
-/// engine as a message.
-pub struct DeviceThread {
-    pub commands: Sender<DeviceCommand>,
-    opened: Receiver<Result<(), HidError>>,
-    thread: JoinHandle<()>,
-}
-
-impl DeviceThread {
-    pub fn spawn<Node: ControlNode + 'static>(
-        open: impl FnMut() -> Result<Transport<Node>, HidError> + Send + 'static,
-        engine_sender: Sender<EngineMessage>,
-    ) -> Self {
-        let (commands, command_receiver) = mpsc::channel();
-        let (opened_sender, opened) = mpsc::channel();
-        let thread = thread::Builder::new()
-            .name("tartarust-device".into())
-            .spawn(
-                move || match KeypadControl::open(open, DeviceMode::Normal) {
-                    Ok(mut control) => {
-                        let _ = opened_sender.send(Ok(()));
-                        let device_info = read_info(&control.transport);
-                        let _ = engine_sender.send(EngineMessage::DeviceInfo(device_info));
-
-                        let mut writer = LightingWriter::default();
-                        while let Ok(command) = command_receiver.recv()
-                            && writer
-                                .handle(command, &command_receiver, &mut control)
-                                .is_continue()
-                        {}
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error, "cannot control the keypad; lighting disabled");
-                        let _ = opened_sender.send(Err(error));
-                    }
-                },
-            )
-            .expect("spawning device thread");
-
-        DeviceThread {
-            commands,
-            opened,
-            thread,
-        }
-    }
-
-    /// Returns once the keypad is in NORMAL mode, in which it may not have been after a crash.
-    pub fn wait_until_open(&self) -> Result<(), HidError> {
-        self.opened.recv().expect("the device thread reports once")
-    }
-
-    pub fn stop(self) {
-        let _ = self.commands.send(DeviceCommand::Stop);
-        let _ = self.thread.join();
-    }
-}
-
-/// Knows what the keypad was told last. A `None` is written with the next command.
-#[derive(Default)]
-struct LightingWriter {
+/// The only owner of the keypad's control node. Nothing else in the daemon may wait for it, except at
+/// the end: a command can block for seconds.
+pub struct Owner<Node: ControlNode> {
+    pub control: KeypadControl<Node>,
+    /// Set once the keys are grabbed.
+    mode: DeviceMode,
+    /// Sent to the engine then.
+    attachment: Option<Attachment>,
+    engine_sender: Sender<EngineMessage>,
+    /// What the keypad was told last. A `None` is written with the next command.
     written_effect: Option<Effect>,
     written_brightness: Option<u8>,
 }
 
-impl LightingWriter {
+impl<Node: ControlNode> Owner<Node> {
+    pub fn new(
+        control: KeypadControl<Node>,
+        mode: DeviceMode,
+        attachment: Attachment,
+        engine_sender: Sender<EngineMessage>,
+    ) -> Self {
+        Owner {
+            control,
+            mode,
+            attachment: Some(attachment),
+            engine_sender,
+            written_effect: None,
+            written_brightness: None,
+        }
+    }
+
     /// Returns when the keypad shows the newest wanted lighting. A slider produces values faster
     /// than the keypad takes them, about one in 16 ms, so older ones are skipped.
-    fn handle<Node, Open>(
+    pub fn handle(
         &mut self,
         command: DeviceCommand,
         newer_commands: &Receiver<DeviceCommand>,
-        control: &mut KeypadControl<Node, Open>,
-    ) -> ControlFlow<()>
-    where
-        Node: ControlNode,
-        Open: FnMut() -> Result<Transport<Node>, HidError>,
-    {
+    ) -> ControlFlow<()> {
         let mut commands = vec![command];
         let mut wanted = None;
         let mut is_uncertain = false;
@@ -109,15 +71,17 @@ impl LightingWriter {
             for command in commands.drain(..).chain(newer_commands.try_iter()) {
                 match command {
                     DeviceCommand::ApplyLighting(lighting) => {
-                        *self = LightingWriter::default();
+                        self.forget_lighting();
                         wanted = Some(lighting);
                     }
                     DeviceCommand::UpdateLighting(lighting) => wanted = Some(lighting),
-                    DeviceCommand::SetMode(mode) => {
-                        if let Err(error) = control.set_mode(mode) {
-                            tracing::warn!(%error, ?mode, "cannot set the keypad's mode");
+                    DeviceCommand::Grabbed => {
+                        self.set_mode(self.mode);
+                        if let Some(attachment) = self.attachment.take() {
+                            let _ = self.engine_sender.send(EngineMessage::Attached(attachment));
                         }
                     }
+                    DeviceCommand::SetMode(mode) => self.set_mode(mode),
                     DeviceCommand::Stop => return ControlFlow::Break(()),
                 }
             }
@@ -126,7 +90,7 @@ impl LightingWriter {
             };
 
             for report in reports {
-                if let Err(error) = control.transport.command(&report) {
+                if let Err(error) = self.control.transport.command(&report) {
                     tracing::warn!(%error, "the keypad did not confirm a lighting command");
                     is_uncertain |= !error.is_rejection();
                 }
@@ -134,9 +98,21 @@ impl LightingWriter {
         }
 
         if is_uncertain {
-            *self = LightingWriter::default();
+            self.forget_lighting();
         }
         ControlFlow::Continue(())
+    }
+
+    /// A failure is not the end: in analog mode the next grid key shows that the mode is wrong.
+    fn set_mode(&mut self, mode: DeviceMode) {
+        if let Err(error) = self.control.set_mode(mode) {
+            tracing::warn!(%error, ?mode, "cannot set the keypad's mode");
+        }
+    }
+
+    fn forget_lighting(&mut self) {
+        self.written_effect = None;
+        self.written_brightness = None;
     }
 
     /// Counts a setting as written before the outcome is known, so that a value the keypad refuses
@@ -154,7 +130,7 @@ impl LightingWriter {
     }
 }
 
-fn read_info<Node: ControlNode>(transport: &Transport<Node>) -> DeviceInfo {
+pub fn read_info<Node: ControlNode>(transport: &Transport<Node>) -> DeviceInfo {
     // An unplugged device keeps its fd open, so `connected` has to come from a
     // command that succeeds now.
     let firmware = transport
@@ -228,6 +204,7 @@ fn to_protocol_direction(direction: WaveDirection) -> lighting::WaveDirection {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc;
     use std::time::Duration;
     use tartarust_hid::fake::{Condition, FakeKeypad, Fault, SERIAL};
 
@@ -364,23 +341,27 @@ mod tests {
         LightingState { effect, brightness }
     }
 
-    type OpenFake = Box<dyn FnMut() -> Result<Transport<FakeKeypad>, HidError>>;
-
     struct Harness {
         keypad: FakeKeypad,
-        control: KeypadControl<FakeKeypad, OpenFake>,
-        writer: LightingWriter,
+        owner: Owner<FakeKeypad>,
+        engine_receiver: Receiver<EngineMessage>,
     }
 
     impl Harness {
-        fn new() -> Self {
+        fn new(mode: DeviceMode) -> Self {
             let keypad = FakeKeypad::new(Duration::ZERO);
-            let node = keypad.clone();
-            let open: OpenFake = Box::new(move || Ok(Transport::over(node.clone())));
+            let transport = Transport::over(keypad.clone());
+            let control = KeypadControl::open(transport, DeviceMode::Normal).unwrap();
+            let attachment = Attachment {
+                device_info: read_info(&control.transport),
+                commands: mpsc::channel().0,
+                analog: None,
+            };
+            let (engine_sender, engine_receiver) = mpsc::channel();
             Harness {
                 keypad,
-                control: KeypadControl::open(open, DeviceMode::Normal).unwrap(),
-                writer: LightingWriter::default(),
+                owner: Owner::new(control, mode, attachment, engine_sender),
+                engine_receiver,
             }
         }
 
@@ -392,16 +373,14 @@ mod tests {
                 command_sender.send(command).unwrap();
             }
             let first = command_receiver.recv().unwrap();
-            let _ = self
-                .writer
-                .handle(first, &command_receiver, &mut self.control);
+            let _ = self.owner.handle(first, &command_receiver);
             self.keypad.writes().split_off(earlier_writes)
         }
     }
 
     #[test]
     fn only_the_newest_lighting_and_only_changes_are_written() {
-        let mut harness = Harness::new();
+        let mut harness = Harness::new(DeviceMode::Normal);
         let waiting =
             (1..=50).map(|level| DeviceCommand::UpdateLighting(lighting(Effect::Spectrum, level)));
         assert_eq!(
@@ -424,7 +403,7 @@ mod tests {
 
     #[test]
     fn a_refused_value_is_not_repeated_but_a_lost_one_is() {
-        let mut harness = Harness::new();
+        let mut harness = Harness::new(DeviceMode::Normal);
         let update = |level| DeviceCommand::UpdateLighting(lighting(Effect::Spectrum, level));
 
         harness.keypad.fail_next([Fault::Rejected]);
@@ -441,23 +420,18 @@ mod tests {
     }
 
     #[test]
-    fn stopping_leaves_driver_mode() {
-        let keypad = FakeKeypad::new(Duration::ZERO);
-        let (engine_sender, engine_receiver) = mpsc::channel();
-        let node = keypad.clone();
-        let device_thread =
-            DeviceThread::spawn(move || Ok(Transport::over(node.clone())), engine_sender);
+    fn the_engine_gets_the_keypad_after_the_grab_and_in_the_right_mode() {
+        let mut harness = Harness::new(DeviceMode::Driver);
+        assert!(harness.engine_receiver.try_recv().is_err());
 
-        device_thread.wait_until_open().unwrap();
-        let Ok(EngineMessage::DeviceInfo(device_info)) = engine_receiver.recv() else {
-            panic!("expected the device report");
+        harness.write([DeviceCommand::Grabbed]);
+        assert_eq!(harness.keypad.mode(), DeviceMode::Driver);
+        let Ok(EngineMessage::Attached(attachment)) = harness.engine_receiver.try_recv() else {
+            panic!("expected the keypad");
         };
-        assert_eq!(device_info.serial.as_deref(), Some(SERIAL));
+        assert_eq!(attachment.device_info.serial.as_deref(), Some(SERIAL));
 
-        let driver_mode = DeviceCommand::SetMode(DeviceMode::Driver);
-        device_thread.commands.send(driver_mode).unwrap();
-        device_thread.stop();
-        let modes = [DeviceMode::Driver, DeviceMode::Normal].map(device::set_device_mode);
-        assert_eq!(keypad.writes(), modes);
+        drop(harness.owner);
+        assert_eq!(harness.keypad.mode(), DeviceMode::Normal);
     }
 }

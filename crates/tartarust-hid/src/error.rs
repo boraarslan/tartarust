@@ -61,6 +61,17 @@ impl HidError {
             if matches!(Status::from_u8(*status), Some(Status::Failure | Status::NotSupported)))
     }
 
+    /// The device was unplugged.
+    pub fn is_gone(&self) -> bool {
+        matches!(
+            self,
+            HidError::Ioctl {
+                source: nix::errno::Errno::ENODEV,
+                ..
+            }
+        )
+    }
+
     /// The device was busy with itself, and the command can be sent again.
     pub fn is_interruption(&self) -> bool {
         self.is_epipe_stall() || matches!(self, HidError::ShortRead { .. })

@@ -12,8 +12,9 @@ use tartarust_ipc::{
 
 use crate::analog_source::ActuationUpdate;
 use crate::device::DeviceCommand;
-use crate::input_thread::ActuationSender;
+use crate::input_thread::InputMessage;
 use crate::key_delay::KeyDelayHistogram;
+use crate::link::AnalogLink;
 use crate::macros::{MacroEvent, Playback, Progress};
 use crate::state::{AnalogConfig, AnalogKey, Config, InputMode};
 use crate::thumb_pad::{self, DirectionChange, ThumbPad};
@@ -70,8 +71,7 @@ pub struct Engine {
     device_info: DeviceInfo,
     pub key_delays: KeyDelayHistogram,
 
-    analog_snapshot: Option<std::sync::Arc<crate::analog_source::AnalogSnapshot>>,
-    actuation_sender: Option<ActuationSender>,
+    analog_link: Option<AnalogLink>,
 }
 
 impl Engine {
@@ -108,19 +108,35 @@ impl Engine {
                 connected: false,
             },
             key_delays: KeyDelayHistogram::default(),
-            analog_snapshot: None,
-            actuation_sender: None,
+            analog_link: None,
         }
     }
 
-    /// Called only in analog mode, before the engine thread starts.
-    pub fn set_analog_ipc(
-        &mut self,
-        snapshot: std::sync::Arc<crate::analog_source::AnalogSnapshot>,
-        actuation_sender: ActuationSender,
-    ) {
-        self.analog_snapshot = Some(snapshot);
-        self.actuation_sender = Some(actuation_sender);
+    pub fn attach(&mut self, device_info: DeviceInfo, analog: Option<AnalogLink>) {
+        self.device_info = device_info;
+        self.analog_link = analog;
+        self.send_actuation_points();
+    }
+
+    /// No key-up will arrive any more, so all keys go up.
+    pub fn detach(&mut self) -> Frame {
+        self.device_info.connected = false;
+        self.analog_link = None;
+        self.release_all()
+    }
+
+    fn send_actuation_points(&self) {
+        let Some(link) = &self.analog_link else {
+            return;
+        };
+        for (index_text, analog_key) in &self.analog.keys {
+            if let Ok(index) = index_text.parse::<usize>() {
+                link.input.send(InputMessage::Actuation(ActuationUpdate {
+                    index,
+                    settings: analog_key.clone(),
+                }));
+            }
+        }
     }
 
     pub fn active_profile(&self) -> &str {
@@ -136,10 +152,6 @@ impl Engine {
 
     pub fn hypershift_active(&self) -> bool {
         !self.hypershift_held_by.is_empty()
-    }
-
-    pub fn set_device_info(&mut self, device_info: DeviceInfo) {
-        self.device_info = device_info;
     }
 
     pub fn config_snapshot(&self) -> Config {
@@ -354,12 +366,6 @@ impl Engine {
         push_frame(&mut outcome.frames, frame);
     }
 
-    /// The keypad is gone or its nodes were revoked, so no key-up will arrive.
-    pub fn on_input_lost(&mut self) -> Frame {
-        self.device_info.connected = false;
-        self.release_all()
-    }
-
     /// Also stops every macro.
     pub fn release_all(&mut self) -> Frame {
         self.playbacks.clear();
@@ -566,7 +572,8 @@ impl Engine {
     }
 
     fn analog_state(&self) -> Response {
-        let (analog_active, pressures) = match &self.analog_snapshot {
+        let (analog_active, pressures) = match self.analog_link.as_ref().map(|link| &link.snapshot)
+        {
             Some(snapshot) if snapshot.is_active() => (true, snapshot.pressures()),
             _ => (false, Vec::new()),
         };
@@ -656,11 +663,11 @@ impl Engine {
         self.analog.keys.insert(index.to_string(), new_key.clone());
         // The analog source releases any key this edit orphans, so the engine
         // emits nothing.
-        if let Some(actuation_sender) = &self.actuation_sender {
-            actuation_sender.send(ActuationUpdate {
+        if let Some(link) = &self.analog_link {
+            link.input.send(InputMessage::Actuation(ActuationUpdate {
                 index: index as usize,
                 settings: new_key,
-            });
+            }));
         }
         (Response::Ack, vec![])
     }
@@ -675,16 +682,7 @@ impl Engine {
         self.profiles = saved.profiles;
         self.macros = saved.macros;
 
-        if let Some(actuation_sender) = &self.actuation_sender {
-            for (index_text, analog_key) in &self.analog.keys {
-                if let Ok(index) = index_text.parse::<usize>() {
-                    actuation_sender.send(ActuationUpdate {
-                        index,
-                        settings: analog_key.clone(),
-                    });
-                }
-            }
-        }
+        self.send_actuation_points();
 
         if !self.profiles.contains_key(&self.active_profile) {
             self.active_profile = self.configured_default.clone();
@@ -1102,6 +1100,7 @@ fn error_response(message: String) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::input_thread::input_channel;
     use evdev::EventType;
     use std::collections::BTreeMap;
     use tartarust_ipc::model::{Effect, LightingState, MacroStep, Rgb};
@@ -2209,8 +2208,12 @@ mod tests {
         use crate::analog_source::AnalogSnapshot;
         let mut engine = analog_engine();
         let snapshot = AnalogSnapshot::new();
-        let (update_sender, _update_receiver) = crate::input_thread::actuation_channel().unwrap();
-        engine.set_analog_ipc(snapshot.clone(), update_sender);
+        let (input, _input_receiver) = input_channel().unwrap();
+        let link = AnalogLink {
+            snapshot: snapshot.clone(),
+            input,
+        };
+        engine.attach(engine.device_info.clone(), Some(link));
 
         let (response, _) = engine.apply(Request::GetAnalogState, "t");
         if let tartarust_ipc::Response::AnalogState(state) = response {
@@ -2237,8 +2240,15 @@ mod tests {
         use crate::analog_source::AnalogSnapshot;
         let mut engine = analog_engine();
         let snapshot = AnalogSnapshot::new();
-        let (update_sender, update_receiver) = crate::input_thread::actuation_channel().unwrap();
-        engine.set_analog_ipc(snapshot, update_sender);
+        let (input, input_receiver) = input_channel().unwrap();
+        engine.attach(
+            engine.device_info.clone(),
+            Some(AnalogLink { snapshot, input }),
+        );
+        let Ok(InputMessage::Actuation(update)) = input_receiver.messages.try_recv() else {
+            panic!("a new link gets the actuation points");
+        };
+        assert_eq!(update.settings.actuation_point, 0x60);
 
         let (response, _) = engine.apply(
             Request::SetActuation {
@@ -2251,10 +2261,9 @@ mod tests {
             "t",
         );
         assert_eq!(response, Response::Ack);
-        let update = update_receiver
-            .updates
-            .try_recv()
-            .expect("an ActuationUpdate was sent");
+        let Ok(InputMessage::Actuation(update)) = input_receiver.messages.try_recv() else {
+            panic!("an update was sent");
+        };
         assert_eq!(update.index, 5);
         assert_eq!(update.settings.actuation_point, 0x40);
         assert_eq!(update.settings.key_name, "KEY_Q");
@@ -2312,14 +2321,15 @@ mod tests {
     #[test]
     fn lost_input_releases_keys_and_reads_as_disconnected() {
         let mut engine = single_profile_engine();
-        engine.set_device_info(DeviceInfo {
+        let device_info = DeviceInfo {
             firmware: Some("v1.02".into()),
             serial: None,
             connected: true,
-        });
+        };
+        engine.attach(device_info, None);
         engine.key(KeyCode::KEY_X, 1);
 
-        let released = engine.on_input_lost();
+        let released = engine.detach();
         assert_eq!(frame_keys(&released), vec![(KeyCode::KEY_X.0, 0)]);
         let (Response::Status(status), _) = engine.apply(Request::GetStatus, "t") else {
             panic!("expected status");
@@ -2331,7 +2341,7 @@ mod tests {
     fn a_direction_held_when_the_keypad_was_lost_works_again() {
         let mut engine = single_profile_engine();
         engine.key(KeyCode::KEY_UP, 1);
-        engine.on_input_lost();
+        engine.detach();
         let press = engine.key(KeyCode::KEY_UP, 1);
         assert_eq!(emitted_keys(&press), vec![(KeyCode::KEY_UP.0, 1)]);
     }
@@ -3153,7 +3163,7 @@ mod tests {
         let mut engine = macro_engine();
         engine.key(KeyCode::KEY_1, 1);
         assert_eq!(
-            frame_keys(&engine.on_input_lost()),
+            frame_keys(&engine.detach()),
             vec![(KeyCode::KEY_LEFTCTRL.0, 0)]
         );
         assert_eq!(engine.next_deadline(), None);
@@ -3243,7 +3253,7 @@ mod tests {
                         engine.apply(Request::SetThumbAxisMode { profile, mode }, "t");
                     }
                     3 if pick(5) == 0 => {
-                        keyboard.write(&[engine.on_input_lost()], &history);
+                        keyboard.write(&[engine.detach()], &history);
                         assert!(keyboard.down.is_empty(), "{history}");
                     }
                     _ => {

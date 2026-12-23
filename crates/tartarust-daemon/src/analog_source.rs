@@ -113,6 +113,7 @@ impl KeyActuator {
 }
 
 /// The device only sends frames on change, so held state persists between them.
+#[derive(Default)]
 pub struct Actuator {
     /// Sorted by byte index, which fixes the order of same-frame events.
     keys: Vec<(usize, KeyActuator)>,

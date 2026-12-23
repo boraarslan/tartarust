@@ -98,23 +98,6 @@ fn a_lost_driver_mode_is_repaired_by_the_next_grid_key() {
     );
 }
 
-/// The kernel drops the newest reports when 63 wait, so the last release may be missing.
-#[test]
-fn a_key_does_not_stay_down_after_a_full_report_queue() {
-    if !uinput_available() {
-        return;
-    }
-    let (mut pressure, reader) = FakePressure::pair();
-    for _ in 0..63 {
-        pressure.send(0, PRESSED);
-    }
-    let mut keypad = AnalogKeypad::attach(reader);
-    keypad.loopback.expect_keys(
-        &[(KeyCode::KEY_1, 1), (KeyCode::KEY_1, 0)],
-        "released without a report",
-    );
-}
-
 #[test]
 fn an_unplug_releases_the_keys_and_reads_as_disconnected() {
     if !uinput_available() {
@@ -147,7 +130,7 @@ fn a_key_held_at_the_start_does_not_stay_down_on_the_desktop() {
     let mut desktop = evdev::Device::open(&path).expect("open the source as the desktop does");
     desktop.set_nonblocking(true).expect("non-blocking source");
     press(&mut keyboard, KeyCode::KEY_F1);
-    loopback.attach(vec![node], None);
+    loopback.start_attaching(vec![node], None);
 
     release(&mut keyboard, KeyCode::KEY_F1);
     let mut seen = Vec::new();

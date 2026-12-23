@@ -1,10 +1,12 @@
+use std::convert::Infallible;
 use std::io;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::Instant;
 
 use evdev::InputEvent;
 use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::oneshot;
 
 use tartarust_ipc::{Request, Response};
 
@@ -13,30 +15,32 @@ use crate::engine::{Command, Engine, Frame};
 use crate::ipc_server::EngineMessage;
 use crate::services::ServiceRequest;
 
+/// Writes to the virtual keyboard.
+pub type WriteFrame = Box<dyn FnMut(&[InputEvent]) -> io::Result<()> + Send>;
+
 /// Where the engine sends its results. None of this waits. That is the rule for the
 /// whole engine thread: others may wait for it, but it waits for no device, disk or
 /// client, because every key press would wait with it.
-pub struct EngineOutputs<WriteFrame: FnMut(&[InputEvent]) -> io::Result<()>> {
-    /// Writes to the virtual keyboard.
-    pub write_frame: WriteFrame,
-    pub device: Sender<DeviceCommand>,
+pub struct EngineOutputs {
+    /// `None` until the virtual keyboard exists.
+    pub write_frame: Option<WriteFrame>,
+    /// `None` while no keypad is attached.
+    pub device: Option<Sender<DeviceCommand>>,
     pub services: UnboundedSender<ServiceRequest>,
 }
 
-pub fn spawn_engine<WriteFrame>(
+/// The receiver ends with the thread, which only happens after a panic.
+pub fn spawn_engine(
     mut engine: Engine,
     message_receiver: Receiver<EngineMessage>,
-    mut outputs: EngineOutputs<WriteFrame>,
+    mut outputs: EngineOutputs,
     daemon_version: &'static str,
-) -> JoinHandle<()>
-where
-    WriteFrame: FnMut(&[InputEvent]) -> io::Result<()> + Send + 'static,
-{
+) -> oneshot::Receiver<Infallible> {
+    let (alive_sender, ended) = oneshot::channel();
     thread::Builder::new()
         .name("tartarust-engine".into())
         .spawn(move || {
-            outputs.send_to_device([engine.active_lighting_command()]);
-
+            let _alive_sender = alive_sender;
             loop {
                 let received = match engine.next_deadline() {
                     Some(deadline) => message_receiver
@@ -93,7 +97,12 @@ where
                         outputs.send_to_device(device_commands);
                         let _ = reply_sender.send(response);
                     }
-                    EngineMessage::DeviceInfo(device_info) => engine.set_device_info(device_info),
+                    EngineMessage::Output(write_frame) => outputs.write_frame = Some(write_frame),
+                    EngineMessage::Attached(attachment) => {
+                        outputs.device = Some(attachment.commands);
+                        engine.attach(attachment.device_info, attachment.analog);
+                        outputs.send_to_device([engine.active_lighting_command()]);
+                    }
                     EngineMessage::FocusedApp(window_class) => {
                         outputs.send_to_device(engine.on_focused_app(&window_class));
                     }
@@ -101,28 +110,35 @@ where
                         // The keypad may have lost it with the power.
                         outputs.send_to_device([engine.active_lighting_command()]);
                     }
-                    EngineMessage::InputLost => {
-                        outputs.write_frames([engine.on_input_lost()]);
+                    EngineMessage::Detached => {
+                        outputs.device = None;
+                        outputs.write_frames([engine.detach()]);
                     }
                 }
             }
             tracing::debug!("engine thread exiting");
         })
-        .expect("spawning engine thread")
+        .expect("spawning engine thread");
+    ended
 }
 
-impl<WriteFrame: FnMut(&[InputEvent]) -> io::Result<()>> EngineOutputs<WriteFrame> {
+impl EngineOutputs {
     fn write_frames(&mut self, frames: impl IntoIterator<Item = Frame>) {
+        let Some(write_frame) = &mut self.write_frame else {
+            return;
+        };
         for frame in frames {
-            if let Err(error) = (self.write_frame)(&frame) {
+            if let Err(error) = write_frame(&frame) {
                 tracing::warn!(?error, "failed to write to the virtual keyboard");
             }
         }
     }
 
     fn send_to_device(&self, commands: impl IntoIterator<Item = DeviceCommand>) {
-        for command in commands {
-            let _ = self.device.send(command);
+        if let Some(device) = &self.device {
+            for command in commands {
+                let _ = device.send(command);
+            }
         }
     }
 
@@ -137,5 +153,36 @@ impl<WriteFrame: FnMut(&[InputEvent]) -> io::Result<()>> EngineOutputs<WriteFram
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::Config;
+    use evdev::KeyCode;
+
+    #[test]
+    fn a_panic_of_the_engine_is_noticed() {
+        let (engine_sender, engine_receiver) = std::sync::mpsc::channel();
+        let outputs = EngineOutputs {
+            write_frame: Some(Box::new(|_| panic!("a panic for the test"))),
+            device: None,
+            services: tokio::sync::mpsc::unbounded_channel().0,
+        };
+        let engine = Engine::new(Config::default_single());
+        let mut ended = spawn_engine(engine, engine_receiver, outputs, "test");
+        assert!(matches!(
+            ended.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+
+        let key = EngineMessage::Input {
+            code: KeyCode::KEY_A,
+            value: 1,
+            read_at: Instant::now(),
+        };
+        engine_sender.send(key).unwrap();
+        assert!(ended.blocking_recv().is_err());
     }
 }

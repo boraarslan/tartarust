@@ -60,7 +60,7 @@ fn main() -> Result<()> {
     println!("analog input interface: {}", reader.input_path().display());
 
     // Back to NORMAL when this goes out of scope.
-    let _control = KeypadControl::open(Transport::open, DeviceMode::Driver)?;
+    let _control = KeypadControl::open(Transport::open()?, DeviceMode::Driver)?;
 
     println!("\n>>> Polling interface 1 for analog frames for {CAPTURE_SECONDS}s. <<<");
     println!(">>> Press keys on the KEYPAD (not this terminal) to see pressure values. <<<\n");

@@ -12,6 +12,8 @@ use tokio::sync::oneshot;
 
 use tartarust_ipc::{Request, Response};
 
+use crate::link::Attachment;
+use crate::pipeline::WriteFrame;
 use crate::state::Config;
 
 /// Caps a client that never sends a newline: running out of memory would take
@@ -28,12 +30,14 @@ pub enum EngineMessage {
         read_at: Instant,
     },
     Ipc(Request, oneshot::Sender<Response>),
-    DeviceInfo(tartarust_ipc::DeviceInfo),
+    /// The virtual keyboard exists.
+    Output(WriteFrame),
+    /// The keypad was taken over.
+    Attached(Attachment),
     /// The focused window class; empty means no window has focus.
     FocusedApp(String),
-    /// Sent when an input source dies, so keys held at unplug do not stay stuck
-    /// on the virtual device.
-    InputLost,
+    /// The keypad is gone, and with it the releases of the keys it held.
+    Detached,
     /// The system is back from sleep, and every key counts as released.
     Resumed,
     SaveFinished {

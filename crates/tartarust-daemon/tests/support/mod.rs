@@ -12,19 +12,18 @@ use evdev::uinput::VirtualDevice;
 use evdev::{AttributeSet, Device, EventType, InputEvent, KeyCode, KeyEvent};
 use tokio::sync::mpsc::UnboundedReceiver;
 
-use tartarust_daemon::analog_source::{Actuator, AnalogSnapshot};
-use tartarust_daemon::device::{DeviceCommand, DeviceThread};
 use tartarust_daemon::engine::Engine;
 use tartarust_daemon::input::{self, DeviceNode};
-use tartarust_daemon::input_thread::{self, KeypadInput, PressureInput};
 use tartarust_daemon::ipc_server::{self, EngineMessage};
+use tartarust_daemon::link::{Link, LinkParts};
 use tartarust_daemon::output;
 use tartarust_daemon::pipeline::{self, EngineOutputs};
 use tartarust_daemon::services;
-use tartarust_daemon::state::{AnalogConfig, Config};
+use tartarust_daemon::state::Config;
 use tartarust_hid::fake::FakeKeypad;
 use tartarust_hid::{AnalogReader, Transport};
 use tartarust_ipc::{DaemonStatus, Request, Response};
+use tartarust_protocol::device;
 
 /// Set in CI, where a missing uinput has to fail instead of skipping the tests.
 const REQUIRE_UINPUT_VARIABLE: &str = "TARTARUST_REQUIRE_UINPUT";
@@ -94,20 +93,15 @@ pub fn source_node(path: &Path, interface: Option<u8>) -> DeviceNode {
     node
 }
 
-pub fn spawn_device(
-    keypad: &FakeKeypad,
-    engine_sender: &Sender<EngineMessage>,
-) -> Sender<DeviceCommand> {
-    let node = keypad.clone();
-    let open = move || Ok(Transport::over(node.clone()));
-    DeviceThread::spawn(open, engine_sender.clone()).commands
+/// Threads of a test run until its process ends, so that a failed test does not wait for them.
+fn start_link(parts: LinkParts<FakeKeypad>, engine_sender: &Sender<EngineMessage>) {
+    std::mem::forget(Link::spawn(parts, engine_sender.clone()));
 }
 
 /// The engine between real uinput devices.
 pub struct Loopback {
     pub keypad: FakeKeypad,
-    engine_sender: Sender<EngineMessage>,
-    device_sender: Sender<DeviceCommand>,
+    pub engine_sender: Sender<EngineMessage>,
     sink: Device,
 }
 
@@ -122,17 +116,17 @@ impl Loopback {
 
         let (engine_sender, engine_receiver) = mpsc::channel();
         let keypad = FakeKeypad::new(Duration::ZERO);
-        let device_sender = spawn_device(&keypad, &engine_sender);
         let outputs = EngineOutputs {
-            write_frame: move |frame: &[InputEvent]| virtual_keyboard.emit(frame),
-            device: device_sender.clone(),
+            write_frame: Some(Box::new(move |frame: &[InputEvent]| {
+                virtual_keyboard.emit(frame)
+            })),
+            device: None,
             services: tokio::sync::mpsc::unbounded_channel().0,
         };
         pipeline::spawn_engine(Engine::new(config), engine_receiver, outputs, "test");
         Loopback {
             keypad,
             engine_sender,
-            device_sender,
             sink,
         }
     }
@@ -144,26 +138,32 @@ impl Loopback {
         keyboard
     }
 
-    /// Returns when the nodes are grabbed or a held key delays the grab.
+    /// Returns when the keypad was taken over.
     pub fn attach(&self, nodes: Vec<DeviceNode>, reader: Option<AnalogReader>) {
-        let input = KeypadInput {
+        let earlier_writes = self.keypad.writes().len();
+        self.start_attaching(nodes, reader);
+        wait_until("the light of the attached keypad", || {
+            self.keypad.writes()[earlier_writes..].contains(&device::set_brightness(255))
+        });
+    }
+
+    pub fn start_attaching(&self, nodes: Vec<DeviceNode>, reader: Option<AnalogReader>) {
+        let parts = LinkParts {
+            transport: Transport::over(self.keypad.clone()),
             nodes,
-            pressure: reader.map(|reader| PressureInput {
-                reader,
-                actuator: Actuator::from_config(&AnalogConfig::default()),
-                snapshot: AnalogSnapshot::new(),
-                updates: input_thread::actuation_channel().unwrap().1,
-            }),
+            reader,
             grab: input::grab_unchecked,
         };
-        input_thread::spawn(
-            input,
-            self.engine_sender.clone(),
-            self.device_sender.clone(),
-        )
-        .recv()
-        .expect("the input thread reports once")
-        .expect("grab the source nodes");
+        start_link(parts, &self.engine_sender);
+    }
+
+    /// Makes the device thread send a command.
+    pub fn change_lighting(&self) {
+        let request = Request::SetBrightness { level: 9 };
+        let (reply_sender, _reply_receiver) = tokio::sync::oneshot::channel();
+        let _ = self
+            .engine_sender
+            .send(EngineMessage::Ipc(request, reply_sender));
     }
 
     /// Waits until `expected_count` key events arrived or the time is up.
@@ -256,14 +256,22 @@ impl TestDaemon {
         let (service_sender, service_receiver) = tokio::sync::mpsc::unbounded_channel();
         let (quit_sender, quit_receiver) = tokio::sync::mpsc::unbounded_channel();
         let outputs = EngineOutputs {
-            write_frame: move |frame: &[InputEvent]| {
+            write_frame: Some(Box::new(move |frame: &[InputEvent]| {
                 let _ = frame_sender.send(frame.to_vec());
                 Ok(())
-            },
-            device: spawn_device(&keypad, &engine_sender),
+            })),
+            device: None,
             services: service_sender,
         };
         pipeline::spawn_engine(Engine::new(config), engine_receiver, outputs, "test");
+
+        let parts = LinkParts {
+            transport: Transport::over(keypad.clone()),
+            nodes: Vec::new(),
+            reader: None,
+            grab: input::grab_unchecked,
+        };
+        start_link(parts, &engine_sender);
 
         let (ready_sender, ready_receiver) = mpsc::channel();
         let server_sender = engine_sender.clone();

@@ -54,28 +54,21 @@ impl HidrawNode {
     /// Locks the node. The device has one buffer for answers, so two programs would read each
     /// other's, and either could switch the mode under the other.
     pub fn open(path: &Path) -> Result<Self, HidError> {
-        let node = Self::open_without_lock(path)?;
-        node.file.try_lock().map_err(|error| match error {
-            TryLockError::WouldBlock => HidError::InUse {
-                path: path.to_path_buf(),
-            },
-            TryLockError::Error(source) => HidError::Io {
-                path: path.to_path_buf(),
-                source,
-            },
-        })?;
-        Ok(node)
-    }
-
-    pub(crate) fn open_without_lock(path: &Path) -> Result<Self, HidError> {
+        let to_error = |source| HidError::Io {
+            path: path.to_path_buf(),
+            source,
+        };
         let file = OpenOptions::new()
             .read(true)
             .write(true)
             .open(path)
-            .map_err(|source| HidError::Io {
+            .map_err(to_error)?;
+        file.try_lock().map_err(|error| match error {
+            TryLockError::WouldBlock => HidError::InUse {
                 path: path.to_path_buf(),
-                source,
-            })?;
+            },
+            TryLockError::Error(source) => to_error(source),
+        })?;
         tracing::debug!(node = %path.display(), "opened control interface");
         Ok(Self {
             file,
@@ -295,7 +288,6 @@ mod tests {
             HidrawNode::open(&path),
             Err(HidError::InUse { .. })
         ));
-        assert!(HidrawNode::open_without_lock(&path).is_ok());
 
         drop(owner);
         assert!(HidrawNode::open(&path).is_ok());

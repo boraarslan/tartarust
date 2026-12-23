@@ -48,7 +48,7 @@ pub fn cap_function(key_id: KeyId, action: Option<&BindAction>) -> String {
 pub struct AppState {
     pub offline: bool,
     pub status: Option<DaemonStatus>,
-    /// `connected` was read when the daemon started and does not follow hotplug.
+    /// As old as the last full load, so `connected` does not follow a replug.
     pub device: DeviceInfo,
 
     pub profiles: Vec<ProfileSummary>,

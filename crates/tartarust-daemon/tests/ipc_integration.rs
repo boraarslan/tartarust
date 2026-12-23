@@ -178,6 +178,6 @@ fn discard_brings_the_saved_light_back() {
 #[test]
 fn a_lost_keypad_reads_as_disconnected() {
     let daemon = start("lost");
-    daemon.engine_sender.send(EngineMessage::InputLost).unwrap();
+    daemon.engine_sender.send(EngineMessage::Detached).unwrap();
     assert!(!daemon.client.status().device_connected);
 }

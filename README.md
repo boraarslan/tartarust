@@ -28,6 +28,8 @@ socket.
   the box: the byte→key map is a device-family constant and ships built into
   the daemon (see [`docs/research/03-analog-actuation.md`](docs/research/03-analog-actuation.md)).
 
+The keypad can be plugged in, unplugged and replugged while the daemon runs.
+
 ## Architecture
 
 A Cargo workspace; core is cleanly split from UI.
@@ -56,8 +58,8 @@ cargo install --path .       # installs tartarust-daemon, tartarust, tartarust-u
 The bin targets live in the root `tartarust` package (thin shims over the member
 crates), so a single `cargo install` ships all three binaries.
 
-System deps (Arch): `libxkbcommon fontconfig` (linked by the GPUI UI; usually
-already installed) and a Vulkan driver at runtime, plus `cage` + `grim` for
+System deps (Arch): `libxkbcommon fontconfig` (linked by the GPUI UI) and
+`systemd-libs` (libudev, linked by the daemon), usually already installed, and a Vulkan driver at runtime, plus `cage` + `grim` for
 headless UI dev.
 
 ## Install
