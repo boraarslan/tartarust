@@ -103,7 +103,7 @@ nodes, in which case the daemon runs without the rule.
 ```sh
 # Inspect (safe — does not grab the device)
 tartarust discover            # list the Tartarus input nodes
-tartarust info                # firmware, serial, connection, active profile
+tartarust info                # firmware, serial, connection, key delays
 
 # Map your physical keys -> evdev names (for building binds)
 tartarust discover-keys       # grabs the keypad; prints KEY_* per press; Ctrl-C

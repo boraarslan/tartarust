@@ -40,6 +40,7 @@ pub enum Request {
     GetStatus,
 
     GetDeviceInfo,
+    GetKeyDelays,
 
     ListProfiles,
     GetProfile {
@@ -161,6 +162,7 @@ pub enum Response {
     Status(DaemonStatus),
     Ack,
     DeviceInfo(DeviceInfo),
+    KeyDelays(KeyDelays),
     Profiles(ProfileList),
     Profile(Profile),
     ProfileExport(ProfileExport),
@@ -175,6 +177,16 @@ pub enum Response {
     Error {
         message: String,
     },
+}
+
+/// How long keys took from being read to being written to the virtual keyboard, since the
+/// daemon started. The median and the percentile are upper bounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyDelays {
+    pub measured_keys: u64,
+    pub median_microseconds: u64,
+    pub percentile_99_microseconds: u64,
+    pub slowest_microseconds: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -270,6 +282,7 @@ mod tests {
                 Request::Ping
                 | Request::GetStatus
                 | Request::GetDeviceInfo
+                | Request::GetKeyDelays
                 | Request::ListProfiles
                 | Request::GetProfile { .. }
                 | Request::CreateProfile { .. }
@@ -302,6 +315,7 @@ mod tests {
             Request::Ping,
             Request::GetStatus,
             Request::GetDeviceInfo,
+            Request::GetKeyDelays,
             Request::ListProfiles,
             Request::GetProfile { name: "fps".into() },
             Request::CreateProfile { name: "fps".into() },
@@ -383,6 +397,7 @@ mod tests {
                 | Response::Status(_)
                 | Response::Ack
                 | Response::DeviceInfo(_)
+                | Response::KeyDelays(_)
                 | Response::Profiles(_)
                 | Response::Profile(_)
                 | Response::ProfileExport(_)
@@ -409,6 +424,12 @@ mod tests {
                 firmware: Some("1.5".into()),
                 serial: Some("SN123".into()),
                 connected: true,
+            }),
+            Response::KeyDelays(KeyDelays {
+                measured_keys: 4,
+                median_microseconds: 16,
+                percentile_99_microseconds: 32,
+                slowest_microseconds: 40,
             }),
             Response::Profiles(ProfileList {
                 profiles: vec![ProfileSummary {

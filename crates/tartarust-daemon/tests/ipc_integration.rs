@@ -59,6 +59,12 @@ fn requests_are_answered() {
         panic!("expected the device");
     };
     assert_eq!(device_info.firmware.as_deref(), Some("v1.02"));
+
+    daemon.key_delay(evdev::KeyCode::KEY_X);
+    let Response::KeyDelays(delays) = daemon.client.request(&Request::GetKeyDelays) else {
+        panic!("expected the key delays");
+    };
+    assert_eq!(delays.measured_keys, 2, "a press and a release");
 }
 
 #[test]

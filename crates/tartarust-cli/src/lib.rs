@@ -35,7 +35,7 @@ enum CliCommand {
 
     /// Liveness check.
     Ping,
-    /// Show daemon + device info (firmware, serial, connection).
+    /// Show daemon + device info (firmware, serial, connection, key delays).
     Info,
     /// Profile operations.
     Profile {
@@ -157,6 +157,7 @@ async fn socket_command(command: CliCommand) -> Result<()> {
         }
         CliCommand::Info => {
             print_response(send(&socket, &Request::GetDeviceInfo).await?);
+            print_response(send(&socket, &Request::GetKeyDelays).await?);
         }
         CliCommand::Profile { operation } => match operation {
             ProfileOperation::List => print_response(send(&socket, &Request::ListProfiles).await?),

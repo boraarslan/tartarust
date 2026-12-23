@@ -11,6 +11,7 @@ use tartarust_ipc::{
 };
 
 use crate::device::DeviceCommand;
+use crate::key_delay::KeyDelayHistogram;
 use crate::macros::{MacroEvent, Playback, Progress};
 use crate::state::{AnalogConfig, AnalogKey, Config, InputMode};
 
@@ -63,6 +64,7 @@ pub struct Engine {
     playbacks: Vec<Playback>,
 
     device_info: DeviceInfo,
+    pub key_delays: KeyDelayHistogram,
 
     analog_snapshot: Option<std::sync::Arc<crate::analog_source::AnalogSnapshot>>,
     actuation_sender: Option<std::sync::mpsc::Sender<crate::analog_source::ActuationUpdate>>,
@@ -100,6 +102,7 @@ impl Engine {
                 serial: None,
                 connected: false,
             },
+            key_delays: KeyDelayHistogram::default(),
             analog_snapshot: None,
             actuation_sender: None,
         }
@@ -434,6 +437,7 @@ impl Engine {
                 vec![],
             ),
             Request::GetDeviceInfo => (Response::DeviceInfo(self.device_info.clone()), vec![]),
+            Request::GetKeyDelays => (Response::KeyDelays(self.key_delays.summary()), vec![]),
             Request::ListProfiles => {
                 let profiles = self
                     .profiles

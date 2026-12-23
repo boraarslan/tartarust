@@ -7,6 +7,7 @@ pub mod device;
 pub mod engine;
 pub mod input;
 pub mod ipc_server;
+pub mod key_delay;
 pub mod macros;
 pub mod output;
 pub mod pipeline;

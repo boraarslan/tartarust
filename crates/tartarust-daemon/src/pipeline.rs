@@ -118,9 +118,16 @@ where
                     Err(RecvTimeoutError::Disconnected) => break,
                 };
                 match message {
-                    EngineMessage::Input { code, value, .. } => {
+                    EngineMessage::Input {
+                        code,
+                        value,
+                        read_at,
+                    } => {
                         let outcome = engine.handle_key(code, value, now);
-                        outputs.write_frames(outcome.frames);
+                        if !outcome.frames.is_empty() {
+                            outputs.write_frames(outcome.frames);
+                            engine.key_delays.record(read_at.elapsed());
+                        }
                         outputs.run_commands(outcome.commands);
                     }
                     EngineMessage::Ipc(Request::SaveProfile { .. }, reply_sender) => {
