@@ -126,6 +126,7 @@ impl MousePart {
             .into_iter()
             .filter_map(|kind| self.read_stored(kind, control))
             .collect();
+        self.state.stored_light = self.light.read_stored(control);
 
         if !std::mem::replace(&mut self.has_been_online, true) {
             self.look_for_leftovers(control);

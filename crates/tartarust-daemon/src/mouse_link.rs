@@ -897,6 +897,22 @@ mod tests {
     }
 
     #[test]
+    fn the_stored_light_is_told_while_another_one_shows() {
+        let fake = FakeMouseLink::new();
+        let mut harness = Harness::new(&fake);
+        harness.send(mouse_wishes(green(Some(9)), &[]));
+        harness.notice(Notice::LinkUp);
+        let stored = |brightness| LiveLight {
+            effect: Some(Effect::Spectrum),
+            brightness: Some(brightness),
+        };
+        let owner = &harness.owner;
+        assert_eq!(owner.mouse.as_ref().unwrap().state.stored_light, stored(0));
+        assert_eq!(owner.dock.as_ref().unwrap().state.stored_light, stored(255));
+        assert_eq!(fake.mouse_light(), (STATIC, 9));
+    }
+
+    #[test]
     fn a_refused_setting_is_not_sent_again_and_again() {
         let fake = FakeMouseLink::new();
         let mut harness = Harness::new(&fake);

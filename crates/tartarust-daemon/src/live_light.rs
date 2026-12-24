@@ -4,9 +4,10 @@
 use tartarust_hid::{ControlNode, HidError, MouseControl};
 use tartarust_ipc::config::LiveLight;
 use tartarust_protocol::RazerReport;
+use tartarust_protocol::device::parse_brightness;
 use tartarust_protocol::mouse_link::{self, Address, LightSetting, LightZone, Store};
 
-use crate::device::effect_reports;
+use crate::device::{effect_of, effect_reports};
 
 pub struct LightWriter {
     address: Address,
@@ -24,6 +25,18 @@ impl LightWriter {
             wanted: LiveLight::default(),
             has_to_write_effect: false,
             has_to_write_brightness: false,
+        }
+    }
+
+    /// The light that the device shows by itself. The first zone stands for all of them.
+    pub fn read_stored<Node: ControlNode>(&self, control: &mut MouseControl<Node>) -> LiveLight {
+        let mut read = |setting| {
+            let request = mouse_link::get_light(self.zones[0], setting, Store::Stored);
+            control.command(request).ok()
+        };
+        LiveLight {
+            effect: read(LightSetting::Effect).and_then(|answer| effect_of(&answer)),
+            brightness: read(LightSetting::Brightness).map(|answer| parse_brightness(&answer)),
         }
     }
 

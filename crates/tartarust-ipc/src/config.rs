@@ -75,7 +75,7 @@ impl Default for NagaConfig {
 
 /// The light of a device that has stored one itself. That one shows where nothing is given here, and
 /// the driver never changes it.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LiveLight {
     #[serde(skip_serializing_if = "Option::is_none")]

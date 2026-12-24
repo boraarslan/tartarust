@@ -15,14 +15,62 @@ pub const NOSTORE: u8 = 0x00;
 pub const ZERO_LED: u8 = 0x00;
 pub const BACKLIGHT_LED: u8 = 0x05;
 
-const EFFECT_NONE: u8 = 0x00;
-const EFFECT_STATIC: u8 = 0x01;
-const EFFECT_BREATHING: u8 = 0x02;
-const EFFECT_SPECTRUM: u8 = 0x03;
-const EFFECT_WAVE: u8 = 0x04;
-const EFFECT_REACTIVE: u8 = 0x05;
-const EFFECT_STARLIGHT: u8 = 0x07;
-const EFFECT_CUSTOM_FRAME: u8 = 0x08;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum EffectId {
+    None = 0x00,
+    Static = 0x01,
+    Breathing = 0x02,
+    Spectrum = 0x03,
+    Wave = 0x04,
+    Reactive = 0x05,
+    Starlight = 0x07,
+    CustomFrame = 0x08,
+}
+
+impl EffectId {
+    const ALL: [EffectId; 8] = [
+        EffectId::None,
+        EffectId::Static,
+        EffectId::Breathing,
+        EffectId::Spectrum,
+        EffectId::Wave,
+        EffectId::Reactive,
+        EffectId::Starlight,
+        EffectId::CustomFrame,
+    ];
+}
+
+/// What a device tells about an effect. Fields that the effect does not use can hold anything.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectAnswer {
+    pub id: EffectId,
+    pub direction: Option<WaveDirection>,
+    pub speed: u8,
+    pub colors: Vec<Rgb>,
+}
+
+/// `None` for an effect that this driver does not know.
+pub fn parse_effect(answer: &RazerReport) -> Option<EffectAnswer> {
+    let arguments = &answer.arguments;
+    let id = EffectId::ALL
+        .into_iter()
+        .find(|id| *id as u8 == arguments[2])?;
+    let direction = [WaveDirection::Left, WaveDirection::Right]
+        .into_iter()
+        .find(|direction| *direction as u8 == arguments[3]);
+    let (colors, _) = arguments[6..].as_chunks::<3>();
+    let count = usize::from(arguments[5]).min(2);
+    Some(EffectAnswer {
+        id,
+        direction,
+        speed: arguments[4],
+        colors: colors[..count]
+            .iter()
+            .map(|[red, green, blue]| Rgb::new(*red, *green, *blue))
+            .collect(),
+    })
+}
 
 const EXTENDED_MATRIX_CLASS: u8 = 0x0F;
 const EXTENDED_MATRIX_EFFECT_COMMAND_ID: u8 = 0x02;
@@ -59,26 +107,26 @@ pub enum WaveDirection {
     Right = 0x02,
 }
 
-fn effect_base(transaction_id: TransactionId, argument_size: u8, effect_id: u8) -> Command {
+fn effect_base(transaction_id: TransactionId, argument_size: u8, effect_id: EffectId) -> Command {
     Command::new(
         transaction_id,
         EXTENDED_MATRIX_CLASS,
         EXTENDED_MATRIX_EFFECT_COMMAND_ID,
         argument_size,
-        &[NOSTORE, BACKLIGHT_LED, effect_id],
+        &[NOSTORE, BACKLIGHT_LED, effect_id as u8],
     )
 }
 
 pub fn effect_none() -> RazerReport {
-    effect_base(TransactionId::Lighting, 0x06, EFFECT_NONE).to_report()
+    effect_base(TransactionId::Lighting, 0x06, EffectId::None).to_report()
 }
 
 pub fn effect_spectrum() -> RazerReport {
-    effect_base(TransactionId::Lighting, 0x06, EFFECT_SPECTRUM).to_report()
+    effect_base(TransactionId::Lighting, 0x06, EffectId::Spectrum).to_report()
 }
 
 pub fn effect_static(color: Rgb) -> RazerReport {
-    let mut command = effect_base(TransactionId::Lighting, 0x09, EFFECT_STATIC);
+    let mut command = effect_base(TransactionId::Lighting, 0x09, EffectId::Static);
     command.arguments[5] = 0x01;
     command.arguments[6] = color.red;
     command.arguments[7] = color.green;
@@ -87,14 +135,14 @@ pub fn effect_static(color: Rgb) -> RazerReport {
 }
 
 pub fn effect_wave(direction: WaveDirection) -> RazerReport {
-    let mut command = effect_base(TransactionId::Lighting, 0x06, EFFECT_WAVE);
+    let mut command = effect_base(TransactionId::Lighting, 0x06, EffectId::Wave);
     command.arguments[3] = direction as u8;
     command.arguments[4] = 0x28; // speed, lower is faster (OpenRazer's default)
     command.to_report()
 }
 
 pub fn effect_reactive(speed: u8, color: Rgb) -> RazerReport {
-    let mut command = effect_base(TransactionId::Lighting, 0x09, EFFECT_REACTIVE);
+    let mut command = effect_base(TransactionId::Lighting, 0x09, EffectId::Reactive);
     command.arguments[4] = speed.clamp(0x01, 0x04);
     command.arguments[5] = 0x01;
     command.arguments[6] = color.red;
@@ -104,7 +152,7 @@ pub fn effect_reactive(speed: u8, color: Rgb) -> RazerReport {
 }
 
 pub fn effect_breathing_single(color: Rgb) -> RazerReport {
-    let mut command = effect_base(TransactionId::Breathing, 0x09, EFFECT_BREATHING);
+    let mut command = effect_base(TransactionId::Breathing, 0x09, EffectId::Breathing);
     command.arguments[3] = 0x01;
     command.arguments[5] = 0x01;
     command.arguments[6] = color.red;
@@ -114,7 +162,7 @@ pub fn effect_breathing_single(color: Rgb) -> RazerReport {
 }
 
 pub fn effect_breathing_dual(first_color: Rgb, second_color: Rgb) -> RazerReport {
-    let mut command = effect_base(TransactionId::Breathing, 0x0C, EFFECT_BREATHING);
+    let mut command = effect_base(TransactionId::Breathing, 0x0C, EffectId::Breathing);
     command.arguments[3] = 0x02;
     command.arguments[5] = 0x02;
     command.arguments[6] = first_color.red;
@@ -127,17 +175,17 @@ pub fn effect_breathing_dual(first_color: Rgb, second_color: Rgb) -> RazerReport
 }
 
 pub fn effect_breathing_random() -> RazerReport {
-    effect_base(TransactionId::Breathing, 0x06, EFFECT_BREATHING).to_report()
+    effect_base(TransactionId::Breathing, 0x06, EffectId::Breathing).to_report()
 }
 
 pub fn effect_starlight_random(speed: u8) -> RazerReport {
-    let mut command = effect_base(TransactionId::Lighting, 0x06, EFFECT_STARLIGHT);
+    let mut command = effect_base(TransactionId::Lighting, 0x06, EffectId::Starlight);
     command.arguments[4] = speed.clamp(0x01, 0x03);
     command.to_report()
 }
 
 pub fn effect_starlight_single(speed: u8, color: Rgb) -> RazerReport {
-    let mut command = effect_base(TransactionId::Lighting, 0x09, EFFECT_STARLIGHT);
+    let mut command = effect_base(TransactionId::Lighting, 0x09, EffectId::Starlight);
     command.arguments[4] = speed.clamp(0x01, 0x03);
     command.arguments[5] = 0x01;
     command.arguments[6] = color.red;
@@ -147,7 +195,7 @@ pub fn effect_starlight_single(speed: u8, color: Rgb) -> RazerReport {
 }
 
 pub fn effect_starlight_dual(speed: u8, first_color: Rgb, second_color: Rgb) -> RazerReport {
-    let mut command = effect_base(TransactionId::Lighting, 0x0C, EFFECT_STARLIGHT);
+    let mut command = effect_base(TransactionId::Lighting, 0x0C, EffectId::Starlight);
     command.arguments[4] = speed.clamp(0x01, 0x03);
     command.arguments[5] = 0x02;
     command.arguments[6] = first_color.red;
@@ -167,7 +215,7 @@ pub fn effect_custom_frame() -> RazerReport {
         EXTENDED_MATRIX_CLASS,
         EXTENDED_MATRIX_EFFECT_COMMAND_ID,
         0x0C,
-        &[NOSTORE, ZERO_LED, EFFECT_CUSTOM_FRAME],
+        &[NOSTORE, ZERO_LED, EffectId::CustomFrame as u8],
     )
     .to_report()
 }

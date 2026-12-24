@@ -3,8 +3,9 @@ use std::sync::mpsc::{Receiver, Sender};
 
 use tartarust_hid::{ControlNode, KeypadControl, Transport};
 use tartarust_ipc::model::{Effect, LightingState, Rgb};
+use tartarust_protocol::RazerReport;
 use tartarust_protocol::device::{self, DeviceMode};
-use tartarust_protocol::{RazerReport, lighting};
+use tartarust_protocol::lighting::{self, EffectId};
 
 use crate::ipc_server::EngineMessage;
 use crate::link::Attachment;
@@ -174,6 +175,34 @@ pub fn effect_reports(effect: &Effect) -> Vec<RazerReport> {
     vec![report]
 }
 
+/// Reads what the mouse or the dock tells about its effect. `None` if the settings have no such effect.
+pub fn effect_of(answer: &RazerReport) -> Option<Effect> {
+    let told = lighting::parse_effect(answer)?;
+    let first_color = told.colors.first().copied();
+    Some(match told.id {
+        EffectId::None => Effect::None,
+        EffectId::Static => Effect::Static {
+            color: first_color?,
+        },
+        EffectId::Breathing => Effect::Breathing {
+            colors: told.colors,
+        },
+        EffectId::Spectrum => Effect::Spectrum,
+        EffectId::Wave => Effect::Wave {
+            direction: told.direction?,
+        },
+        EffectId::Reactive => Effect::Reactive {
+            speed: told.speed.clamp(1, 4),
+            color: first_color?,
+        },
+        EffectId::Starlight => Effect::Starlight {
+            speed: told.speed.clamp(1, 3),
+            colors: told.colors,
+        },
+        EffectId::CustomFrame => return None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -223,7 +252,30 @@ mod tests {
                     "effect {effect:?} produced an invalid report"
                 );
             }
+            // A device answers with the same arguments.
+            let read = effect_of(effect_reports(effect).last().unwrap());
+            match effect {
+                Effect::Custom { .. } => assert_eq!(read, None),
+                _ => assert_eq!(read.as_ref(), Some(effect)),
+            }
         }
+    }
+
+    /// What the user's mouse and dock had stored, and the dock while it charged the mouse.
+    #[test]
+    fn stored_effects_are_read() {
+        let read = |arguments: &[u8]| {
+            let mut answer = RazerReport::new();
+            answer.arguments[..arguments.len()].copy_from_slice(arguments);
+            effect_of(&answer)
+        };
+        let dock = [1, 0x0F, 3, 1, 0x28, 1, 255, 255, 255, 255, 255, 255];
+        assert_eq!(read(&dock), Some(Effect::Spectrum));
+        assert_eq!(read(&[0, 1, 3, 0, 0, 0]), Some(Effect::Spectrum));
+        let charging = [0, 0x0F, 1, 1, 0x28, 1, 0, 255, 0, 0, 255, 0];
+        let color = Rgb::new(0, 255, 0);
+        assert_eq!(read(&charging), Some(Effect::Static { color }));
+        assert_eq!(read(&[1, 0x0F, 0x0A, 1, 0x28]), None, "a wheel effect");
     }
 
     #[test]

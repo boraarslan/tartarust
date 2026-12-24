@@ -1,7 +1,7 @@
 use tartarust_ipc::{
-    Config, DaemonState, DockState, FocusState, KeypadPresence, KeypadState, MouseLink,
-    MouseProduct, MouseState, NagaPresence, NagaState, PairedMouse, Pairing, ScrollMode, Settings,
-    SidePlate, StoredSetting,
+    Config, DaemonState, DockState, Effect, FocusState, KeypadPresence, KeypadState, LiveLight,
+    MouseLink, MouseProduct, MouseState, NagaPresence, NagaState, PairedMouse, Pairing, ScrollMode,
+    Settings, SidePlate, StoredSetting,
 };
 
 /// For the screenshot harness.
@@ -27,6 +27,10 @@ pub fn sample_state() -> DaemonState {
             StoredSetting::SleepAfter { seconds: 300 },
             StoredSetting::LowBattery { percent: 5 },
         ],
+        stored_light: LiveLight {
+            effect: Some(Effect::Spectrum),
+            brightness: Some(0),
+        },
     };
     let paired = PairedMouse {
         product: MouseProduct::NAGA_V3_PRO,
@@ -56,6 +60,10 @@ pub fn sample_state() -> DaemonState {
             firmware: Some("v2.02".into()),
             slots: vec![Some(paired), None],
             pairing: Pairing::Idle,
+            stored_light: LiveLight {
+                effect: Some(Effect::Spectrum),
+                brightness: Some(255),
+            },
         }),
         problems: Vec::new(),
     }

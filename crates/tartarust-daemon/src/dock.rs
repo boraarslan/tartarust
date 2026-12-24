@@ -34,6 +34,7 @@ impl DockPart {
             light: LightWriter::new(Address::Dock, &DOCK_ZONES),
             deadline: None,
         };
+        dock.state.stored_light = dock.light.read_stored(control);
         dock.read_slots(control);
         dock
     }

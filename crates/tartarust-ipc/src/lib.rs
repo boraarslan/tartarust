@@ -20,7 +20,7 @@ pub mod names;
 pub mod service;
 
 pub use config::{
-    Config, DEFAULT_ACTUATION_POINT, DEFAULT_RELEASE_POINT, KeyActuation, SecondStep,
+    Config, DEFAULT_ACTUATION_POINT, DEFAULT_RELEASE_POINT, KeyActuation, LiveLight, SecondStep,
 };
 pub use edit::{Edit, LiveLightTarget, ProfileChange, Refusal};
 pub use evdev::KeyCode;
@@ -41,7 +41,7 @@ pub use tartarust_protocol::stored::{ScrollMode, StoredSetting};
 pub const BUILD_VERSION: &str = env!("TARTARUST_BUILD_VERSION");
 
 /// Raise it with every change to a message. `samples/` has one file per number.
-pub const PROTOCOL_VERSION: u32 = 7;
+pub const PROTOCOL_VERSION: u32 = 8;
 
 /// What the desktop calls the window of the UI.
 pub const UI_WINDOW_CLASS: &str = "tartarust-ui";
@@ -248,6 +248,8 @@ pub struct MouseState {
     pub dpi: Option<u16>,
     /// What it keeps itself. Without what it does not tell over this connection.
     pub stored: Vec<StoredSetting>,
+    /// What shows where the settings give no light.
+    pub stored_light: LiveLight,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -256,6 +258,8 @@ pub struct DockState {
     /// One entry for each mouse that the dock can remember.
     pub slots: Vec<Option<PairedMouse>>,
     pub pairing: Pairing,
+    /// What shows where the settings give no light.
+    pub stored_light: LiveLight,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -594,6 +598,10 @@ mod tests {
                     None,
                 ],
                 pairing,
+                stored_light: LiveLight {
+                    effect: Some(Effect::Spectrum),
+                    brightness: Some(255),
+                },
             })
         };
         let naga = NagaState {
@@ -608,6 +616,7 @@ mod tests {
                 side_plate: Some(SidePlate::Twelve),
                 dpi: Some(800),
                 stored: stored_settings(),
+                stored_light: LiveLight::default(),
             }),
             waiting: [
                 None,

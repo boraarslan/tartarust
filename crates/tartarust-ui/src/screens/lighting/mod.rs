@@ -27,11 +27,56 @@ const DURATIONS: [(u8, &str); 3] = [(1, "Short"), (MEDIUM_SPEED, "Medium"), (3, 
 const TWINKLE_SPEEDS: [(u8, &str); 3] = [(1, "Fast"), (MEDIUM_SPEED, "Medium"), (3, "Slow")];
 const FULL: u8 = 255;
 
-/// What the settings say about a light. The mouse and the dock can leave it to the device.
-#[derive(Clone, Default)]
+/// The light of a device: what the settings say, and where they leave it to the mouse or the dock, what
+/// that has stored.
+#[derive(Clone)]
 struct Setting {
+    /// `None` if the device was not in reach yet.
     effect: Option<Effect>,
     brightness: Option<u8>,
+    /// The settings say something about it.
+    is_own: bool,
+}
+
+impl Setting {
+    fn of(state: &AppState, device: Device) -> Self {
+        let mouse = state.naga.mouse.as_ref();
+        let (own, stored) = match device {
+            Device::Tartarus => {
+                let lighting = &state.profile().lighting;
+                return Setting {
+                    effect: Some(lighting.effect.clone()),
+                    brightness: Some(lighting.brightness),
+                    is_own: true,
+                };
+            }
+            Device::Naga => (
+                &state.naga_profile().lighting,
+                mouse.map(|mouse| &mouse.stored_light),
+            ),
+            Device::Dock => (
+                &state.config.dock,
+                state.dock.as_ref().map(|dock| &dock.stored_light),
+            ),
+        };
+        Setting {
+            effect: own.effect.clone().or_else(|| stored?.effect.clone()),
+            brightness: own.brightness.or_else(|| stored?.brightness),
+            is_own: !own.is_empty(),
+        }
+    }
+
+    /// Picking an effect for an unknown brightness sets the full one.
+    fn shown_brightness(&self) -> u8 {
+        self.brightness.unwrap_or(FULL)
+    }
+
+    fn light(&self) -> Light<'_> {
+        Light {
+            effect: self.effect.as_ref().unwrap_or(&Effect::None),
+            brightness: f32::from(self.shown_brightness()) / f32::from(FULL),
+        }
+    }
 }
 
 pub struct Lighting {
@@ -99,21 +144,16 @@ impl Lighting {
     }
 
     fn setting(&self, app_context: &App) -> Setting {
-        let state = self.store.read(app_context);
-        let live = match self.device {
-            Device::Tartarus => {
-                let lighting = &state.profile().lighting;
-                return Setting {
-                    effect: Some(lighting.effect.clone()),
-                    brightness: Some(lighting.brightness),
-                };
-            }
-            Device::Naga => &state.naga_profile().lighting,
-            Device::Dock => &state.config.dock,
-        };
-        Setting {
-            effect: live.effect.clone(),
-            brightness: live.brightness,
+        Setting::of(self.store.read(app_context), self.device)
+    }
+
+    /// An effect that the user picks has to be visible, so a dark light becomes a bright one.
+    fn pick_effect(&self, effect: Effect, app_context: &mut App) {
+        let is_dark = self.setting(app_context).brightness.unwrap_or(0) == 0;
+        let is_lit = effect != Effect::None;
+        self.set_effect(Some(effect), app_context);
+        if is_dark && is_lit {
+            self.set_brightness(FULL, app_context);
         }
     }
 
@@ -204,7 +244,7 @@ impl Lighting {
 
     /// Moves the slider and fills the fields after a change that was made elsewhere.
     fn follow_settings(&mut self, window: &mut Window, context: &mut Context<Self>) {
-        let level = self.setting(context).brightness.unwrap_or(FULL);
+        let level = self.setting(context).shown_brightness();
         if self.brightness.read(context).value().start() as u8 != level {
             self.brightness.update(context, |slider, context| {
                 slider.set_value(f32::from(level), window, context);
@@ -309,7 +349,7 @@ impl Lighting {
                 .map(|kind| (*kind, kind.label())),
             kind,
             context.listener(|lighting, kind: &EffectKind, _, context| {
-                lighting.set_effect(Some(kind.default_effect()), context);
+                lighting.pick_effect(kind.default_effect(), context);
             }),
         )
         .weight(FontWeight::MEDIUM);
@@ -334,10 +374,8 @@ impl Lighting {
             }
             sections.extend(self.motion(effect, context));
         }
-        let percent = setting.brightness.map_or("—".into(), |level| {
-            let percent = f32::from(level) / f32::from(FULL) * 100.;
-            format!("{percent:.0}%")
-        });
+        let percent = f32::from(setting.shown_brightness()) / f32::from(FULL) * 100.;
+        let percent = format!("{percent:.0}%");
         sections.push(
             column()
                 .gap(scaled(5.))
@@ -345,8 +383,7 @@ impl Lighting {
                 .child(SliderRow::with_text(&self.brightness, percent))
                 .into_any_element(),
         );
-        let is_live = self.device != Device::Tartarus;
-        if is_live && (setting.effect.is_some() || setting.brightness.is_some()) {
+        if self.device != Device::Tartarus && setting.is_own {
             let reset =
                 Button::quiet("light-reset", "Reset").on_click(context.callback(Self::reset));
             sections.push(row().child(spacer()).child(reset).into_any_element());
@@ -376,10 +413,7 @@ impl Lighting {
     }
 
     fn preview(&self, setting: &Setting, app_context: &App) -> Div {
-        let light = Light {
-            effect: setting.effect.as_ref().unwrap_or(&Effect::None),
-            brightness: f32::from(setting.brightness.unwrap_or(FULL)) / f32::from(FULL),
-        };
+        let light = setting.light();
         match self.device {
             Device::Tartarus => {
                 let drawing = Drawing::TartarusTop;
@@ -427,13 +461,9 @@ fn dock_picture(light: &Light) -> Div {
         .upright(450.)
 }
 
-/// The dock as the settings light it, for other pages.
+/// The dock with its light, for other pages.
 pub fn dock_preview(state: &AppState) -> Div {
-    let dock = &state.config.dock;
-    dock_picture(&Light {
-        effect: dock.effect.as_ref().unwrap_or(&Effect::None),
-        brightness: f32::from(dock.brightness.unwrap_or(FULL)) / f32::from(FULL),
-    })
+    dock_picture(&Setting::of(state, Device::Dock).light())
 }
 
 impl Render for Lighting {
@@ -448,5 +478,46 @@ impl Render for Lighting {
             ),
             self.panel(&setting, context),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The mouse of the sample has stored a dark light, as the user's has.
+    #[test]
+    fn what_the_settings_leave_open_is_what_the_device_has_stored() {
+        let mut state = AppState::sample();
+        let profile = state.view(RemappedDevice::Naga).opened_profile.clone();
+        let lighting = &mut state
+            .config
+            .naga
+            .profiles
+            .get_mut(&profile)
+            .unwrap()
+            .lighting;
+        lighting.effect = None;
+        lighting.brightness = None;
+        let setting = Setting::of(&state, Device::Naga);
+        assert_eq!(setting.effect, Some(Effect::Spectrum));
+        assert_eq!((setting.shown_brightness(), setting.is_own), (0, false));
+
+        let lighting = &mut state
+            .config
+            .naga
+            .profiles
+            .get_mut(&profile)
+            .unwrap()
+            .lighting;
+        lighting.effect = Some(Effect::None);
+        let setting = Setting::of(&state, Device::Naga);
+        assert_eq!(setting.effect, Some(Effect::None));
+        assert_eq!((setting.shown_brightness(), setting.is_own), (0, true));
+
+        state.dock = None;
+        state.config.dock = Default::default();
+        let unknown = Setting::of(&state, Device::Dock);
+        assert_eq!((unknown.effect, unknown.brightness), (None, None));
     }
 }

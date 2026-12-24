@@ -341,18 +341,36 @@ pub fn main() -> Result<()> {
                 color,
             } => {
                 let effect = build_effect(&effect, color.as_deref())?;
+                let is_lit = effect != Effect::None;
                 let mut daemon = Daemon::connect()?;
-                let edit = match daemon.live_light(device)? {
-                    None => Edit::SetEffect {
-                        profile: daemon.state()?.active_profile,
-                        effect,
-                    },
-                    Some(target) => Edit::SetLiveEffect {
-                        target,
-                        effect: Some(effect),
-                    },
+                let Some(target) = daemon.live_light(device)? else {
+                    let profile = daemon.state()?.active_profile;
+                    return daemon.edit(Edit::SetEffect { profile, effect });
                 };
-                daemon.edit(edit)
+
+                let (config, state) = daemon.settings()?;
+                let (own, stored) = match &target {
+                    LiveLightTarget::Dock => {
+                        (&config.dock, state.dock.map(|dock| dock.stored_light))
+                    }
+                    LiveLightTarget::Naga { profile } => (
+                        &config.naga.profiles[profile].lighting,
+                        state.naga.mouse.map(|mouse| mouse.stored_light),
+                    ),
+                };
+                daemon.edit(Edit::SetLiveEffect {
+                    target: target.clone(),
+                    effect: Some(effect),
+                })?;
+                // Without this, nobody would see the effect.
+                let brightness = own.brightness.or_else(|| stored?.brightness);
+                if is_lit && brightness == Some(0) {
+                    daemon.edit(Edit::SetLiveBrightness {
+                        target,
+                        brightness: Some(255),
+                    })?;
+                }
+                Ok(())
             }
             LightingOperation::Reset { device } => {
                 let mut daemon = Daemon::connect()?;
