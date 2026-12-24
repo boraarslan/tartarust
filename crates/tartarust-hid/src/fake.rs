@@ -220,6 +220,8 @@ struct FakeMouseState {
     is_refusing: bool,
     is_mouse_asleep: bool,
     is_charging: bool,
+    /// 255 is full.
+    battery_level: u8,
     lost_answers: u32,
     side_plate: u8,
     /// Whether a mouse is linked, and its product.
@@ -303,6 +305,7 @@ impl FakeMouseLink {
             is_refusing: false,
             is_mouse_asleep: false,
             is_charging: false,
+            battery_level: 0xFF,
             lost_answers: 0,
             side_plate: 3,
             slots: [NAGA_SLOT, EMPTY_SLOT],
@@ -413,6 +416,11 @@ impl FakeMouseLink {
             state.settings[&setting].live[0]
         };
         (live(0x02), live(0x04))
+    }
+
+    /// Without a notice. 255 is full.
+    pub fn set_battery(&self, level: u8) {
+        self.state().battery_level = level;
     }
 
     /// The numbers of the buttons that do not do what the mouse has stored.
@@ -553,7 +561,7 @@ impl FakeMouseState {
                     }
                 }
             }
-            (0x07, 0x80) => answer.arguments[1] = 0xFF,
+            (0x07, 0x80) => answer.arguments[1] = self.battery_level,
             (0x07, 0x84) => answer.arguments[1] = self.is_charging.into(),
             (class @ (0x0F | 0x02), id) => {
                 let (store, part) = (arguments[0], arguments[1]);

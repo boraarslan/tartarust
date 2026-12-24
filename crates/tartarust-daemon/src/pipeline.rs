@@ -196,6 +196,10 @@ pub fn spawn_engine(
                             LinkEvent::Dock(_) | LinkEvent::Mouse(_) => {}
                         }
                         outputs.write_frames([engine.on_mouse_link(link, event)]);
+                        if let Some(percent) = engine.low_battery_news() {
+                            let request = ServiceRequest::TellLowBattery(percent);
+                            let _ = outputs.services.send(request);
+                        }
                     }
                     EngineMessage::LinkAnswer {
                         outcome,

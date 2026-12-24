@@ -592,10 +592,8 @@ impl<Node: ControlNode> Owner<Node> {
         {
             dock.give_up_pairing(&mut self.control);
         }
-        if let Some(mouse) = &mut self.mouse
-            && is_due(mouse.deadline())
-        {
-            mouse.ask(&mut self.control);
+        if let Some(mouse) = &mut self.mouse {
+            mouse.run_due(now, &mut self.control);
         }
     }
 
@@ -1159,6 +1157,33 @@ mod tests {
         for stage in [0, 3] {
             assert_eq!(select(&mut harness, stage), Err(Refusal::NoSuchDpiStage));
         }
+    }
+
+    #[test]
+    fn the_battery_is_read_again_without_a_notice() {
+        let fake = FakeMouseLink::new();
+        let mut harness = Harness::new(&fake);
+        harness.send(nothing());
+        let battery = |harness: &Harness| {
+            let mouse = harness.owner.mouse.as_ref().unwrap();
+            (mouse.state.battery_percent, mouse.deadline())
+        };
+        let (percent, due) = battery(&harness);
+        assert_eq!(percent, Some(100));
+
+        fake.set_battery(64);
+        let due = due.expect("a time for the next read");
+        let longest_sleep = Duration::from_secs(900);
+        assert!(due > Instant::now() + longest_sleep, "it may sleep before");
+        harness.owner.run_due(due - Duration::from_secs(1));
+        assert_eq!(battery(&harness).0, Some(100));
+        harness.owner.run_due(due);
+        assert_eq!(battery(&harness).0, Some(25));
+        assert!(battery(&harness).1 > Some(due), "and again later");
+
+        fake.fall_asleep();
+        harness.notice(Notice::LinkDown);
+        assert_eq!(battery(&harness).1, None);
     }
 
     #[test]

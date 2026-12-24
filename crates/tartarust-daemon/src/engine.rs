@@ -15,6 +15,7 @@ use tartarust_protocol::control::{ControlId, GridKey};
 use tartarust_protocol::naga::SpecialButton;
 
 use crate::actuator::ActuationUpdate;
+use crate::battery::BatteryWatch;
 use crate::controls::{ControlEvent, LinkKind};
 use crate::device::DeviceCommand;
 use crate::input_thread::InputMessage;
@@ -84,6 +85,7 @@ pub struct Engine {
     /// The links through which the mouse is known, awake or not.
     mice: BTreeMap<MouseLink, MouseReport>,
     last_mouse: Option<MouseState>,
+    battery: BatteryWatch,
     /// For the next save.
     waiting: Vec<WaitingSetting>,
     problems: Vec<Problem>,
@@ -102,6 +104,7 @@ impl Engine {
             dock: None,
             mice: BTreeMap::new(),
             last_mouse: None,
+            battery: BatteryWatch::default(),
             waiting: Vec::new(),
             problems: Vec::new(),
             key_delays: KeyDelayHistogram::default(),
@@ -179,6 +182,16 @@ impl Engine {
         let mut mice = self.mice.iter();
         let (link, _) = mice.find(|(_, report)| report.is_online)?;
         Some(*link)
+    }
+
+    /// The charge of the mouse in percent, if the user has to hear of it now.
+    pub fn low_battery_news(&mut self) -> Option<u8> {
+        self.online_link()?;
+        let mouse = self.last_mouse.as_ref()?;
+        let percent = mouse.battery_percent?;
+        self.battery
+            .is_news(percent, mouse.is_charging)
+            .then_some(percent)
     }
 
     /// Nothing is written into the mouse before the user saves.

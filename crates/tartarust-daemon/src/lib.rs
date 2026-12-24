@@ -2,6 +2,7 @@
 
 pub mod actuator;
 pub mod appfocus;
+pub mod battery;
 pub mod cli;
 pub mod controls;
 pub mod device;

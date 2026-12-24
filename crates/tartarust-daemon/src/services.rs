@@ -14,6 +14,7 @@ use tokio::sync::oneshot;
 use tartarust_ipc::Problem;
 use tartarust_ipc::config::Config;
 
+use crate::battery;
 use crate::ipc_server::{EngineMessage, Reply};
 use crate::state::ConfigFile;
 
@@ -25,6 +26,8 @@ pub enum ServiceRequest {
         reply_sender: Reply,
     },
     LaunchProgram(Vec<String>),
+    /// The battery of the mouse has fallen to this many percent.
+    TellLowBattery(u8),
     /// Answered when everything requested before it is done.
     Finish(oneshot::Sender<()>),
 }
@@ -62,6 +65,15 @@ pub async fn run(
                 let _ = engine_sender.send(match launch_program(&command_line) {
                     Ok(()) => EngineMessage::ProgramStarted,
                     Err(problem) => EngineMessage::Problem(problem),
+                });
+            }
+            ServiceRequest::TellLowBattery(percent) => {
+                tracing::info!(percent, "the battery of the mouse is low");
+                // On its own, because a desktop that does not answer must not hold up a save.
+                tokio::spawn(async move {
+                    if let Err(error) = battery::notify(percent).await {
+                        tracing::warn!(%error, "the desktop did not take the battery notification");
+                    }
                 });
             }
             ServiceRequest::Finish(done_sender) => {

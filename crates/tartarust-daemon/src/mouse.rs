@@ -24,6 +24,9 @@ const WAKE_TIME: Duration = Duration::from_secs(3);
 /// The mouse confirms a new scroll mode about 25 ms before it can be read.
 const SETTLE_TIME: Duration = Duration::from_millis(300);
 const SETTLE_PAUSE: Duration = Duration::from_millis(10);
+/// The mouse may not tell when its battery falls. This is longer than the longest time until it sleeps,
+/// so that asking cannot keep it awake.
+const BATTERY_PAUSE: Duration = Duration::from_secs(20 * 60);
 
 pub struct MousePart {
     address: Address,
@@ -38,6 +41,7 @@ pub struct MousePart {
     has_been_online: bool,
     /// When to ask again, and until when.
     waking: Option<(Instant, Instant)>,
+    next_battery_read: Option<Instant>,
 }
 
 impl MousePart {
@@ -54,11 +58,22 @@ impl MousePart {
             are_keys_grabbed,
             has_been_online: false,
             waking: None,
+            next_battery_read: None,
         }
     }
 
+    /// [`MousePart::run_due`] has to be called then.
     pub fn deadline(&self) -> Option<Instant> {
-        self.waking.map(|(next_try, _)| next_try)
+        let next_try = self.waking.map(|(next_try, _)| next_try);
+        next_try.into_iter().chain(self.next_battery_read).min()
+    }
+
+    pub fn run_due<Node: ControlNode>(&mut self, now: Instant, control: &mut MouseControl<Node>) {
+        if self.waking.is_some_and(|(next_try, _)| next_try <= now) {
+            self.ask(control);
+        } else if self.next_battery_read.is_some_and(|due| due <= now) {
+            self.read_battery(control);
+        }
     }
 
     pub fn want(&mut self, wishes: &NagaWishes) {
@@ -78,6 +93,7 @@ impl MousePart {
     pub fn on_link_down(&mut self) {
         self.is_online = false;
         self.waking = None;
+        self.next_battery_read = None;
     }
 
     /// Asks for everything that the mouse has to tell. It is online if it answers.
@@ -251,6 +267,7 @@ impl MousePart {
     }
 
     pub fn read_battery<Node: ControlNode>(&mut self, control: &mut MouseControl<Node>) {
+        self.next_battery_read = Some(Instant::now() + BATTERY_PAUSE);
         if let Ok(answer) = control.command(naga::get_battery(self.address)) {
             self.state.battery_percent = Some(naga::parse_battery_percent(&answer));
         }

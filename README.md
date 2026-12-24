@@ -28,6 +28,7 @@ socket.
 - **Naga V3 Pro** — bind the 6 and 12 button side plates and eight more buttons, set
   its light, and see battery and side plate, over cable, dongle or Mouse Dock Pro.
   Any key, also one of the keypad, can change its scroll mode and its DPI stage.
+  The desktop shows a notification when its battery falls to 25, 10 and 5 percent.
   Pointer, wheel and the main buttons stay with the desktop.
 - **Mouse Dock Pro** — its light, and pairing a mouse to it.
   The driver changes what the mouse and the dock do now, not what they have stored.

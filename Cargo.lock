@@ -5838,6 +5838,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "udev",
+ "zbus 5.19.0",
 ]
 
 [[package]]
