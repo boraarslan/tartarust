@@ -28,7 +28,7 @@ pub fn sample_state() -> DaemonState {
             StoredSetting::LowBattery { percent: 5 },
         ],
         stored_light: LiveLight {
-            effect: Some(Effect::Spectrum),
+            effect: Some(Effect::default()),
             brightness: Some(0),
         },
     };
@@ -61,7 +61,7 @@ pub fn sample_state() -> DaemonState {
             slots: vec![Some(paired), None],
             pairing: Pairing::Idle,
             stored_light: LiveLight {
-                effect: Some(Effect::Spectrum),
+                effect: Some(Effect::default()),
                 brightness: Some(255),
             },
         }),

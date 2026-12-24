@@ -3,15 +3,18 @@ mod effect_kind;
 mod preview;
 
 use std::rc::Rc;
+use std::time::Instant;
 
 use gpui::prelude::*;
 use gpui::{AnyElement, App, Context, Div, Entity, FontWeight, Window, div};
 use gpui_component::input::{InputEvent, InputState};
 use gpui_component::slider::{SliderEvent, SliderState};
-use tartarust_ipc::{Edit, LiveLightTarget, RemappedDevice};
+use tartarust_ipc::{Edit, EffectSpeed, LiveLightTarget, RemappedDevice};
 
 use self::color_picker::{ColorPicker, hex_code, parse_hex_code};
-use self::effect_kind::{EffectKind, FIRST_COLOR, MEDIUM_SPEED, SECOND_COLOR, colors, with_color};
+use self::effect_kind::{
+    EffectKind, FIRST_COLOR, MEDIUM_SPEED, SECOND_COLOR, colors, speed, with_color, with_speed,
+};
 use self::preview::Light;
 use super::Device;
 use crate::drawing::{DevicePicture, Drawing, PointerHandler, PointerPhase};
@@ -71,10 +74,11 @@ impl Setting {
         self.brightness.unwrap_or(FULL)
     }
 
-    fn light(&self) -> Light<'_> {
+    fn light(&self, seconds: f32) -> Light<'_> {
         Light {
             effect: self.effect.as_ref().unwrap_or(&Effect::None),
             brightness: f32::from(self.shown_brightness()) / f32::from(FULL),
+            seconds,
         }
     }
 }
@@ -82,7 +86,10 @@ impl Setting {
 pub struct Lighting {
     store: Entity<AppState>,
     device: Device,
+    /// The preview moves since then.
+    opened: Instant,
     brightness: Entity<SliderState>,
+    speed: Entity<SliderState>,
     /// The colours of the open effect as text.
     color_fields: [Entity<InputState>; 2],
 }
@@ -105,6 +112,27 @@ impl Lighting {
             .subscribe(&brightness, |lighting: &mut Self, _, event, context| {
                 if let SliderEvent::Change(value) = event {
                     lighting.set_brightness(value.start() as u8, context);
+                }
+            })
+            .detach();
+
+        let [slowest, normal, fastest] = [
+            EffectSpeed::SLOWEST,
+            EffectSpeed::default(),
+            EffectSpeed::FASTEST,
+        ]
+        .map(|speed| f32::from(u8::from(speed)));
+        let speed = context.new(|_| {
+            SliderState::new()
+                .min(slowest)
+                .max(fastest)
+                .step(1.)
+                .default_value(normal)
+        });
+        context
+            .subscribe(&speed, |lighting: &mut Self, _, event, context| {
+                if let SliderEvent::Change(value) = event {
+                    lighting.set_speed(value.start() as u8, context);
                 }
             })
             .detach();
@@ -136,7 +164,9 @@ impl Lighting {
         let mut lighting = Self {
             store,
             device,
+            opened: Instant::now(),
             brightness,
+            speed,
             color_fields,
         };
         lighting.follow_settings(window, context);
@@ -197,6 +227,15 @@ impl Lighting {
         store::edit(&self.store, edit, app_context);
     }
 
+    fn set_speed(&self, picked: u8, app_context: &mut App) {
+        let effect = self.setting(app_context).effect;
+        if let (Some(effect), Ok(picked)) = (effect, EffectSpeed::try_from(picked))
+            && speed(&effect).is_some_and(|speed| speed != picked)
+        {
+            self.set_effect(Some(with_speed(effect, picked)), app_context);
+        }
+    }
+
     fn live_target(&self, state: &AppState) -> LiveLightTarget {
         match self.device {
             Device::Dock => LiveLightTarget::Dock,
@@ -242,13 +281,19 @@ impl Lighting {
         })
     }
 
-    /// Moves the slider and fills the fields after a change that was made elsewhere.
+    /// Moves the sliders and fills the fields after a change that was made elsewhere.
     fn follow_settings(&mut self, window: &mut Window, context: &mut Context<Self>) {
-        let level = self.setting(context).shown_brightness();
-        if self.brightness.read(context).value().start() as u8 != level {
-            self.brightness.update(context, |slider, context| {
-                slider.set_value(f32::from(level), window, context);
-            });
+        let setting = self.setting(context);
+        let speed = setting.effect.as_ref().and_then(speed).unwrap_or_default();
+        for (slider, value) in [
+            (&self.brightness, setting.shown_brightness()),
+            (&self.speed, speed.into()),
+        ] {
+            if slider.read(context).value().start() as u8 != value {
+                slider.update(context, |slider, context| {
+                    slider.set_value(f32::from(value), window, context);
+                });
+            }
         }
         let colors = self.shown_colors(context);
         for (field, color) in self.color_fields.iter().zip(colors) {
@@ -273,7 +318,7 @@ impl Lighting {
 
     /// `None` of the colours means random ones.
     fn color_count(&self, effect: &Effect, context: &Context<Self>) -> Option<AnyElement> {
-        let (Effect::Breathing { colors } | Effect::Starlight { colors, .. }) = effect else {
+        let (Effect::Breathing { colors, .. } | Effect::Starlight { colors, .. }) = effect else {
             return None;
         };
         let count = colors.len().min(2);
@@ -284,7 +329,8 @@ impl Lighting {
             count,
             context.listener(move |lighting, requested: &usize, _, context| {
                 let mut effect = effect.clone();
-                if let Effect::Breathing { colors } | Effect::Starlight { colors, .. } = &mut effect
+                if let Effect::Breathing { colors, .. } | Effect::Starlight { colors, .. } =
+                    &mut effect
                 {
                     let defaults = [FIRST_COLOR, SECOND_COLOR];
                     colors.truncate(*requested);
@@ -296,10 +342,11 @@ impl Lighting {
         Some(control.into_any_element())
     }
 
-    /// The direction or the speed.
+    /// The direction or the duration.
     fn motion(&self, effect: &Effect, context: &Context<Self>) -> Option<AnyElement> {
         let (speeds, speed) = match effect {
-            Effect::Wave { direction } => {
+            Effect::Wave { direction, speed } => {
+                let speed = *speed;
                 let control = SegmentedControl::new(
                     "wave-direction",
                     [
@@ -307,9 +354,9 @@ impl Lighting {
                         (WaveDirection::Right, "Right"),
                     ],
                     *direction,
-                    context.listener(|lighting, direction: &WaveDirection, _, context| {
+                    context.listener(move |lighting, direction: &WaveDirection, _, context| {
                         let direction = *direction;
-                        lighting.set_effect(Some(Effect::Wave { direction }), context);
+                        lighting.set_effect(Some(Effect::Wave { direction, speed }), context);
                     }),
                 );
                 return Some(control.into_any_element());
@@ -373,6 +420,14 @@ impl Lighting {
                 );
             }
             sections.extend(self.motion(effect, context));
+            sections.extend(speed(effect).map(|speed| {
+                let factor = (speed.factor() * 10.).round() / 10.;
+                column()
+                    .gap(scaled(5.))
+                    .child(field_label("Speed"))
+                    .child(SliderRow::with_text(&self.speed, format!("{factor}×")))
+                    .into_any_element()
+            }));
         }
         let percent = f32::from(setting.shown_brightness()) / f32::from(FULL) * 100.;
         let percent = format!("{percent:.0}%");
@@ -412,15 +467,11 @@ impl Lighting {
         })
     }
 
-    fn preview(&self, setting: &Setting, app_context: &App) -> Div {
-        let light = setting.light();
+    fn preview(&self, setting: &Setting, light: &Light, app_context: &App) -> Div {
         match self.device {
             Device::Tartarus => {
-                let drawing = Drawing::TartarusTop;
-                let (lights, overlay) = preview::keypad(&light);
-                let picture = DevicePicture::new("light-preview", drawing)
-                    .lights(lights)
-                    .overlay(overlay);
+                let picture = DevicePicture::new("light-preview", Drawing::TartarusTop)
+                    .lamps(preview::keypad(light));
                 let is_custom = matches!(setting.effect, Some(Effect::Custom { .. }));
                 let view = self.store.read(app_context).view(RemappedDevice::Tartarus);
                 let selected = view
@@ -438,7 +489,7 @@ impl Lighting {
             Device::Naga => {
                 let [top, side] = preview::MOUSE_DRAWINGS;
                 let picture = |element_id: &'static str, drawing| {
-                    DevicePicture::new(element_id, drawing).overlay(preview::mouse(drawing, &light))
+                    DevicePicture::new(element_id, drawing).lamps(preview::mouse(drawing, light))
                 };
                 let side = div()
                     .flex_1()
@@ -450,31 +501,35 @@ impl Lighting {
                     .child(picture("light-top", top).upright(495.))
                     .child(side)
             }
-            Device::Dock => stage().child(dock_picture(&light)),
+            Device::Dock => stage().child(dock_picture(light)),
         }
     }
 }
 
 fn dock_picture(light: &Light) -> Div {
     DevicePicture::new("dock", Drawing::DockTop)
-        .lights(preview::dock(light))
+        .ring(preview::dock(light))
         .upright(450.)
 }
 
-/// The dock with its light, for other pages.
+/// The dock with its light at rest, for other pages. A breath is at its height then.
 pub fn dock_preview(state: &AppState) -> Div {
-    dock_picture(&Setting::of(state, Device::Dock).light())
+    dock_picture(&Setting::of(state, Device::Dock).light(preview::BREATH_SECONDS / 2.))
 }
 
 impl Render for Lighting {
-    fn render(&mut self, _window: &mut Window, context: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, context: &mut Context<Self>) -> impl IntoElement {
         let setting = self.setting(context);
+        let light = setting.light(self.opened.elapsed().as_secs_f32());
+        if light.is_moving() {
+            window.request_animation_frame();
+        }
         page(
             bench(
                 "lighting-bench",
                 palette::line_soft(),
                 None,
-                self.preview(&setting, context),
+                self.preview(&setting, &light, context),
             ),
             self.panel(&setting, context),
         )
@@ -500,7 +555,7 @@ mod tests {
         lighting.effect = None;
         lighting.brightness = None;
         let setting = Setting::of(&state, Device::Naga);
-        assert_eq!(setting.effect, Some(Effect::Spectrum));
+        assert_eq!(setting.effect, Some(Effect::default()));
         assert_eq!((setting.shown_brightness(), setting.is_own), (0, false));
 
         let lighting = &mut state

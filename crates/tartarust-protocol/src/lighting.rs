@@ -107,6 +107,78 @@ pub enum WaveDirection {
     Right = 0x02,
 }
 
+/// How fast an effect moves, from 1 to 9. Two steps up are twice as fast.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "u8", into = "u8")]
+pub struct EffectSpeed(u8);
+
+impl EffectSpeed {
+    pub const SLOWEST: EffectSpeed = EffectSpeed(1);
+    pub const FASTEST: EffectSpeed = EffectSpeed(9);
+    const NORMAL: EffectSpeed = EffectSpeed(5);
+    /// What a device is told for the normal speed. A lower number is faster.
+    const NORMAL_BYTE: f32 = 40.;
+
+    pub fn is_normal(&self) -> bool {
+        *self == Self::NORMAL
+    }
+
+    /// Compared with the normal speed.
+    pub fn factor(self) -> f32 {
+        2_f32.powf((f32::from(self.0) - f32::from(Self::NORMAL.0)) / 2.)
+    }
+
+    fn to_byte(self) -> u8 {
+        (Self::NORMAL_BYTE / self.factor()).round() as u8
+    }
+
+    /// The nearest one. Devices tell 0 if nobody has given them a speed.
+    pub fn from_byte(byte: u8) -> Self {
+        if byte == 0 {
+            return Self::NORMAL;
+        }
+        let steps = (Self::NORMAL_BYTE / f32::from(byte)).log2() * 2.;
+        let speed = f32::from(Self::NORMAL.0) + steps.round();
+        EffectSpeed(speed.clamp(1., 9.) as u8)
+    }
+}
+
+impl Default for EffectSpeed {
+    fn default() -> Self {
+        Self::NORMAL
+    }
+}
+
+impl From<EffectSpeed> for u8 {
+    fn from(speed: EffectSpeed) -> u8 {
+        speed.0
+    }
+}
+
+impl TryFrom<u8> for EffectSpeed {
+    type Error = ProtocolError;
+
+    fn try_from(speed: u8) -> Result<Self, ProtocolError> {
+        match speed {
+            1..=9 => Ok(EffectSpeed(speed)),
+            _ => Err(ProtocolError::InvalidArgument(
+                "the speed of an effect is from 1 to 9",
+            )),
+        }
+    }
+}
+
+/// For breathing, spectrum and wave. OpenRazer knows the place of the speed from the wave. That the other
+/// two use it as well is a guess: the dock had 40 stored there for its spectrum. At the normal speed the
+/// command stays as OpenRazer sends it.
+pub fn with_speed(mut effect: RazerReport, speed: EffectSpeed) -> RazerReport {
+    if !speed.is_normal() {
+        effect.arguments[4] = speed.to_byte();
+        effect.update_crc();
+    }
+    effect
+}
+
 fn effect_base(transaction_id: TransactionId, argument_size: u8, effect_id: EffectId) -> Command {
     Command::new(
         transaction_id,
@@ -323,6 +395,26 @@ mod tests {
 
         let right = effect_wave(WaveDirection::Right);
         assert_eq!(&right.arguments[..5], &[0x00, 0x05, 0x04, 0x02, 0x28]);
+    }
+
+    #[test]
+    fn a_speed_replaces_only_its_own_byte() {
+        let wave = effect_wave(WaveDirection::Left);
+        assert_eq!(with_speed(wave.clone(), EffectSpeed::default()), wave);
+        let speeds: Vec<EffectSpeed> = (1..=9).map(|speed| speed.try_into().unwrap()).collect();
+        let bytes: Vec<u8> = speeds.iter().map(|speed| speed.to_byte()).collect();
+        assert_eq!(bytes, [160, 113, 80, 57, 40, 28, 20, 14, 10]);
+        for (speed, byte) in speeds.iter().zip(bytes) {
+            assert_eq!(EffectSpeed::from_byte(byte), *speed);
+            let report = with_speed(wave.clone(), *speed);
+            assert_eq!(&report.arguments[..5], &[0, 5, 4, 1, byte]);
+            assert!(report.verify_crc());
+        }
+        assert!(EffectSpeed::from_byte(0).is_normal());
+        assert_eq!(EffectSpeed::from_byte(1), EffectSpeed::FASTEST);
+        assert_eq!(EffectSpeed::from_byte(255), EffectSpeed::SLOWEST);
+        assert!(EffectSpeed::try_from(0).is_err());
+        assert!(EffectSpeed::try_from(10).is_err());
     }
 
     #[test]

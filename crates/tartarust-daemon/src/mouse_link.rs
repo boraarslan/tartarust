@@ -903,7 +903,7 @@ mod tests {
         harness.send(mouse_wishes(green(Some(9)), &[]));
         harness.notice(Notice::LinkUp);
         let stored = |brightness| LiveLight {
-            effect: Some(Effect::Spectrum),
+            effect: Some(Effect::default()),
             brightness: Some(brightness),
         };
         let owner = &harness.owner;

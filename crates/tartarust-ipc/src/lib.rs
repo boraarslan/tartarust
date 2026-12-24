@@ -26,8 +26,8 @@ pub use edit::{Edit, LiveLightTarget, ProfileChange, Refusal};
 pub use evdev::KeyCode;
 pub use key::{OutputKey, UnknownKey};
 pub use model::{
-    BindAction, DeviceAction, Effect, Layer, LightingState, Macro, MacroStep, Profile, Rgb,
-    ThumbAxisMode, WaveDirection,
+    BindAction, DeviceAction, Effect, EffectSpeed, Layer, LightingState, Macro, MacroStep, Profile,
+    Rgb, ThumbAxisMode, WaveDirection,
 };
 pub use names::{MacroName, ProfileName, WindowClass};
 pub use tartarust_protocol::control::{
@@ -41,7 +41,7 @@ pub use tartarust_protocol::stored::{ScrollMode, StoredSetting};
 pub const BUILD_VERSION: &str = env!("TARTARUST_BUILD_VERSION");
 
 /// Raise it with every change to a message. `samples/` has one file per number.
-pub const PROTOCOL_VERSION: u32 = 8;
+pub const PROTOCOL_VERSION: u32 = 9;
 
 /// What the desktop calls the window of the UI.
 pub const UI_WINDOW_CLASS: &str = "tartarust-ui";
@@ -507,10 +507,15 @@ mod tests {
             Effect::Static { color },
             Effect::Breathing {
                 colors: vec![color, color],
+                speed: EffectSpeed::SLOWEST,
             },
-            Effect::Spectrum,
+            Effect::default(),
+            Effect::Spectrum {
+                speed: EffectSpeed::FASTEST,
+            },
             Effect::Wave {
                 direction: WaveDirection::Left,
+                speed: EffectSpeed::FASTEST,
             },
             Effect::Reactive { speed: 2, color },
             Effect::Starlight {
@@ -599,7 +604,7 @@ mod tests {
                 ],
                 pairing,
                 stored_light: LiveLight {
-                    effect: Some(Effect::Spectrum),
+                    effect: Some(Effect::default()),
                     brightness: Some(255),
                 },
             })

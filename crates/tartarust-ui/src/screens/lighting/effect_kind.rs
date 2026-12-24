@@ -1,3 +1,5 @@
+use tartarust_ipc::EffectSpeed;
+
 use crate::model::{Effect, Rgb, WaveDirection};
 use crate::screens::Device;
 
@@ -48,7 +50,7 @@ impl EffectKind {
             Effect::None => EffectKind::Off,
             Effect::Static { .. } => EffectKind::Static,
             Effect::Breathing { .. } => EffectKind::Breathing,
-            Effect::Spectrum => EffectKind::Spectrum,
+            Effect::Spectrum { .. } => EffectKind::Spectrum,
             Effect::Wave { .. } => EffectKind::Wave,
             Effect::Reactive { .. } => EffectKind::Reactive,
             Effect::Starlight { .. } => EffectKind::Starlight,
@@ -75,10 +77,12 @@ impl EffectKind {
             EffectKind::Static => Effect::Static { color: FIRST_COLOR },
             EffectKind::Breathing => Effect::Breathing {
                 colors: vec![FIRST_COLOR],
+                speed: EffectSpeed::default(),
             },
-            EffectKind::Spectrum => Effect::Spectrum,
+            EffectKind::Spectrum => Effect::default(),
             EffectKind::Wave => Effect::Wave {
                 direction: WaveDirection::Right,
+                speed: EffectSpeed::default(),
             },
             EffectKind::Reactive => Effect::Reactive {
                 speed: MEDIUM_SPEED,
@@ -99,22 +103,46 @@ impl EffectKind {
 pub fn colors(effect: &Effect, painted: Option<usize>) -> Vec<Rgb> {
     match effect {
         Effect::Static { color } | Effect::Reactive { color, .. } => vec![*color],
-        Effect::Breathing { colors } | Effect::Starlight { colors, .. } => {
+        Effect::Breathing { colors, .. } | Effect::Starlight { colors, .. } => {
             colors.iter().copied().take(2).collect()
         }
         Effect::Custom { frame } => painted
             .map(|index| frame.get(index).copied().unwrap_or(DARK))
             .into_iter()
             .collect(),
-        Effect::None | Effect::Spectrum | Effect::Wave { .. } => Vec::new(),
+        Effect::None | Effect::Spectrum { .. } | Effect::Wave { .. } => Vec::new(),
     }
+}
+
+/// `None` for effects that do not move, and for those that count a duration instead.
+pub fn speed(effect: &Effect) -> Option<EffectSpeed> {
+    match effect {
+        Effect::Breathing { speed, .. }
+        | Effect::Spectrum { speed }
+        | Effect::Wave { speed, .. } => Some(*speed),
+        Effect::None
+        | Effect::Static { .. }
+        | Effect::Reactive { .. }
+        | Effect::Starlight { .. }
+        | Effect::Custom { .. } => None,
+    }
+}
+
+pub fn with_speed(mut effect: Effect, picked: EffectSpeed) -> Effect {
+    if let Effect::Breathing { speed, .. }
+    | Effect::Spectrum { speed }
+    | Effect::Wave { speed, .. } = &mut effect
+    {
+        *speed = picked;
+    }
+    effect
 }
 
 /// The effect with another colour in place of the one that [`colors`] has at `slot`.
 pub fn with_color(mut effect: Effect, slot: usize, picked: Rgb, painted: Option<usize>) -> Effect {
     match &mut effect {
         Effect::Static { color } | Effect::Reactive { color, .. } => *color = picked,
-        Effect::Breathing { colors } | Effect::Starlight { colors, .. } => {
+        Effect::Breathing { colors, .. } | Effect::Starlight { colors, .. } => {
             if let Some(color) = colors.get_mut(slot) {
                 *color = picked;
             }
@@ -127,7 +155,7 @@ pub fn with_color(mut effect: Effect, slot: usize, picked: Rgb, painted: Option<
                 frame[index] = picked;
             }
         }
-        Effect::None | Effect::Spectrum | Effect::Wave { .. } => {}
+        Effect::None | Effect::Spectrum { .. } | Effect::Wave { .. } => {}
     }
     effect
 }
@@ -142,6 +170,7 @@ mod tests {
     fn a_picked_color_replaces_only_its_own() {
         let breathing = Effect::Breathing {
             colors: vec![FIRST_COLOR, SECOND_COLOR],
+            speed: EffectSpeed::default(),
         };
         let changed = with_color(breathing, 1, RED, None);
         assert_eq!(colors(&changed, None), [FIRST_COLOR, RED]);

@@ -18,7 +18,7 @@ socket.
 - **Remapping + Hypershift** — grab the keypad and remap every input to keys,
   mouse buttons, macros, profile switches, program launches, etc., with a
   hold-to-shift secondary layer.
-- **Chroma lighting** — brightness + effects (static / breathing / spectrum /
+- **Chroma lighting** — brightness, speed and effects (static / breathing / spectrum /
   wave / reactive / starlight) and per-key custom frames.
 - **Profiles** — multiple software profiles (the Pro has no onboard profile
   memory), plus portable export/import (CLI or UI) for moving profiles between

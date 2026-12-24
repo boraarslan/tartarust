@@ -1,6 +1,7 @@
 //! The devices as pictures. A picture has a body, which is an SVG file, and an outline for every control.
 //! What changes is drawn above the body.
 
+mod lamp;
 mod overlay;
 mod part;
 mod picture;
@@ -12,6 +13,7 @@ use gpui::Rgba;
 use kurbo::{Rect, Vec2};
 use tartarust_ipc::{ControlId, NagaControl};
 
+pub use lamp::{Lamp, Mask, Ring};
 pub use overlay::{INK, Overlay, hex};
 pub use part::{Part, PartId};
 pub use picture::{DevicePicture, Level, PartPointer, PointerHandler, PointerPhase};

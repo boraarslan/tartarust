@@ -385,8 +385,10 @@ fn spread(table: &mut Table, header_depth: usize) {
 
 fn check_effect(effect: &Effect) -> Result<(), Refusal> {
     let has_known_values = match effect {
-        Effect::None | Effect::Static { .. } | Effect::Spectrum | Effect::Wave { .. } => true,
-        Effect::Breathing { colors } => colors.len() <= 2,
+        Effect::None | Effect::Static { .. } | Effect::Spectrum { .. } | Effect::Wave { .. } => {
+            true
+        }
+        Effect::Breathing { colors, .. } => colors.len() <= 2,
         Effect::Reactive { speed, .. } => (1..=4).contains(speed),
         Effect::Starlight { speed, colors } => (1..=3).contains(speed) && colors.len() <= 2,
         Effect::Custom { frame } => frame.len() <= MATRIX_COLUMNS,
@@ -432,7 +434,7 @@ mod tests {
     use super::*;
     use crate::KeyCode;
     use crate::edit::{Edit, LiveLightTarget};
-    use crate::model::{Layer, LightingState, Rgb, ThumbAxisMode};
+    use crate::model::{EffectSpeed, Layer, LightingState, Rgb, ThumbAxisMode};
     use tartarust_protocol::control::{ControlId, GridKey};
 
     /// Everything that a file can hold.
@@ -470,7 +472,7 @@ mod tests {
 
         let mut config = Config::default_single();
         config.dock = LiveLight {
-            effect: Some(Effect::Spectrum),
+            effect: Some(Effect::default()),
             brightness: Some(0),
         };
         let naga_profile = NagaProfile {
@@ -678,6 +680,7 @@ key-02 = { second_step = { actuation_point = 0xC0, key = "KEY_LEFTSHIFT" } }
             },
             Effect::Breathing {
                 colors: vec![color; 3],
+                speed: EffectSpeed::default(),
             },
             Effect::Custom {
                 frame: vec![color; MATRIX_COLUMNS + 1],

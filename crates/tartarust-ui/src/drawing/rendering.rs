@@ -76,7 +76,7 @@ impl Bodies {
     }
 }
 
-/// What lies over or under a body and changes with the settings. Rendered at once, because it has to
+/// What lies over a body and changes with the settings. Rendered at once, because it has to
 /// change together with them; its text and its few shapes take a few milliseconds.
 #[derive(Default)]
 pub struct Layer {

@@ -5,7 +5,7 @@ use tartarust_hid::{ControlNode, KeypadControl, Transport};
 use tartarust_ipc::model::{Effect, LightingState, Rgb};
 use tartarust_protocol::RazerReport;
 use tartarust_protocol::device::{self, DeviceMode};
-use tartarust_protocol::lighting::{self, EffectId};
+use tartarust_protocol::lighting::{self, EffectId, EffectSpeed, with_speed};
 
 use crate::ipc_server::EngineMessage;
 use crate::link::Attachment;
@@ -147,15 +147,18 @@ pub fn read_identity<Node: ControlNode>(
 pub fn effect_reports(effect: &Effect) -> Vec<RazerReport> {
     let report = match effect {
         Effect::None => lighting::effect_none(),
-        Effect::Spectrum => lighting::effect_spectrum(),
+        Effect::Spectrum { speed } => with_speed(lighting::effect_spectrum(), *speed),
         Effect::Static { color } => lighting::effect_static(*color),
-        Effect::Wave { direction } => lighting::effect_wave(*direction),
+        Effect::Wave { direction, speed } => with_speed(lighting::effect_wave(*direction), *speed),
         Effect::Reactive { speed, color } => lighting::effect_reactive(*speed, *color),
-        Effect::Breathing { colors } => match colors.as_slice() {
-            [] => lighting::effect_breathing_random(),
-            [color] => lighting::effect_breathing_single(*color),
-            [first, second, ..] => lighting::effect_breathing_dual(*first, *second),
-        },
+        Effect::Breathing { colors, speed } => {
+            let breathing = match colors.as_slice() {
+                [] => lighting::effect_breathing_random(),
+                [color] => lighting::effect_breathing_single(*color),
+                [first, second, ..] => lighting::effect_breathing_dual(*first, *second),
+            };
+            with_speed(breathing, *speed)
+        }
         Effect::Starlight { speed, colors } => match colors.as_slice() {
             [] => lighting::effect_starlight_random(*speed),
             [color] => lighting::effect_starlight_single(*speed, *color),
@@ -186,10 +189,14 @@ pub fn effect_of(answer: &RazerReport) -> Option<Effect> {
         },
         EffectId::Breathing => Effect::Breathing {
             colors: told.colors,
+            speed: EffectSpeed::from_byte(told.speed),
         },
-        EffectId::Spectrum => Effect::Spectrum,
+        EffectId::Spectrum => Effect::Spectrum {
+            speed: EffectSpeed::from_byte(told.speed),
+        },
         EffectId::Wave => Effect::Wave {
             direction: told.direction?,
+            speed: EffectSpeed::from_byte(told.speed),
         },
         EffectId::Reactive => Effect::Reactive {
             speed: told.speed.clamp(1, 4),
@@ -215,23 +222,32 @@ mod tests {
     fn every_effect_maps_to_a_report() {
         let effects = [
             Effect::None,
-            Effect::Spectrum,
+            Effect::default(),
+            Effect::Spectrum {
+                speed: EffectSpeed::SLOWEST,
+            },
             Effect::Static {
                 color: Rgb::new(1, 2, 3),
             },
             Effect::Wave {
                 direction: WaveDirection::Left,
+                speed: EffectSpeed::FASTEST,
             },
             Effect::Reactive {
                 speed: 2,
                 color: Rgb::new(4, 5, 6),
             },
-            Effect::Breathing { colors: vec![] },
+            Effect::Breathing {
+                colors: vec![],
+                speed: EffectSpeed::FASTEST,
+            },
             Effect::Breathing {
                 colors: vec![Rgb::new(1, 1, 1)],
+                speed: EffectSpeed::SLOWEST,
             },
             Effect::Breathing {
                 colors: vec![Rgb::new(1, 1, 1), Rgb::new(2, 2, 2)],
+                speed: EffectSpeed::default(),
             },
             Effect::Starlight {
                 speed: 1,
@@ -270,8 +286,8 @@ mod tests {
             effect_of(&answer)
         };
         let dock = [1, 0x0F, 3, 1, 0x28, 1, 255, 255, 255, 255, 255, 255];
-        assert_eq!(read(&dock), Some(Effect::Spectrum));
-        assert_eq!(read(&[0, 1, 3, 0, 0, 0]), Some(Effect::Spectrum));
+        assert_eq!(read(&dock), Some(Effect::default()));
+        assert_eq!(read(&[0, 1, 3, 0, 0, 0]), Some(Effect::default()));
         let charging = [0, 0x0F, 1, 1, 0x28, 1, 0, 255, 0, 0, 255, 0];
         let color = Rgb::new(0, 255, 0);
         assert_eq!(read(&charging), Some(Effect::Static { color }));
@@ -282,7 +298,7 @@ mod tests {
     fn matrix_effect_maps_to_correct_command_bytes() {
         let cases: &[(Effect, u8, Option<[u8; 3]>)] = &[
             (Effect::None, 0x00, None),
-            (Effect::Spectrum, 0x03, None),
+            (Effect::default(), 0x03, None),
             (
                 Effect::Static {
                     color: Rgb::new(10, 20, 30),
@@ -293,6 +309,7 @@ mod tests {
             (
                 Effect::Wave {
                     direction: WaveDirection::Right,
+                    speed: EffectSpeed::default(),
                 },
                 0x04,
                 None,
@@ -300,6 +317,7 @@ mod tests {
             (
                 Effect::Breathing {
                     colors: vec![Rgb::new(7, 8, 9)],
+                    speed: EffectSpeed::default(),
                 },
                 0x02,
                 Some([7, 8, 9]),
@@ -410,13 +428,13 @@ mod tests {
     fn only_the_newest_lighting_and_only_changes_are_written() {
         let mut harness = Harness::new(DeviceMode::Normal);
         let waiting =
-            (1..=50).map(|level| DeviceCommand::UpdateLighting(lighting(Effect::Spectrum, level)));
+            (1..=50).map(|level| DeviceCommand::UpdateLighting(lighting(Effect::default(), level)));
         assert_eq!(
             harness.write(waiting),
             [lighting::effect_spectrum(), device::set_brightness(50)]
         );
 
-        let brighter = lighting(Effect::Spectrum, 60);
+        let brighter = lighting(Effect::default(), 60);
         let update = DeviceCommand::UpdateLighting(brighter.clone());
         assert_eq!(
             harness.write([update.clone()]),
@@ -432,7 +450,7 @@ mod tests {
     #[test]
     fn a_refused_value_is_not_repeated_but_a_lost_one_is() {
         let mut harness = Harness::new(DeviceMode::Normal);
-        let update = |level| DeviceCommand::UpdateLighting(lighting(Effect::Spectrum, level));
+        let update = |level| DeviceCommand::UpdateLighting(lighting(Effect::default(), level));
 
         harness.keypad.fail_next([Fault::Rejected]);
         assert_eq!(harness.write([update(1)]), [device::set_brightness(1)]);

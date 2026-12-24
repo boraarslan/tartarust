@@ -12,9 +12,9 @@ use serde_json::json;
 use tartarust_ipc::bundle::{self, Bundle};
 use tartarust_ipc::client::Client;
 use tartarust_ipc::{
-    BindAction, Config, ControlId, DaemonState, Edit, Effect, Layer, LiveLightTarget, MacroName,
-    MouseProduct, OutputKey, Pairing, Problem, ProfileChange, ProfileName, Refusal, RemappedDevice,
-    Request, Rgb, ScrollMode, ServerMessage, Settings, StoredSetting, WindowClass,
+    BindAction, Config, ControlId, DaemonState, Edit, Effect, EffectSpeed, Layer, LiveLightTarget,
+    MacroName, MouseProduct, OutputKey, Pairing, Problem, ProfileChange, ProfileName, Refusal,
+    RemappedDevice, Request, Rgb, ScrollMode, ServerMessage, Settings, StoredSetting, WindowClass,
 };
 
 use crate::service::ServiceCommand;
@@ -189,6 +189,9 @@ enum LightingOperation {
         /// Color as a hex string `RRGGBB` (for static/reactive/breathing/starlight).
         #[arg(long)]
         color: Option<String>,
+        /// From 1 (slow) to 9 (fast), for breathing, spectrum and wave. 5 is normal.
+        #[arg(long)]
+        speed: Option<u8>,
     },
     /// Leave the light to the mouse or the dock, which then shows the one it has stored.
     Reset {
@@ -339,8 +342,9 @@ pub fn main() -> Result<()> {
                 effect,
                 device,
                 color,
+                speed,
             } => {
-                let effect = build_effect(&effect, color.as_deref())?;
+                let effect = build_effect(&effect, color.as_deref(), speed)?;
                 let is_lit = effect != Effect::None;
                 let mut daemon = Daemon::connect()?;
                 let Some(target) = daemon.live_light(device)? else {
@@ -788,20 +792,27 @@ fn join(names: &[impl ToString]) -> String {
     names.join(", ")
 }
 
-fn build_effect(effect: &str, color: Option<&str>) -> Result<Effect> {
+fn build_effect(effect: &str, color: Option<&str>, speed: Option<u8>) -> Result<Effect> {
     let parsed_color = color.map(parse_color).transpose()?;
     let need_color = || parsed_color.unwrap_or(Rgb::new(0, 255, 0));
+    let has_speed = matches!(effect, "breathing" | "spectrum" | "wave");
+    if speed.is_some() && !has_speed {
+        bail!("--speed has no effect for `{effect}` (only breathing, spectrum, wave have a speed)");
+    }
+    let speed = speed.map(EffectSpeed::try_from).transpose()?;
+    let speed = speed.unwrap_or_default();
     Ok(match effect {
         "none" | "spectrum" | "wave" if parsed_color.is_some() => bail!(
             "--color has no effect for `{effect}` (only static, reactive, breathing, starlight take a color)"
         ),
         "none" => Effect::None,
-        "spectrum" => Effect::Spectrum,
+        "spectrum" => Effect::Spectrum { speed },
         "static" => Effect::Static {
             color: need_color(),
         },
         "wave" => Effect::Wave {
             direction: tartarust_ipc::model::WaveDirection::Left,
+            speed,
         },
         "reactive" => Effect::Reactive {
             speed: 2,
@@ -809,6 +820,7 @@ fn build_effect(effect: &str, color: Option<&str>) -> Result<Effect> {
         },
         "breathing" => Effect::Breathing {
             colors: parsed_color.map(|parsed| vec![parsed]).unwrap_or_default(),
+            speed,
         },
         "starlight" => Effect::Starlight {
             speed: 2,
@@ -879,16 +891,31 @@ mod tests {
     #[test]
     fn build_effect_rejects_color_for_colorless_effects() {
         for effect in ["none", "spectrum", "wave"] {
-            assert!(build_effect(effect, Some("ff0000")).is_err(), "{effect}");
-            assert!(build_effect(effect, None).is_ok(), "{effect}");
+            assert!(
+                build_effect(effect, Some("ff0000"), None).is_err(),
+                "{effect}"
+            );
+            assert!(build_effect(effect, None, None).is_ok(), "{effect}");
         }
     }
 
     #[test]
     fn build_effect_consumes_color_where_it_applies() {
         for effect in ["static", "reactive", "breathing", "starlight"] {
-            assert!(build_effect(effect, Some("ff0000")).is_ok(), "{effect}");
+            assert!(
+                build_effect(effect, Some("ff0000"), None).is_ok(),
+                "{effect}"
+            );
         }
-        assert!(build_effect("bogus", None).is_err());
+        assert!(build_effect("bogus", None, None).is_err());
+    }
+
+    #[test]
+    fn build_effect_takes_a_speed_where_it_applies() {
+        for effect in ["breathing", "spectrum", "wave"] {
+            assert!(build_effect(effect, None, Some(9)).is_ok(), "{effect}");
+            assert!(build_effect(effect, None, Some(10)).is_err(), "{effect}");
+        }
+        assert!(build_effect("static", None, Some(5)).is_err());
     }
 }

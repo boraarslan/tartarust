@@ -4,12 +4,13 @@ use std::sync::Arc;
 use gpui::prelude::*;
 use gpui::{
     App, Bounds, Corners, DevicePixels, Div, ElementId, Entity, MouseButton, MouseMoveEvent, Path,
-    PathBuilder, Pixels, RenderImage, Rgba, Stateful, Window, canvas, div, point, px, rgba, size,
+    PathBuilder, Pixels, RenderImage, Rgba, Stateful, TransformationMatrix, Window, canvas, div,
+    point, px, rgba, size,
 };
 use kurbo::{BezPath, PathEl, Point, Rect, Shape};
 
 use super::rendering::{Bodies, Layer};
-use super::{Drawing, Overlay, PartId, part};
+use super::{Drawing, Lamp, Mask, Overlay, PartId, Ring, part};
 use crate::theme::{palette, scaled};
 
 /// How far a flattened curve may be off, in units of the view box.
@@ -57,7 +58,6 @@ struct PictureState {
     frame: Frame,
     hovered: Option<PartId>,
     pressed: Option<PartId>,
-    lights: Layer,
     overlay: Layer,
 }
 
@@ -66,7 +66,8 @@ struct PictureState {
 pub struct DevicePicture {
     element_id: ElementId,
     drawing: Drawing,
-    lights: Overlay,
+    ring: Option<Ring>,
+    lamps: Vec<Lamp>,
     overlay: Overlay,
     selected: Vec<PartId>,
     levels: Vec<Level>,
@@ -79,7 +80,8 @@ impl DevicePicture {
         Self {
             element_id: element_id.into(),
             drawing,
-            lights: Overlay::default(),
+            ring: None,
+            lamps: Vec::new(),
             overlay: Overlay::default(),
             selected: Vec::new(),
             levels: Vec::new(),
@@ -88,9 +90,13 @@ impl DevicePicture {
         }
     }
 
-    /// Below the body, where the drawing has something below it.
-    pub fn lights(mut self, lights: Overlay) -> Self {
-        self.lights = lights;
+    pub fn lamps(mut self, lamps: Vec<Lamp>) -> Self {
+        self.lamps = lamps;
+        self
+    }
+
+    pub fn ring(mut self, ring: Ring) -> Self {
+        self.ring = Some(ring);
         self
     }
 
@@ -184,6 +190,31 @@ impl Frame {
             }
         }
         builder.build().ok()
+    }
+
+    fn paint_mask(
+        self,
+        drawing: Drawing,
+        mask: &Mask,
+        color: Rgba,
+        window: &mut Window,
+        app_context: &App,
+    ) {
+        let bounds = Bounds::from_corners(
+            self.to_window(drawing, mask.bounds.origin()),
+            self.to_window(drawing, Point::new(mask.bounds.x1, mask.bounds.y1)),
+        );
+        let painted = window.paint_svg(
+            bounds,
+            mask.name.clone(),
+            Some(mask.svg.as_bytes()),
+            TransformationMatrix::unit(),
+            color.into(),
+            app_context,
+        );
+        if let Err(error) = painted {
+            tracing::error!(%error, name = %mask.name, "cannot paint a light");
+        }
     }
 }
 
@@ -282,7 +313,8 @@ impl RenderOnce for DevicePicture {
             levels: self.levels,
         };
 
-        let (lights, overlay) = (self.lights, self.overlay);
+        let overlay = self.overlay;
+        let (ring, lamps) = (self.ring, self.lamps);
         let painted_state = state.clone();
         let picture = canvas(
             move |available, window, app_context| {
@@ -297,27 +329,18 @@ impl RenderOnce for DevicePicture {
                     }
 
                     let sheet = drawing.sheet();
-                    let render = |layer: &mut Layer, content: &Overlay, pixels| {
-                        let svg =
-                            (!content.is_empty()).then(|| content.to_svg(sheet.image_box()))?;
-                        layer.get(svg, pixels, context)
-                    };
-                    // Blurred anyway, and a quarter of the work while a slider moves.
-                    let half = pixels.map(|length| DevicePixels((length.0 / 2).max(1)));
-                    let lights = render(&mut state.lights, &lights, half);
-                    let overlay = render(&mut state.overlay, &overlay, pixels);
-                    let below = sheet
-                        .below
-                        .and_then(|svg| Bodies::get(svg, pixels, context));
-                    let body = Bodies::get(sheet.body, pixels, context);
+                    let labels = (!overlay.is_empty()).then(|| overlay.to_svg(sheet.image_box()));
                     Images {
-                        under_shapes: [below, lights, body],
-                        overlay,
+                        below: sheet
+                            .below
+                            .and_then(|svg| Bodies::get(svg, pixels, context)),
+                        body: Bodies::get(sheet.body, pixels, context),
+                        overlay: labels.and_then(|svg| state.overlay.get(svg, pixels, context)),
                     }
                 });
                 (frame, images)
             },
-            move |_, (frame, images), window, _| {
+            move |_, (frame, images), window, app_context| {
                 let paint = |image: Option<Arc<RenderImage>>, window: &mut Window| {
                     if let Some(image) = image {
                         let bounds = frame.image_bounds;
@@ -325,13 +348,30 @@ impl RenderOnce for DevicePicture {
                         let _ = window.paint_image(bounds, bounds, corners, image, 0, false);
                     }
                 };
-                // One layer each, because GPUI draws the kinds of shapes in a fixed order within one.
-                window.paint_layer(|window| {
-                    for image in images.under_shapes {
-                        window.paint_layer(|window| paint(image, window));
+                let paint_lamps = |is_below: bool, window: &mut Window| {
+                    for lamp in lamps.iter().filter(|lamp| lamp.is_below == is_below) {
+                        frame.paint_mask(drawing, lamp.mask, lamp.color, window, app_context);
                     }
-                });
+                };
+                // One layer each, because GPUI draws the kinds of shapes in a fixed order within one.
+                window.paint_layer(|window| paint(images.below, window));
+                if let Some(ring) = ring {
+                    window.paint_layer(|window| {
+                        for (wedge, color) in ring.wedges() {
+                            if let Some(path) = frame.path(drawing, &wedge, PathBuilder::fill()) {
+                                window.paint_path(path, color);
+                            }
+                        }
+                    });
+                    window.paint_layer(|window| {
+                        let bench = palette::panel_0();
+                        frame.paint_mask(drawing, ring.cover, bench, window, app_context);
+                    });
+                }
+                window.paint_layer(|window| paint_lamps(true, window));
+                window.paint_layer(|window| paint(images.body, window));
                 window.paint_layer(|window| shapes.paint(frame, window));
+                window.paint_layer(|window| paint_lamps(false, window));
                 window.paint_layer(|window| paint(images.overlay, window));
             },
         );
@@ -351,7 +391,8 @@ impl RenderOnce for DevicePicture {
 
 #[derive(Default)]
 struct Images {
-    under_shapes: [Option<Arc<RenderImage>>; 3],
+    below: Option<Arc<RenderImage>>,
+    body: Option<Arc<RenderImage>>,
     overlay: Option<Arc<RenderImage>>,
 }
 

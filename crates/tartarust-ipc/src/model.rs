@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
-pub use tartarust_protocol::lighting::{Rgb, WaveDirection};
+pub use tartarust_protocol::lighting::{EffectSpeed, Rgb, WaveDirection};
 
 use tartarust_protocol::control::{ControlId, GridKey};
 use tartarust_protocol::stored::ScrollMode;
@@ -68,7 +68,7 @@ pub enum DeviceAction {
     DpiStageDown,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "effect", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Effect {
     None,
@@ -78,11 +78,17 @@ pub enum Effect {
     Breathing {
         /// No colors means random, one single, two dual.
         colors: Vec<Rgb>,
+        #[serde(default, skip_serializing_if = "EffectSpeed::is_normal")]
+        speed: EffectSpeed,
     },
-    #[default]
-    Spectrum,
+    Spectrum {
+        #[serde(default, skip_serializing_if = "EffectSpeed::is_normal")]
+        speed: EffectSpeed,
+    },
     Wave {
         direction: WaveDirection,
+        #[serde(default, skip_serializing_if = "EffectSpeed::is_normal")]
+        speed: EffectSpeed,
     },
     Reactive {
         /// 1 to 4.
@@ -98,6 +104,14 @@ pub enum Effect {
         /// The keys 01 to 19, the wheel and the key 20. Missing entries are off.
         frame: Vec<Rgb>,
     },
+}
+
+impl Default for Effect {
+    fn default() -> Self {
+        Effect::Spectrum {
+            speed: EffectSpeed::default(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
