@@ -1,3 +1,5 @@
+use tartarust_ipc::{DeviceAction, ScrollMode};
+
 use crate::model::BindAction;
 
 /// Which editor the inspector shows. Kept apart from the bind itself, so that choosing
@@ -6,6 +8,7 @@ use crate::model::BindAction;
 pub enum BindKind {
     Keyboard,
     Mouse,
+    Device,
     Macro,
     Launch,
     Profile,
@@ -13,10 +16,31 @@ pub enum BindKind {
     Disable,
 }
 
+/// What a key can do to the wheel of the Naga.
+pub const WHEEL_ACTIONS: [DeviceAction; 4] = [
+    DeviceAction::NextScrollMode,
+    DeviceAction::SetScrollMode {
+        mode: ScrollMode::Tactile,
+    },
+    DeviceAction::SetScrollMode {
+        mode: ScrollMode::FreeSpin,
+    },
+    DeviceAction::SetScrollMode {
+        mode: ScrollMode::PrecisionTactile,
+    },
+];
+/// And to its DPI, until it sleeps.
+pub const DPI_ACTIONS: [DeviceAction; 3] = [
+    DeviceAction::NextDpiStage,
+    DeviceAction::DpiStageUp,
+    DeviceAction::DpiStageDown,
+];
+
 impl BindKind {
-    pub const ALL: [BindKind; 7] = [
+    pub const ALL: [BindKind; 8] = [
         BindKind::Keyboard,
         BindKind::Mouse,
+        BindKind::Device,
         BindKind::Macro,
         BindKind::Launch,
         BindKind::Profile,
@@ -28,6 +52,7 @@ impl BindKind {
         match action {
             None | Some(BindAction::Key { .. } | BindAction::Passthrough) => BindKind::Keyboard,
             Some(BindAction::MouseButton { .. }) => BindKind::Mouse,
+            Some(BindAction::Device(_)) => BindKind::Device,
             Some(BindAction::Macro { .. }) => BindKind::Macro,
             Some(BindAction::LaunchProgram { .. }) => BindKind::Launch,
             Some(BindAction::SwitchProfile { .. }) => BindKind::Profile,
@@ -40,6 +65,7 @@ impl BindKind {
         match self {
             BindKind::Keyboard => "Keyboard",
             BindKind::Mouse => "Mouse",
+            BindKind::Device => "Device",
             BindKind::Macro => "Macro",
             BindKind::Launch => "Launch",
             BindKind::Profile => "Switch Profile",
@@ -55,6 +81,7 @@ impl BindKind {
             BindKind::Disable => Some(BindAction::Disable),
             BindKind::Keyboard
             | BindKind::Mouse
+            | BindKind::Device
             | BindKind::Macro
             | BindKind::Launch
             | BindKind::Profile => None,

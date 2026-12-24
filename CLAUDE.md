@@ -61,7 +61,8 @@ cargo build --bin tartarust-ui && ./scripts/headless-screenshot.sh ./target/debu
   `1532:00e8` dongle, `1532:00a4` Mouse Dock Pro). Of the mouse and
   the dock, the daemon opens only the keyboard node of the side plate (interface 2), never the pointer,
   and it writes only live values. What the mouse has stored is changed by a save of the user and
-  nothing else (`tartarust-protocol/src/stored.rs`).
+  nothing else (`tartarust-protocol/src/stored.rs`), except the scroll mode, for which the mouse has a
+  single value: a key bound to it changes that, as the mouse's own button does.
 - **Tests never type on the desktop.** Press a key of a uinput keyboard only after it was grabbed; the
   helpers in `crates/tartarust-daemon/tests/support/mod.rs` check that.
 - CI (`.github/workflows/ci.yml`) gates on `cargo fmt --all --check`,

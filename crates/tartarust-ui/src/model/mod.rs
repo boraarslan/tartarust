@@ -13,8 +13,9 @@ pub use tartarust_ipc::model::{
     ThumbAxisMode, WaveDirection,
 };
 use tartarust_ipc::{
-    Config, ControlId, DockState, KeypadState, MacroName, NagaPresence, NagaState, Problem,
-    ProfileName, Refusal, RemappedDevice, ServerMessage, StoredSetting, WindowClass,
+    Config, ControlId, DeviceAction, DockState, KeypadState, MacroName, NagaPresence, NagaState,
+    Problem, ProfileName, Refusal, RemappedDevice, ScrollMode, ServerMessage, StoredSetting,
+    WindowClass,
 };
 
 pub use controls::{Legend, LegendTone, control_name, factory_legend};
@@ -37,8 +38,24 @@ pub fn bind_label(action: &BindAction) -> String {
         BindAction::Macro { name } => name.to_string(),
         BindAction::SwitchProfile { name } => name.to_string(),
         BindAction::LaunchProgram { command } => command.first().cloned().unwrap_or_default(),
+        BindAction::Device(action) => device_action_label(*action).into(),
         BindAction::Hypershift => "Hypershift".into(),
         BindAction::Disable => "Off".into(),
+    }
+}
+
+/// Short enough for a keycap.
+pub fn device_action_label(action: DeviceAction) -> &'static str {
+    match action {
+        DeviceAction::NextScrollMode => "Next mode",
+        DeviceAction::SetScrollMode { mode } => match mode {
+            ScrollMode::Tactile => "Tactile",
+            ScrollMode::FreeSpin => "Free spin",
+            ScrollMode::PrecisionTactile => "Precision",
+        },
+        DeviceAction::NextDpiStage => "Next DPI",
+        DeviceAction::DpiStageUp => "DPI up",
+        DeviceAction::DpiStageDown => "DPI down",
     }
 }
 

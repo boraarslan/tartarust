@@ -27,6 +27,7 @@ socket.
 - **Macros** — recorded key/button/delay sequences.
 - **Naga V3 Pro** — bind the 6 and 12 button side plates and eight more buttons, set
   its light, and see battery and side plate, over cable, dongle or Mouse Dock Pro.
+  Any key, also one of the keypad, can change its scroll mode and its DPI stage.
   Pointer, wheel and the main buttons stay with the desktop.
 - **Mouse Dock Pro** — its light, and pairing a mouse to it.
   The driver changes what the mouse and the dock do now, not what they have stored.

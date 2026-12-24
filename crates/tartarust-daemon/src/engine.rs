@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::time::Instant;
 
 use tartarust_ipc::config::{Config, InputMode};
-use tartarust_ipc::model::{BindAction, Profile};
+use tartarust_ipc::model::{BindAction, DeviceAction, Profile};
 use tartarust_ipc::names::ProfileName;
 use tartarust_ipc::{
     DaemonState, DockState, Edit, FocusState, KeypadPresence, KeypadState, MouseLink, MouseState,
@@ -29,6 +29,7 @@ use crate::settings::SettingsStore;
 pub enum Command {
     DeviceCommand(DeviceCommand),
     LaunchProgram(Vec<String>),
+    ChangeMouse(DeviceAction),
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -335,6 +336,7 @@ impl Engine {
                 KeyCommand::LaunchProgram(command_line) => {
                     commands.push(Command::LaunchProgram(command_line));
                 }
+                KeyCommand::ChangeMouse(action) => commands.push(Command::ChangeMouse(action)),
             }
         }
         Outcome {
@@ -984,6 +986,17 @@ mod tests {
         let buttons = engine.wishes().naga.buttons;
         let controls: Vec<NagaControl> = buttons.iter().map(|button| button.control()).collect();
         assert_eq!(controls, [NagaControl::DpiUp, NagaControl::TiltLeft]);
+    }
+
+    #[test]
+    fn a_key_of_the_keypad_can_change_the_mouse_once_per_press() {
+        let action = DeviceAction::NextScrollMode;
+        let bind = BindAction::Device(action);
+        let mut engine = Engine::new(layered_config(vec![("KEY_A", bind)], vec![]));
+        let down = engine.key(KeyCode::KEY_A, 1);
+        assert_eq!(down.commands, [Command::ChangeMouse(action)]);
+        assert!(down.frames.is_empty(), "it types nothing");
+        assert_eq!(engine.key(KeyCode::KEY_A, 0), Outcome::default());
     }
 
     #[test]

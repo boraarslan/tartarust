@@ -1,5 +1,7 @@
 //! The settings that the Naga V3 Pro keeps itself, on every computer. This is the only place that builds
-//! commands which change them, and they are only sent when the user saves.
+//! commands which change them. They are only sent when the user saves, except the scroll mode: the mouse
+//! has a single value for it, so a key that is bound to it changes the stored one, as the button of the
+//! mouse does.
 //!
 //! The bytes are those that Synapse writes, except the polling rate and the time until sleep, which are
 //! from OpenRazer.
@@ -33,6 +35,11 @@ impl ScrollMode {
 
     pub fn from_byte(byte: u8) -> Option<Self> {
         Self::ALL.get(usize::from(byte)).copied()
+    }
+
+    /// After the last one comes the first again.
+    pub fn next(self) -> Self {
+        Self::ALL[(self as usize + 1) % Self::ALL.len()]
     }
 }
 

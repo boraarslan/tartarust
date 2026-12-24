@@ -2,17 +2,20 @@ use gpui::prelude::*;
 use gpui::{AnyElement, Context, Div, FontWeight, SharedString, Stateful, div};
 use gpui_component::input::Input;
 
-use tartarust_ipc::{ControlId, OutputKey};
+use tartarust_ipc::{ControlId, DeviceAction, OutputKey};
 
+use super::bind_kind::{DPI_ACTIONS, WHEEL_ACTIONS};
 use super::{BindKind, Customize, EditTarget, OpenPopup, launch_command};
 use crate::drawing::PartId;
 use crate::elements::{
-    Button, ChoiceGrid, InstrumentStyle, PopupLayer, ViewCallback, card, divider, empty_panel,
-    floating, option_list, option_row, remove_button, row, spacer, status_led,
+    Button, ChoiceGrid, InstrumentStyle, PopupLayer, ViewCallback, card, column, divider,
+    empty_panel, field_label, floating, option_list, option_row, remove_button, row, spacer,
+    status_led,
 };
 use crate::key_picker::{anchored_key_picker, key_trigger, picker_trigger};
 use crate::model::{
-    AppState, BindAction, Layer, LegendTone, bind_label, control_name, factory_legend, key_label,
+    AppState, BindAction, Layer, LegendTone, bind_label, control_name, device_action_label,
+    factory_legend, key_label,
 };
 use crate::theme::{palette, scaled};
 
@@ -115,6 +118,34 @@ impl Customize {
                     _ => None,
                 };
                 self.mouse_editor(button, context).into_any_element()
+            }
+            BindKind::Device => {
+                let action = match bind {
+                    Some(BindAction::Device(action)) => Some(*action),
+                    _ => None,
+                };
+                let group = |label, element_id, actions: &[DeviceAction]| {
+                    let choices = actions
+                        .iter()
+                        .map(|action| (*action, device_action_label(*action)));
+                    let grid = ChoiceGrid::with_optional(
+                        element_id,
+                        choices,
+                        action,
+                        context.listener(|customize, action: &DeviceAction, _, context| {
+                            customize.commit_bind(Some(BindAction::Device(*action)), context);
+                        }),
+                    );
+                    column()
+                        .gap(scaled(6.))
+                        .child(field_label(label))
+                        .child(grid)
+                };
+                column()
+                    .gap(scaled(12.))
+                    .child(group("Wheel", "device-wheel", &WHEEL_ACTIONS))
+                    .child(group("DPI", "device-dpi", &DPI_ACTIONS))
+                    .into_any_element()
             }
             BindKind::Macro => {
                 let current = match bind {

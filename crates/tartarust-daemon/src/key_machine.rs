@@ -6,7 +6,7 @@ use std::time::Instant;
 use evdev::{InputEvent, KeyCode, KeyEvent};
 
 use tartarust_ipc::config::{Config, SecondStep};
-use tartarust_ipc::model::{BindAction, Macro, NagaProfile, Profile, ThumbAxisMode};
+use tartarust_ipc::model::{BindAction, DeviceAction, Macro, NagaProfile, Profile, ThumbAxisMode};
 use tartarust_ipc::names::{MacroName, ProfileName};
 use tartarust_protocol::control::{ControlId, RemappedDevice, ThumbDirection};
 
@@ -22,6 +22,7 @@ pub enum KeyCommand {
     /// Of the device whose control was pressed.
     SwitchProfile(RemappedDevice, ProfileName),
     LaunchProgram(Vec<String>),
+    ChangeMouse(DeviceAction),
 }
 
 #[derive(Debug, Default)]
@@ -255,6 +256,9 @@ impl KeyMachine {
                 outcome
                     .commands
                     .push(KeyCommand::LaunchProgram(command.clone()));
+            }
+            Some(BindAction::Device(action)) => {
+                outcome.commands.push(KeyCommand::ChangeMouse(*action));
             }
             Some(BindAction::Disable) => {}
             Some(BindAction::Passthrough) | None => pressed.extend(own_key(key.control)),

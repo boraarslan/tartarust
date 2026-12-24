@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use evdev::KeyCode;
 
 use tartarust_hid::{ControlNode, HidError, MouseControl};
-use tartarust_ipc::{MouseState, Refusal, StoreFailure};
+use tartarust_ipc::{DeviceAction, MouseState, Refusal, StoreFailure};
 use tartarust_protocol::mouse_link::{self, Address, Store};
 use tartarust_protocol::naga::{self, SpecialButton};
 use tartarust_protocol::stored::{self, ScrollMode, StoredKind, StoredSetting};
@@ -166,6 +166,59 @@ impl MousePart {
         Err(StoreFailure::Refused)
     }
 
+    /// Does what a key of the user is bound to.
+    pub fn change<Node: ControlNode>(
+        &mut self,
+        action: DeviceAction,
+        control: &mut MouseControl<Node>,
+    ) -> Result<(), Refusal> {
+        let mode = match action {
+            DeviceAction::SetScrollMode { mode } => mode,
+            DeviceAction::NextScrollMode => {
+                let mut stored = self.state.stored.iter();
+                let current = stored.find_map(|setting| match setting {
+                    StoredSetting::ScrollMode { mode } => Some(*mode),
+                    _ => None,
+                });
+                current.map_or(ScrollMode::Tactile, ScrollMode::next)
+            }
+            DeviceAction::NextDpiStage | DeviceAction::DpiStageUp | DeviceAction::DpiStageDown => {
+                let stages = self.dpi_stages();
+                let in_use = stages.iter().position(|dpi| Some(*dpi) == self.state.dpi);
+                let index = in_use.unwrap_or(0);
+                let last = stages.len().saturating_sub(1);
+                let index = match action {
+                    DeviceAction::DpiStageDown => index.saturating_sub(1),
+                    DeviceAction::NextDpiStage if index == last => 0,
+                    _ => (index + 1).min(last),
+                };
+                return self.select_dpi_stage(index as u8 + 1, control);
+            }
+        };
+
+        if !self.is_online {
+            return Err(Refusal::MouseNotOnline);
+        }
+        for report in (StoredSetting::ScrollMode { mode }).store(self.address) {
+            if let Err(error) = control.command(report) {
+                tracing::warn!(%error, ?mode, "the mouse did not take a scroll mode");
+                return Err(Refusal::MouseNotOnline);
+            }
+        }
+        // The next press may come before the mouse tells it.
+        self.on_scroll_mode(mode);
+        Ok(())
+    }
+
+    fn dpi_stages(&self) -> Vec<u16> {
+        let mut stored = self.state.stored.iter();
+        let stages = stored.find_map(|setting| match setting {
+            StoredSetting::DpiStages { stages, .. } => Some(stages.clone()),
+            _ => None,
+        });
+        stages.unwrap_or_default()
+    }
+
     /// Until the mouse sleeps.
     pub fn select_dpi_stage<Node: ControlNode>(
         &mut self,
@@ -175,11 +228,7 @@ impl MousePart {
         if !self.is_online {
             return Err(Refusal::MouseNotOnline);
         }
-        let stages = self.state.stored.iter().find_map(|setting| match setting {
-            StoredSetting::DpiStages { stages, .. } => Some(stages.clone()),
-            _ => None,
-        });
-        let stages = stages.unwrap_or_default();
+        let stages = self.dpi_stages();
         if !(1..=stages.len()).contains(&usize::from(stage)) {
             return Err(Refusal::NoSuchDpiStage);
         }
@@ -194,7 +243,7 @@ impl MousePart {
         Ok(())
     }
 
-    /// The user has pressed the button of the mouse, which has stored the mode.
+    /// The user has pressed a button for it, and the mouse has stored the mode.
     pub fn on_scroll_mode(&mut self, mode: ScrollMode) {
         let stored = &mut self.state.stored;
         stored.retain(|known| known.kind() != StoredKind::ScrollMode);

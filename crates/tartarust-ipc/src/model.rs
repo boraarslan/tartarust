@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 pub use tartarust_protocol::lighting::{Rgb, WaveDirection};
 
 use tartarust_protocol::control::{ControlId, GridKey};
+use tartarust_protocol::stored::ScrollMode;
 
 use crate::config::{KeyActuation, LiveLight};
 use crate::key::OutputKey;
@@ -45,10 +46,26 @@ pub enum BindAction {
         /// The executable followed by its arguments.
         command: Vec<String>,
     },
+    Device(DeviceAction),
     /// The Hypershift trigger is whatever key this is bound to in a profile's base layer.
     Hypershift,
     Disable,
     Passthrough,
+}
+
+/// What a key of any device can make the Naga V3 Pro do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DeviceAction {
+    /// The one after the current one, and after the last the first again.
+    NextScrollMode,
+    SetScrollMode {
+        mode: ScrollMode,
+    },
+    /// The one after the current one, and after the last the first again.
+    NextDpiStage,
+    DpiStageUp,
+    DpiStageDown,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]

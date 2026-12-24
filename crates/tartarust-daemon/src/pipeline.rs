@@ -312,6 +312,12 @@ impl EngineOutputs {
                         .services
                         .send(ServiceRequest::LaunchProgram(command_line));
                 }
+                Command::ChangeMouse(action) => {
+                    let message = LinkMessage::Change(action);
+                    if self.send_to_link(engine.online_link(), message).is_some() {
+                        tracing::debug!(?action, "no mouse is awake for this key");
+                    }
+                }
             }
         }
     }

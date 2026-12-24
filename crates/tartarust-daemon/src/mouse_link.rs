@@ -17,7 +17,8 @@ use tokio::sync::oneshot;
 use tartarust_hid::{ControlNode, HidError, MouseControl, open_notices};
 use tartarust_ipc::config::LiveLight;
 use tartarust_ipc::{
-    DockState, MouseLink, MouseProduct, MouseState, Problem, Refusal, StoreFailure, StoredSetting,
+    DeviceAction, DockState, MouseLink, MouseProduct, MouseState, Problem, Refusal, StoreFailure,
+    StoredSetting,
 };
 use tartarust_protocol::mouse_link::{
     Address, DOCK_PRODUCT_ID, NAGA_CABLE_PRODUCT_ID, NAGA_DONGLE_PRODUCT_ID, Notice,
@@ -84,6 +85,8 @@ pub enum LinkMessage {
     Pair(Reply),
     Unpair(MouseProduct, Reply),
     SelectDpiStage(u8, Reply),
+    /// The user has pressed a key that is bound to it.
+    Change(DeviceAction),
     /// Only for a save of the user.
     Store(Vec<StoredSetting>, Reply),
     Notice(Notice),
@@ -426,6 +429,13 @@ impl<Node: ControlNode> Owner<Node> {
                     None => Err(Refusal::MouseNotOnline),
                 };
                 self.answer(outcome, reply_sender);
+            }
+            LinkMessage::Change(action) => {
+                if let Some(mouse) = &mut self.mouse
+                    && let Err(refusal) = mouse.change(action, &mut self.control)
+                {
+                    tracing::debug!(?action, %refusal, "a key could not change the mouse");
+                }
             }
             LinkMessage::Store(settings, reply_sender) => self.store(settings, reply_sender),
             LinkMessage::Notice(notice) => self.on_notice(notice),
@@ -1149,6 +1159,54 @@ mod tests {
         for stage in [0, 3] {
             assert_eq!(select(&mut harness, stage), Err(Refusal::NoSuchDpiStage));
         }
+    }
+
+    #[test]
+    fn a_key_changes_the_wheel_and_the_dpi() {
+        let fake = FakeMouseLink::new();
+        let mut harness = Harness::new(&fake);
+        harness.send(nothing());
+        let stages = StoredSetting::DpiStages {
+            active: 1,
+            stages: vec![400, 800, 1600],
+        };
+        store(&mut harness, &[stages]);
+        let stored_stages = fake.stored(DPI_STAGES);
+
+        let press = |harness: &mut Harness, action| {
+            harness.send(LinkMessage::Change(action));
+            let state = &harness.owner.mouse.as_ref().unwrap().state;
+            let mut stored = state.stored.iter();
+            let mode = stored.find_map(|setting| match setting {
+                StoredSetting::ScrollMode { mode } => Some(*mode),
+                _ => None,
+            });
+            (mode.unwrap(), state.dpi.unwrap())
+        };
+        let next_modes =
+            [(); 4].map(|()| press(&mut harness, DeviceAction::NextScrollMode).0 as u8);
+        assert_eq!(next_modes, [1, 2, 0, 1]);
+        let mode = ScrollMode::PrecisionTactile;
+        press(&mut harness, DeviceAction::SetScrollMode { mode });
+        assert_eq!(fake.writes().last().unwrap().arguments[..2], [1, 2]);
+
+        let mut dpi = |action| press(&mut harness, action).1;
+        assert_eq!(dpi(DeviceAction::DpiStageDown), 400, "it is the lowest");
+        assert_eq!(dpi(DeviceAction::DpiStageUp), 800);
+        assert_eq!(dpi(DeviceAction::DpiStageUp), 1600);
+        assert_eq!(dpi(DeviceAction::DpiStageUp), 1600, "it is the highest");
+        assert_eq!(dpi(DeviceAction::DpiStageDown), 800);
+        assert_eq!(dpi(DeviceAction::NextDpiStage), 1600);
+        assert_eq!(dpi(DeviceAction::NextDpiStage), 400);
+        assert_eq!(fake.live(DPI)[..2], [0x01, 0x90]);
+        assert_eq!(fake.stored(DPI_STAGES), stored_stages);
+
+        fake.fall_asleep();
+        harness.notice(Notice::LinkDown);
+        let writes = fake.writes().len();
+        press(&mut harness, DeviceAction::NextScrollMode);
+        press(&mut harness, DeviceAction::NextDpiStage);
+        assert_eq!(fake.writes().len(), writes);
     }
 
     #[test]

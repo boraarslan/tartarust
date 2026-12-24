@@ -26,8 +26,8 @@ pub use edit::{Edit, LiveLightTarget, ProfileChange, Refusal};
 pub use evdev::KeyCode;
 pub use key::{OutputKey, UnknownKey};
 pub use model::{
-    BindAction, Effect, Layer, LightingState, Macro, MacroStep, Profile, Rgb, ThumbAxisMode,
-    WaveDirection,
+    BindAction, DeviceAction, Effect, Layer, LightingState, Macro, MacroStep, Profile, Rgb,
+    ThumbAxisMode, WaveDirection,
 };
 pub use names::{MacroName, ProfileName, WindowClass};
 pub use tartarust_protocol::control::{
@@ -41,7 +41,7 @@ pub use tartarust_protocol::stored::{ScrollMode, StoredSetting};
 pub const BUILD_VERSION: &str = env!("TARTARUST_BUILD_VERSION");
 
 /// Raise it with every change to a message. `samples/` has one file per number.
-pub const PROTOCOL_VERSION: u32 = 6;
+pub const PROTOCOL_VERSION: u32 = 7;
 
 /// What the desktop calls the window of the UI.
 pub const UI_WINDOW_CLASS: &str = "tartarust-ui";
@@ -481,6 +481,13 @@ mod tests {
             Some(BindAction::LaunchProgram {
                 command: vec!["firefox".into(), "two words".into()],
             }),
+            Some(BindAction::Device(DeviceAction::NextScrollMode)),
+            Some(BindAction::Device(DeviceAction::SetScrollMode {
+                mode: ScrollMode::FreeSpin,
+            })),
+            Some(BindAction::Device(DeviceAction::NextDpiStage)),
+            Some(BindAction::Device(DeviceAction::DpiStageUp)),
+            Some(BindAction::Device(DeviceAction::DpiStageDown)),
             Some(BindAction::Hypershift),
             Some(BindAction::Disable),
             Some(BindAction::Passthrough),
