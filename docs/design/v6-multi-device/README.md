@@ -75,6 +75,10 @@ pressure are not in the files, because the app draws them.
 - Import and export are only for the Tartarus.
 - A colour of your own is typed as a hex code.
 - Low battery warning goes from 5 to 25 %, which is what the mouse accepts.
+- The Naga's Performance page has a container each for DPI, polling rate, wheel, sleep and low
+  battery. Polling rates above 1000 Hz are only offered through the dock.
+- The side panel has a Device category with the scroll mode and the DPI stages of the Naga.
+- The Lighting pages play the effect on the drawing. Breathing, Spectrum and Wave have a speed.
 
 ## Only simulated in the demo
 
