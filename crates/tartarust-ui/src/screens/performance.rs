@@ -4,13 +4,12 @@ use gpui::prelude::*;
 use gpui::{AnyElement, Context, Div, Entity, Window, div};
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::slider::{SliderEvent, SliderState};
-use tartarust_ipc::{NagaPresence, Request, ScrollMode, StoreFailure, StoredSetting};
+use tartarust_ipc::{MouseLink, NagaPresence, Request, ScrollMode, StoreFailure, StoredSetting};
 
 use crate::drawing::{DevicePicture, Drawing, Plate};
 use crate::elements::{
-    InstrumentStyle, SegmentedControl, SliderRow, ViewCallback, bench, card, column, divider,
-    empty_panel, field_label, page, redraw_next_frame, remove_button, row, stage, status_led,
-    switch_row,
+    InstrumentStyle, SegmentedControl, SliderRow, ViewCallback, bench, card, column, empty_panel,
+    field_label, page, redraw_next_frame, remove_button, row, stage, status_led, switch_row,
 };
 use crate::model::AppState;
 use crate::store;
@@ -28,6 +27,8 @@ const POLLING_RATES: [(u16, &str); 6] = [
     (4000, "4000"),
     (8000, "8000"),
 ];
+/// The Mouse Dock Pro has a transceiver for the higher ones.
+const HIGHEST_RATE_WITHOUT_DOCK: u16 = 1000;
 const SCROLL_MODES: [(ScrollMode, &str); 3] = [
     (ScrollMode::Tactile, "Tactile"),
     (ScrollMode::FreeSpin, "Free spin"),
@@ -81,6 +82,16 @@ fn nearest_dpi(entered: u32) -> u16 {
     let rounded = entered.saturating_add(step / 2) / step * step;
     let limited = rounded.clamp(LOWEST_DPI.into(), HIGHEST_DPI.into());
     u16::try_from(limited).unwrap_or(HIGHEST_DPI)
+}
+
+/// Those that the mouse can use over its connection. A sleeping one uses the dock if there is one.
+fn polling_rates(state: &AppState) -> Vec<(u16, &'static str)> {
+    let uses_dock = match state.naga.presence {
+        NagaPresence::Online { link } => link == MouseLink::Dock,
+        NagaPresence::Asleep | NagaPresence::Absent => state.dock.is_some(),
+    };
+    let is_offered = |(hertz, _): &(u16, _)| uses_dock || *hertz <= HIGHEST_RATE_WITHOUT_DOCK;
+    POLLING_RATES.into_iter().filter(is_offered).collect()
 }
 
 /// The stages without the one at `index`. The start stays at the same one, if that is still there.
@@ -340,7 +351,7 @@ impl Performance {
         let polling_rate = shown.polling_rate.map(|hertz| {
             let control = SegmentedControl::new(
                 "polling-rate",
-                POLLING_RATES,
+                polling_rates(state),
                 hertz,
                 context.listener(|performance, hertz: &u16, _, context| {
                     let hertz = *hertz;
@@ -390,23 +401,19 @@ impl Performance {
             })
         });
 
-        let sections = [
+        let containers = [
             vec![dpi],
             vec![polling_rate],
             vec![mode, smart_reel, acceleration],
-            vec![sleep, low_battery],
+            vec![sleep],
+            vec![low_battery],
         ];
-        let sections = sections
+        let containers = containers
             .into_iter()
-            .map(|section| section.into_iter().flatten().collect::<Vec<_>>())
-            .filter(|section| !section.is_empty());
-        let mut panel = card();
-        for (index, section) in sections.enumerate() {
-            panel = panel
-                .when(index > 0, |panel| panel.child(divider()))
-                .children(section);
-        }
-        panel
+            .map(|controls| controls.into_iter().flatten().collect::<Vec<_>>())
+            .filter(|controls| !controls.is_empty())
+            .map(|controls| card().children(controls));
+        column().gap(scaled(10.)).children(containers)
     }
 }
 
@@ -448,6 +455,22 @@ mod tests {
         let typed = [0, 99, 810, 824, 825, 50_001, u32::MAX];
         let expected = [100, 100, 800, 800, 850, 50_000, 50_000];
         assert_eq!(typed.map(nearest_dpi), expected);
+    }
+
+    #[test]
+    fn only_the_dock_offers_more_than_1000_hertz() {
+        let highest = |presence, has_dock: bool| {
+            let mut state = AppState::sample();
+            state.naga.presence = presence;
+            state.dock = state.dock.filter(|_| has_dock);
+            polling_rates(&state).last().unwrap().0
+        };
+        let online = |link| NagaPresence::Online { link };
+        assert_eq!(highest(online(MouseLink::Dock), true), 8000);
+        assert_eq!(highest(online(MouseLink::Cable), true), 1000);
+        assert_eq!(highest(online(MouseLink::Dongle), false), 1000);
+        assert_eq!(highest(NagaPresence::Asleep, true), 8000);
+        assert_eq!(highest(NagaPresence::Asleep, false), 1000);
     }
 
     #[test]
