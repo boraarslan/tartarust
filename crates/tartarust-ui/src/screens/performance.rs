@@ -1,10 +1,15 @@
 //! What the mouse stores itself. Changes wait for the save, and a chosen DPI stage does not.
 
+use std::ops::RangeInclusive;
+
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, Div, Entity, Window, div};
+use gpui::{AnyElement, Context, Div, Entity, SharedString, Window, div};
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::slider::{SliderEvent, SliderState};
-use tartarust_ipc::{MouseLink, NagaPresence, Request, ScrollMode, StoreFailure, StoredSetting};
+use tartarust_ipc::{
+    DPI_RANGE, LOW_BATTERY_PERCENT, MAX_DPI_STAGES, MouseLink, NagaPresence, Request,
+    SLEEP_SECONDS, ScrollMode, StoreFailure, StoredSetting,
+};
 
 use super::PageView;
 use crate::drawing::{DevicePicture, Drawing, Plate};
@@ -16,20 +21,7 @@ use crate::model::AppState;
 use crate::store;
 use crate::theme::{palette, scaled};
 
-const MOST_STAGES: usize = 5;
 const DPI_STEP: u16 = 50;
-const LOWEST_DPI: u16 = 100;
-const HIGHEST_DPI: u16 = 50_000;
-const POLLING_RATES: [(u16, &str); 6] = [
-    (125, "125"),
-    (500, "500"),
-    (1000, "1000"),
-    (2000, "2000"),
-    (4000, "4000"),
-    (8000, "8000"),
-];
-/// The Mouse Dock Pro has a transceiver for the higher ones.
-const HIGHEST_RATE_WITHOUT_DOCK: u16 = 1000;
 const SCROLL_MODES: [(ScrollMode, &str); 3] = [
     (ScrollMode::Tactile, "Tactile"),
     (ScrollMode::FreeSpin, "Free spin"),
@@ -72,7 +64,7 @@ impl Shown {
 pub struct Performance {
     store: Entity<AppState>,
     /// One for each stage that there can be.
-    stage_fields: [Entity<InputState>; MOST_STAGES],
+    stage_fields: [Entity<InputState>; MAX_DPI_STAGES],
     sleep_minutes: Entity<SliderState>,
     low_battery: Entity<SliderState>,
 }
@@ -81,18 +73,30 @@ pub struct Performance {
 fn nearest_dpi(entered: u32) -> u16 {
     let step = u32::from(DPI_STEP);
     let rounded = entered.saturating_add(step / 2) / step * step;
-    let limited = rounded.clamp(LOWEST_DPI.into(), HIGHEST_DPI.into());
-    u16::try_from(limited).unwrap_or(HIGHEST_DPI)
+    let rounded = u16::try_from(rounded).unwrap_or(u16::MAX);
+    rounded.clamp(*DPI_RANGE.start(), *DPI_RANGE.end())
 }
 
-/// Those that the mouse can use over its connection. A sleeping one uses the dock if there is one.
-fn polling_rates(state: &AppState) -> Vec<(u16, &'static str)> {
-    let uses_dock = match state.naga.presence {
-        NagaPresence::Online { link } => link == MouseLink::Dock,
-        NagaPresence::Asleep | NagaPresence::Absent => state.dock.is_some(),
+/// Those that the mouse takes over its present connection.
+fn polling_rates(state: &AppState) -> &'static [u16] {
+    state.naga.presence.polling_rates(state.dock.is_some())
+}
+
+/// For a rate that was set over another connection. No save can store it over this one.
+fn waiting_rate_note(state: &AppState) -> Option<String> {
+    let mut waiting = state.naga.waiting.iter();
+    let hertz = waiting.find_map(|waiting| match waiting.setting {
+        StoredSetting::PollingRate { hertz } => Some(hertz),
+        _ => None,
+    })?;
+    if polling_rates(state).contains(&hertz) {
+        return None;
+    }
+    let place = match MouseLink::Dongle.polling_rates().contains(&hertz) {
+        true => "dongle or dock",
+        false => "the dock",
     };
-    let is_offered = |(hertz, _): &(u16, _)| uses_dock || *hertz <= HIGHEST_RATE_WITHOUT_DOCK;
-    POLLING_RATES.into_iter().filter(is_offered).collect()
+    Some(format!("{hertz} Hz waits for {place}"))
 }
 
 /// The stages without the one at `index`. The start stays at the same one, if that is still there.
@@ -125,8 +129,9 @@ impl Performance {
             field
         });
 
-        let mut slider = |lowest: f32, highest: f32, to_setting: fn(f32) -> StoredSetting| {
-            let slider = context.new(|_| SliderState::new().min(lowest).max(highest).step(1.));
+        let mut slider = |range: RangeInclusive<f32>, to_setting: fn(f32) -> StoredSetting| {
+            let slider = SliderState::new().min(*range.start()).max(*range.end());
+            let slider = context.new(|_| slider.step(1.));
             context
                 .subscribe(&slider, move |performance: &mut Self, _, event, context| {
                     if let SliderEvent::Change(value) = event {
@@ -136,10 +141,14 @@ impl Performance {
                 .detach();
             slider
         };
-        let sleep_minutes = slider(1., 15., |minutes| StoredSetting::SleepAfter {
+        let [shortest, longest] =
+            [SLEEP_SECONDS.start(), SLEEP_SECONDS.end()].map(|seconds| f32::from(seconds / 60));
+        let sleep_minutes = slider(shortest..=longest, |minutes| StoredSetting::SleepAfter {
             seconds: minutes as u16 * 60,
         });
-        let low_battery = slider(5., 25., |percent| StoredSetting::LowBattery {
+        let [lowest, highest] = [LOW_BATTERY_PERCENT.start(), LOW_BATTERY_PERCENT.end()]
+            .map(|percent| f32::from(*percent));
+        let low_battery = slider(lowest..=highest, |percent| StoredSetting::LowBattery {
             percent: percent as u8,
         });
 
@@ -301,7 +310,7 @@ impl Performance {
             .flex_wrap()
             .gap(scaled(7.))
             .children(pills)
-            .when(stages.len() < MOST_STAGES, |stages| stages.child(add))
+            .when(stages.len() < MAX_DPI_STAGES, |stages| stages.child(add))
     }
 
     /// `is_shown` tells which of the waiting settings the control stands for.
@@ -350,18 +359,28 @@ impl Performance {
             })
         });
         let polling_rate = shown.polling_rate.map(|hertz| {
+            let rates = polling_rates(state).iter();
             let control = SegmentedControl::new(
                 "polling-rate",
-                polling_rates(state),
+                rates.map(|hertz| (*hertz, hertz.to_string())),
                 hertz,
                 context.listener(|performance, hertz: &u16, _, context| {
                     let hertz = *hertz;
                     performance.store_setting(StoredSetting::PollingRate { hertz }, context);
                 }),
             );
-            self.labeled(state, "Polling rate, Hz", control, |setting| {
-                matches!(setting, StoredSetting::PollingRate { .. })
-            })
+            let label = "Polling rate, Hz";
+            match waiting_rate_note(state) {
+                Some(note) => column()
+                    .gap(scaled(6.))
+                    .child(field_label(label))
+                    .when(!polling_rates(state).is_empty(), |rate| rate.child(control))
+                    .child(amber_note(note))
+                    .into_any_element(),
+                None => self.labeled(state, label, control, |setting| {
+                    matches!(setting, StoredSetting::PollingRate { .. })
+                }),
+            }
         });
 
         let mode = shown.scroll_mode.map(|mode| {
@@ -428,7 +447,11 @@ fn failure_note(state: &AppState, is_shown: fn(&StoredSetting) -> bool) -> Optio
         StoreFailure::NotOnline => "Not in the mouse yet: it was not in reach",
         StoreFailure::Refused => "The mouse does not take this value",
     };
-    Some(div().text_color(palette::amber()).child(reason))
+    Some(amber_note(reason))
+}
+
+fn amber_note(text: impl Into<SharedString>) -> Div {
+    div().text_color(palette::amber()).child(text.into())
 }
 
 impl PageView for Performance {
@@ -456,6 +479,7 @@ impl Render for Performance {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tartarust_ipc::WaitingSetting;
 
     #[test]
     fn typed_dpi_values_are_rounded_and_limited() {
@@ -465,19 +489,23 @@ mod tests {
     }
 
     #[test]
-    fn only_the_dock_offers_more_than_1000_hertz() {
-        let highest = |presence, has_dock: bool| {
+    fn a_rate_that_the_connection_does_not_take_says_what_it_waits_for() {
+        let note = |link, hertz| {
             let mut state = AppState::sample();
-            state.naga.presence = presence;
-            state.dock = state.dock.filter(|_| has_dock);
-            polling_rates(&state).last().unwrap().0
+            state.naga.presence = NagaPresence::Online { link };
+            state.naga.waiting = vec![WaitingSetting {
+                setting: StoredSetting::PollingRate { hertz },
+                failure: None,
+            }];
+            waiting_rate_note(&state)
         };
-        let online = |link| NagaPresence::Online { link };
-        assert_eq!(highest(online(MouseLink::Dock), true), 8000);
-        assert_eq!(highest(online(MouseLink::Cable), true), 1000);
-        assert_eq!(highest(online(MouseLink::Dongle), false), 1000);
-        assert_eq!(highest(NagaPresence::Asleep, true), 8000);
-        assert_eq!(highest(NagaPresence::Asleep, false), 1000);
+        assert_eq!(note(MouseLink::Dock, 4000), None);
+        assert_eq!(note(MouseLink::Dongle, 500), None);
+        let for_dock = Some("4000 Hz waits for the dock".to_owned());
+        assert_eq!(note(MouseLink::Dongle, 4000), for_dock);
+        assert_eq!(note(MouseLink::Cable, 4000), for_dock);
+        let for_any = Some("500 Hz waits for dongle or dock".to_owned());
+        assert_eq!(note(MouseLink::Cable, 500), for_any);
     }
 
     #[test]

@@ -12,9 +12,11 @@ use std::time::{Duration, Instant};
 use tartarust_daemon::engine::Engine;
 use tartarust_daemon::input::{self, DeviceNode};
 use tartarust_daemon::ipc_server::EngineMessage;
-use tartarust_daemon::mouse_link::{LinkParts, MouseLinkThread};
+use tartarust_daemon::mouse_link::{LinkEvent, LinkParts, MouseLinkThread};
 use tartarust_daemon::state::ConfigFile;
-use tartarust_hid::fake::{Condition, FakeKeypad, FakeMouseLink, SCROLL_MODE, SLEEP_AFTER};
+use tartarust_hid::fake::{
+    Condition, FakeKeypad, FakeMouseLink, POLLING_RATE, SCROLL_MODE, SLEEP_AFTER,
+};
 use tartarust_hid::{MouseControl, Transport};
 use tartarust_ipc::client::Client;
 use tartarust_ipc::config::Config;
@@ -541,6 +543,55 @@ fn a_bound_button_works_from_the_moment_it_is_written() {
         fake.wake();
         notices.write_all(&[5, 9, 3, 1]).unwrap();
     }
+}
+
+#[test]
+fn a_save_over_the_cable_leaves_a_fast_polling_rate_for_the_dock() {
+    let daemon = start("two-links");
+    let socket = &daemon.socket;
+    let is_online = |link| state(socket).naga.presence == NagaPresence::Online { link };
+    let plug = |link, fake: &FakeMouseLink| {
+        let (notices, reader) = UnixStream::pair().unwrap();
+        let parts = LinkParts {
+            control: MouseControl::over(Transport::over(fake.clone())),
+            notices: reader,
+            find_keys: Box::new(|| anyhow::bail!("there is no keyboard")),
+            grab: input::grab,
+        };
+        let thread = MouseLinkThread::spawn(link, parts, daemon.engine_sender.clone());
+        wait_until("the mouse", || is_online(link));
+        (thread, notices)
+    };
+    let send = |request: &Request| ask(socket, request).map(drop);
+
+    let on_dock = FakeMouseLink::new();
+    let (_dock, mut notices) = plug(MouseLink::Dock, &on_dock);
+    let rate = StoredSetting::PollingRate { hertz: 4000 };
+    let sleep = StoredSetting::SleepAfter { seconds: 600 };
+    send(&Request::SetStored(rate.clone())).unwrap();
+    send(&Request::SetStored(sleep)).unwrap();
+
+    on_dock.fall_asleep();
+    notices.write_all(&[5, 9, 2, 1]).unwrap();
+    let on_cable = FakeMouseLink::on_cable();
+    let cable = plug(MouseLink::Cable, &on_cable);
+    send(&Request::Save).unwrap();
+    assert_eq!(on_cable.changed_stored(), [SLEEP_AFTER]);
+    let waiting = state(socket).naga.waiting;
+    assert_eq!(waiting.len(), 1);
+    assert_eq!((&waiting[0].setting, waiting[0].failure), (&rate, None));
+
+    drop(cable);
+    // The thread does not say that it has ended, the supervisor does.
+    let gone = EngineMessage::MouseLink(MouseLink::Cable, LinkEvent::Detached);
+    daemon.engine_sender.send(gone).unwrap();
+    on_dock.wake();
+    notices.write_all(&[5, 9, 3, 1]).unwrap();
+    wait_until("the dock again", || is_online(MouseLink::Dock));
+    assert!(on_dock.has_stored_settings(), "that is no save");
+    send(&Request::Save).unwrap();
+    assert_eq!(on_dock.changed_stored(), [POLLING_RATE]);
+    assert!(state(socket).unsaved.is_empty());
 }
 
 /// Save writes the config file even then.

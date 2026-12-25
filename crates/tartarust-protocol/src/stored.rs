@@ -6,15 +6,19 @@
 //! The bytes are those that Synapse writes, except the polling rate and the time until sleep, which are
 //! from OpenRazer.
 
+use std::ops::RangeInclusive;
+
 use serde::{Deserialize, Serialize};
 
 use crate::mouse_link::{Address, READ, Store, command};
 use crate::report::RazerReport;
 
 pub const MAX_DPI_STAGES: usize = 5;
-const DPI_RANGE: std::ops::RangeInclusive<u16> = 100..=50_000;
-const SLEEP_SECONDS: std::ops::RangeInclusive<u16> = 60..=900;
-const LOW_BATTERY_PERCENT: std::ops::RangeInclusive<u8> = 5..=25;
+pub const DPI_RANGE: RangeInclusive<u16> = 100..=50_000;
+pub const SLEEP_SECONDS: RangeInclusive<u16> = 60..=900;
+pub const LOW_BATTERY_PERCENT: RangeInclusive<u8> = 5..=25;
+/// In hertz. How many of them the mouse takes depends on its connection.
+pub const POLLING_RATES: [u16; 7] = [125, 250, 500, 1000, 2000, 4000, 8000];
 /// The mouse divides this by the number that it is given.
 const HIGHEST_POLLING_RATE: u16 = 8000;
 
@@ -186,9 +190,7 @@ impl StoredSetting {
                     && (1..=stages.len()).contains(&usize::from(*active))
                     && stages.iter().all(|dpi| DPI_RANGE.contains(dpi))
             }
-            StoredSetting::PollingRate { hertz } => {
-                [125, 250, 500, 1000, 2000, 4000, 8000].contains(hertz)
-            }
+            StoredSetting::PollingRate { hertz } => POLLING_RATES.contains(hertz),
             StoredSetting::ScrollMode { .. }
             | StoredSetting::ScrollAcceleration { .. }
             | StoredSetting::SmartReel { .. } => true,

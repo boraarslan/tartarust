@@ -693,7 +693,17 @@ fn profile_command(operation: ProfileOperation) -> Result<()> {
             change: ProfileChange::LinkApp { name, app: class },
         }),
         ProfileOperation::Export { name, output } => export_profile(&name, output),
-        ProfileOperation::Save => Daemon::connect()?.request(&Request::Save).map(drop),
+        ProfileOperation::Save => {
+            let mut daemon = Daemon::connect()?;
+            daemon.request(&Request::Save)?;
+            // Everything else that waits is an error of the save.
+            if !daemon.state()?.naga.waiting.is_empty() {
+                println!(
+                    "The mouse does not take the polling rate over this connection. It waits."
+                );
+            }
+            Ok(())
+        }
         ProfileOperation::Import {
             file,
             rename,

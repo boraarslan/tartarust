@@ -122,9 +122,9 @@ pub fn spawn_engine(
                                 )
                             });
                         }
-                        let waiting = engine.waiting_settings();
-                        if outcome.is_ok() && !waiting.is_empty() {
-                            outputs.store_in_mouse(&mut engine, waiting, reply_sender);
+                        let settings = engine.settings_to_store();
+                        if outcome.is_ok() && !settings.is_empty() {
+                            outputs.store_in_mouse(&mut engine, settings, reply_sender);
                         } else {
                             outputs.publish(&engine);
                             let _ = reply_sender.send(outcome);

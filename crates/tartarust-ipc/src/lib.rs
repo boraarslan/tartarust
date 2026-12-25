@@ -37,7 +37,10 @@ pub use tartarust_protocol::control::{
 };
 pub use tartarust_protocol::dock::{MouseProduct, PairedMouse};
 pub use tartarust_protocol::naga::SidePlate;
-pub use tartarust_protocol::stored::{ScrollMode, StoredSetting};
+pub use tartarust_protocol::stored::{
+    DPI_RANGE, LOW_BATTERY_PERCENT, MAX_DPI_STAGES, POLLING_RATES, SLEEP_SECONDS, ScrollMode,
+    StoredSetting,
+};
 
 /// The version and the commit it was built from.
 pub const BUILD_VERSION: &str = env!("TARTARUST_BUILD_VERSION");
@@ -234,6 +237,19 @@ pub enum NagaPresence {
     },
 }
 
+impl NagaPresence {
+    /// Those that the mouse takes now. One that is not online uses the dock next if there is one.
+    pub fn polling_rates(self, has_dock: bool) -> &'static [u16] {
+        match self {
+            NagaPresence::Online { link } => link.polling_rates(),
+            NagaPresence::Asleep | NagaPresence::Absent if has_dock => {
+                MouseLink::Dock.polling_rates()
+            }
+            NagaPresence::Asleep | NagaPresence::Absent => MouseLink::Dongle.polling_rates(),
+        }
+    }
+}
+
 /// Through what the computer reaches the mouse. The first one is used if there are several.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -241,6 +257,18 @@ pub enum MouseLink {
     Cable,
     Dongle,
     Dock,
+}
+
+impl MouseLink {
+    pub fn polling_rates(self) -> &'static [u16] {
+        match self {
+            // The mouse refuses to tell it there, so nobody could check what it has.
+            MouseLink::Cable => &[],
+            // Up to 1000 Hz. The dock has a transceiver for the higher ones.
+            MouseLink::Dongle => &POLLING_RATES[..4],
+            MouseLink::Dock => &POLLING_RATES,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -375,6 +403,18 @@ pub struct KeyDelays {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_the_dock_takes_more_than_1000_hertz() {
+        let highest =
+            |presence: NagaPresence, has_dock| presence.polling_rates(has_dock).last().copied();
+        let online = |link| NagaPresence::Online { link };
+        assert_eq!(highest(online(MouseLink::Dock), true), Some(8000));
+        assert_eq!(highest(online(MouseLink::Dongle), true), Some(1000));
+        assert_eq!(highest(online(MouseLink::Cable), true), None);
+        assert_eq!(highest(NagaPresence::Asleep, true), Some(8000));
+        assert_eq!(highest(NagaPresence::Asleep, false), Some(1000));
+    }
+
     use super::*;
     use crate::config::{InputMode, NagaConfig, TartarusConfig};
     use crate::model::NagaProfile;

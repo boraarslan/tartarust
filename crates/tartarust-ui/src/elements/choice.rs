@@ -1,7 +1,9 @@
 use std::rc::Rc;
 
 use gpui::prelude::*;
-use gpui::{App, ClickEvent, Div, FontWeight, Stateful, Window, div, transparent_black};
+use gpui::{
+    App, ClickEvent, Div, FontWeight, SharedString, Stateful, Window, div, transparent_black,
+};
 
 use super::{InstrumentStyle, column};
 use crate::theme::{CONTROL_RADIUS, palette, scaled};
@@ -121,7 +123,7 @@ impl<Value: Copy + PartialEq + 'static> RenderOnce for ChoiceGrid<Value> {
 #[derive(IntoElement)]
 pub struct SegmentedControl<Value: Copy + PartialEq + 'static> {
     id_prefix: &'static str,
-    choices: Vec<(Value, &'static str)>,
+    choices: Vec<(Value, SharedString)>,
     active: Value,
     on_select: ChoiceHandler<Value>,
 }
@@ -129,13 +131,16 @@ pub struct SegmentedControl<Value: Copy + PartialEq + 'static> {
 impl<Value: Copy + PartialEq + 'static> SegmentedControl<Value> {
     pub fn new(
         id_prefix: &'static str,
-        choices: impl IntoIterator<Item = (Value, &'static str)>,
+        choices: impl IntoIterator<Item = (Value, impl Into<SharedString>)>,
         active: Value,
         on_select: impl Fn(&Value, &mut Window, &mut App) + 'static,
     ) -> Self {
         Self {
             id_prefix,
-            choices: choices.into_iter().collect(),
+            choices: choices
+                .into_iter()
+                .map(|(value, label)| (value, label.into()))
+                .collect(),
             active,
             on_select: Rc::new(on_select),
         }

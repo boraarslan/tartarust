@@ -234,7 +234,8 @@ impl fmt::Display for Refusal {
             Refusal::ControlOfOtherDevice { control } => {
                 write!(formatter, "{control} belongs to another device")
             }
-            Refusal::BadStoredSetting => formatter.write_str("the mouse does not know this value"),
+            Refusal::BadStoredSetting => formatter
+                .write_str("the mouse does not take this value, or not over this connection"),
             Refusal::NoSuchDpiStage => formatter.write_str("the mouse has no such DPI stage"),
             Refusal::MouseNotOnline => {
                 formatter.write_str("the mouse is asleep, switched off or out of reach")

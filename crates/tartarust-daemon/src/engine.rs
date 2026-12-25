@@ -228,7 +228,7 @@ impl Engine {
     /// Nothing is written into the mouse before the user saves.
     pub fn set_stored(&mut self, setting: StoredSetting) -> Result<(), Refusal> {
         self.settings.check()?;
-        if !setting.is_valid() {
+        if !setting.is_valid() || !self.takes_now(&setting) {
             return Err(Refusal::BadStoredSetting);
         }
         self.waiting
@@ -243,9 +243,20 @@ impl Engine {
         Ok(())
     }
 
-    pub fn waiting_settings(&self) -> Vec<StoredSetting> {
-        let waiting = self.waiting.iter();
-        waiting.map(|waiting| waiting.setting.clone()).collect()
+    /// Whether the mouse takes the setting over its present connection.
+    fn takes_now(&self, setting: &StoredSetting) -> bool {
+        let StoredSetting::PollingRate { hertz } = setting else {
+            return true;
+        };
+        let rates = self.naga_presence().polling_rates(self.dock.is_some());
+        rates.contains(hertz)
+    }
+
+    /// Without a polling rate that needs another connection. That one goes on waiting.
+    pub fn settings_to_store(&self) -> Vec<StoredSetting> {
+        let waiting = self.waiting.iter().map(|waiting| &waiting.setting);
+        let settings = waiting.filter(|setting| self.takes_now(setting));
+        settings.cloned().collect()
     }
 
     /// What was written waits no longer, unless the user has changed it again in the meantime.
@@ -269,15 +280,18 @@ impl Engine {
         outcome
     }
 
-    fn naga_state(&self) -> NagaState {
-        let presence = match (self.online_link(), self.mice.is_empty()) {
+    fn naga_presence(&self) -> NagaPresence {
+        match (self.online_link(), self.mice.is_empty()) {
             (Some(link), _) => NagaPresence::Online { link },
             (None, false) => NagaPresence::Asleep,
             (None, true) => NagaPresence::Absent,
-        };
+        }
+    }
+
+    fn naga_state(&self) -> NagaState {
         NagaState {
             active_profile: self.naga_profile.name.clone(),
-            presence,
+            presence: self.naga_presence(),
             mouse: self.last_mouse.clone(),
             waiting: self.waiting.clone(),
         }
@@ -988,7 +1002,7 @@ mod tests {
         assert_eq!(unsaved(&engine), []);
         engine.set_stored(sleep(600)).unwrap();
         engine.set_stored(sleep(900)).unwrap();
-        assert_eq!(engine.waiting_settings(), [sleep(900)]);
+        assert_eq!(engine.settings_to_store(), [sleep(900)]);
         assert_eq!(unsaved(&engine), [UnsavedPart::MouseSettings]);
         engine.set_stored(sleep(300)).unwrap();
         assert_eq!(unsaved(&engine), [], "the mouse has this value already");
@@ -1015,6 +1029,35 @@ mod tests {
                 waiting(sleep(900), None)
             ]
         );
+    }
+
+    #[test]
+    fn a_polling_rate_waits_for_a_connection_that_takes_it() {
+        let mut engine = single_profile_engine();
+        let rate = |hertz| StoredSetting::PollingRate { hertz };
+        let online = |is_online| {
+            let state = MouseState::default();
+            LinkEvent::Mouse(Some(MouseReport { is_online, state }))
+        };
+        engine.on_mouse_link(MouseLink::Dongle, online(true));
+        assert_eq!(
+            engine.set_stored(rate(2000)),
+            Err(Refusal::BadStoredSetting)
+        );
+        engine.set_stored(rate(500)).unwrap();
+        engine.on_mouse_link(MouseLink::Dongle, LinkEvent::Detached);
+
+        engine.on_mouse_link(MouseLink::Dock, LinkEvent::Dock(DockState::default()));
+        engine.on_mouse_link(MouseLink::Dock, online(false));
+        engine.set_stored(rate(4000)).unwrap();
+        assert_eq!(engine.settings_to_store(), [rate(4000)]);
+
+        engine.on_mouse_link(MouseLink::Cable, online(true));
+        assert_eq!(engine.set_stored(rate(125)), Err(Refusal::BadStoredSetting));
+        assert_eq!(engine.settings_to_store(), []);
+        assert_eq!(unsaved(&engine), [UnsavedPart::MouseSettings]);
+        engine.on_mouse_link(MouseLink::Cable, LinkEvent::Detached);
+        assert_eq!(engine.settings_to_store(), [rate(4000)]);
     }
 
     /// A move from one link to another while a button is held.
