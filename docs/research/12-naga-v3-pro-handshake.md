@@ -326,6 +326,25 @@ Calibration page of Synapse. The first argument is the store, the second the sen
 
 Also seen: the switch from driver mode to normal mode sets the live brightness to the stored one.
 
+## Polling rate, measured
+
+Measured on 2026-12-25 through the dock at 6400 DPI, while the mouse was moved in quick circles for 12 to 18
+seconds. Synapse set the rate with `00/40 [01 08]` and `00/40 [01 01]`, and the store `00` read the same.
+
+| Rate | Read by | Reports per second | Time between two reports |
+|---|---|---|---|
+| 1000 Hz | the VM | 999 | 1000 µs for 99.9 % |
+| 8000 Hz | the VM | 5798 | 125 µs for 62 %, 250 µs for 37 % |
+| 8000 Hz | Linux, from hidraw | 7433 | 125 µs for 92 %, 250 µs for 8 % |
+
+- USB passthrough cannot keep up with 8000 Hz. Measure that on the host.
+- The dock runs at 480 Mbit/s and may be asked every 125 µs. Whether the last 8 % are lost on the radio or on
+  the way to the computer is not known.
+- The higher rate is real. At most 0.05 % of the reports had no movement. If the mouse measured once per
+  millisecond and split that, the eight reports of a block would follow from their total. 1.0 counts per report
+  are left over, against 0.43 for a simulated mouse that does so, and 0.45 and 0.52 for one that measures 2000
+  or 4000 times a second.
+
 ## Not known yet
 
 The driver assumes what stands in the second column.
