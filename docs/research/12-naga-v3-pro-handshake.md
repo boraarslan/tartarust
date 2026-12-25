@@ -303,6 +303,29 @@ No device was attached. Together with the captures from above:
   of the mouse and the dock do not use it. The dock passes the question on to the mouse, which was asleep.
 - It keeps the mouse in driver mode, so what the buttons do by themselves cannot be seen there.
 
+## Lift-off distance ("Smart Tracking")
+
+Recorded on 2026-12-25 through the dock in `06-dock-lift-off.pcap`, with one change at a time on the
+Calibration page of Synapse. The first argument is the store, the second the sensor, which is always `04`.
+
+| Change in Synapse | Commands |
+|---|---|
+| distance low, medium, high | `0b/03 [00 04 01]`, then `0b/0b [00 04 01 <00, 01, 02>]` |
+| Asymmetric Cut-off on, or one of its distances | `0b/03 [00 04 01]`, `0b/0b [00 04 04 00]`, then `0b/05 [00 04 <lift-off> <landing> 00 00 00 00 00 00]` |
+| Asymmetric Cut-off off | `0b/03 [00 04 01]`, `0b/0b [00 04 01 01]` |
+
+- `0b/03` turns the feature on, `0b/0b` sets mode and height, `0b/05` the two distances. Each distance is the
+  number on the page less one: 13 and 12 are sent as `0c 0b`. The highest lift-off is 26, the lowest 2.
+- They are read with `0b/83`, `0b/8b` and `0b/85` and the arguments `[<store> 04]`.
+- Synapse only writes the store `00`, but the store `01` reads the same afterwards. So there seems to be a
+  single value, as for the scroll mode. Whether it outlives a sleep or a switch off was not tested.
+- Before the test, the feature was off (`0b/83` = `00`) with height `01` and the distances `0c 0b`. Synapse has no
+  switch for that. `0b/03 [00 04 00]` turns it off, but also sets the height to `02`.
+- The mouse sends no report of its own about it. Opening the page sends nothing either.
+- Synapse sent no sensor command when it connected.
+
+Also seen: the switch from driver mode to normal mode sets the live brightness to the stored one.
+
 ## Not known yet
 
 The driver assumes what stands in the second column.
