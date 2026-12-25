@@ -1770,6 +1770,26 @@ mod tests {
     }
 
     #[test]
+    fn what_an_earlier_daemon_had_not_saved_is_still_unsaved() {
+        let saved = Config::default_single();
+        let mut live = saved.clone();
+        live.auto_switch = !saved.auto_switch;
+        let sleep = StoredSetting::SleepAfter { seconds: 600 };
+        let edits = UnsavedEdits {
+            live: live.clone(),
+            waiting: vec![sleep.clone()],
+        };
+        let mut engine = Engine::with_edits(edits, saved.clone());
+        let parts = [UnsavedPart::MouseSettings, UnsavedPart::General];
+        assert_eq!(unsaved(&engine), parts);
+        assert_eq!(*engine.settings.live(), live);
+        assert_eq!(engine.settings_to_store(), [sleep]);
+        engine.discard().unwrap();
+        assert_eq!(*engine.settings.live(), saved);
+        assert_eq!(unsaved(&engine), []);
+    }
+
+    #[test]
     fn each_edit_leaves_its_own_part_unsaved() {
         let edits = [
             (create("other"), UnsavedPart::Keypad),
