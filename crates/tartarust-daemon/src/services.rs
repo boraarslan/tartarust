@@ -98,7 +98,11 @@ pub async fn run(
                 tracing::info!(percent, "the battery of the mouse is low");
                 // On its own, because a desktop that does not answer must not hold up a save.
                 tokio::spawn(async move {
-                    if let Err(error) = battery::notify(percent).await {
+                    let outcome = match zbus::Connection::session().await {
+                        Ok(desktop) => battery::notify(&desktop, percent).await,
+                        Err(error) => Err(error),
+                    };
+                    if let Err(error) = outcome {
                         tracing::warn!(%error, "the desktop did not take the battery notification");
                     }
                 });
