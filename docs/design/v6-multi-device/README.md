@@ -77,9 +77,17 @@ pressure are not in the files, because the app draws them.
 - The low battery level of the mouse goes from 5 to 25 %, which is what it accepts. The levels of the
   desktop notification stand below it.
 - The Naga's Performance page has a container each for DPI, polling rate, wheel, sleep and low
-  battery. Polling rates above 1000 Hz are only offered through the dock.
+  battery. It offers the polling rates that the connection takes: all through the dock, up to 1000 Hz
+  through the dongle, none on the cable.
+- The DPI stage that the mouse starts with has the word START. Under the pointer, another stage shows
+  it, too, and a click moves the start there.
+- A special button without a bind on Base is "Off" if Hypershift has one and the driver cannot do what
+  the button usually does.
+- While the mouse charges on the dock, the Lighting pages of both say so and draw that colour.
 - The side panel has a Device category with the scroll mode and the DPI stages of the Naga.
-- The Lighting pages play the effect on the drawing. Breathing, Spectrum and Wave have a speed.
+- The Lighting pages play the effect on the drawing while the window is active. Breathing, Spectrum and
+  Wave have a speed.
+- An import lists the programs that keys of the file start, and needs a second click then.
 
 ## Only simulated in the demo
 

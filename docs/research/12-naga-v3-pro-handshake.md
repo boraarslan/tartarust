@@ -286,6 +286,19 @@ Checked on 2026-12-23 through the dock with `~/.cache/tartarust/naga-buttons.py`
 - A real change of a button, the DPI or the polling rate leaves the live light alone.
 - A sleeping mouse answers a command only after about 0.5 s, so the driver usually sees no answer at all.
 
+## Not known yet
+
+The driver assumes what stands in the second column.
+
+| Question | Assumed |
+|---|---|
+| Does `04/06` with store `00` change the stored stages, as `02/30` changes the stored scroll mode? | Yes, so a pick of a stage only writes `04/05` |
+| From which stage do the mouse's own DPI buttons count after a `04/05`? | Nothing. The driver follows the DPI that the mouse tells |
+| Does a press of them change the stored start stage? | Nothing. The driver reads the table again |
+| Does the DPI report of a wake always come before the driver has asked everything? | Yes. A later one counts as a press |
+| Does the mouse show a colour while it charges on its cable with a battery that is not full? | No |
+| Does the scroll mode button always go up and back down? | Yes, from four presses |
+
 ## Speed of the effects
 
 - Argument 4 of `0f/02` is the speed of the wave: `28` is normal, lower is faster (OpenRazer).
