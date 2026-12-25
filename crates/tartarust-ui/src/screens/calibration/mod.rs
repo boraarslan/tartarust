@@ -17,6 +17,7 @@ use tartarust_ipc::{ControlId, Edit, GridKey, KeyActuation, KeypadPresence, Rema
 use self::key_edit::{DEEPEST_FIRST_STEP, KeyEdit};
 use self::pressure::PressureAnimation;
 use self::threshold::{Threshold, ThresholdControls};
+use super::PageView;
 use crate::drawing::{
     DevicePicture, Drawing, INK, Level, Overlay, PartId, PartPointer, PointerHandler, PointerPhase,
 };
@@ -24,7 +25,7 @@ use crate::elements::{
     Notice, PopupLayer, ViewCallback, bench, dismiss_layer, floating, page, redraw_next_frame,
     stage,
 };
-use crate::key_picker::{KeyPicker, KeyPickerEvent};
+use crate::key_picker::{KeyPicked, KeyPicker};
 use crate::model::{AppState, Legend, LegendTone, Link, control_name};
 use crate::store;
 use crate::theme::palette;
@@ -36,7 +37,7 @@ pub struct Calibration {
     animation: PressureAnimation,
     controls: ThresholdControls,
     /// The field that is being typed in. Rewriting its text would move the caret.
-    typing_in: Option<Threshold>,
+    typing: Option<Typing>,
     /// The panel shows the first one and changes all of them.
     selected: Vec<GridKey>,
     picker: Entity<KeyPicker>,
@@ -52,6 +53,13 @@ fn grid_key(part: PartId) -> Option<GridKey> {
     }
 }
 
+/// A depth that is typed applies at once.
+struct Typing {
+    threshold: Threshold,
+    /// For Escape.
+    before: BTreeMap<GridKey, KeyActuation>,
+}
+
 impl Calibration {
     pub fn new(store: Entity<AppState>, window: &mut Window, context: &mut Context<Self>) -> Self {
         context
@@ -63,12 +71,9 @@ impl Calibration {
 
         let picker = context.new(|context| KeyPicker::new(window, context));
         context
-            .subscribe(&picker, |calibration, _, event, context| {
+            .subscribe(&picker, |calibration, _, KeyPicked(key), context| {
                 calibration.is_picker_open = false;
-                if let KeyPickerEvent::Picked { key } = event {
-                    calibration.change(|edit| edit.second_key = *key, context);
-                }
-                context.notify();
+                calibration.change(|edit| edit.second_key = *key, context);
             })
             .detach();
 
@@ -90,7 +95,7 @@ impl Calibration {
             pressures: Vec::new(),
             animation: PressureAnimation::default(),
             controls: ThresholdControls::new(window, context),
-            typing_in: None,
+            typing: None,
             selected,
             picker,
             is_picker_open: false,
@@ -209,7 +214,14 @@ impl Calibration {
         if let (Some(pressure), Some(edit)) = (entered, shown)
             && edit.threshold(threshold) != pressure
         {
-            self.typing_in = Some(threshold);
+            if self.typing.as_ref().map(|typing| typing.threshold) != Some(threshold) {
+                let keys = self.selected.iter();
+                let before = keys.map(|key| (*key, self.edit_of(*key, context).settings()));
+                self.typing = Some(Typing {
+                    threshold,
+                    before: before.collect(),
+                });
+            }
             self.set_threshold(threshold, pressure, context);
         }
     }
@@ -220,7 +232,7 @@ impl Calibration {
         window: &mut Window,
         context: &mut Context<Self>,
     ) {
-        self.typing_in = None;
+        self.typing = None;
         let control = self.controls.get(threshold);
         let entered = travel::parse_clamped(&control.field.read(context).value(), &control.range);
         let shown = self.shown_edit(context);
@@ -239,7 +251,8 @@ impl Calibration {
         for threshold in Threshold::ALL {
             let range = (threshold == Threshold::Actuation && edit.second_step)
                 .then_some(1..=DEEPEST_FIRST_STEP);
-            let keep_field = self.typing_in == Some(threshold);
+            let typed = self.typing.as_ref().map(|typing| typing.threshold);
+            let keep_field = typed == Some(threshold);
             let pressure = edit.threshold(threshold);
             self.controls
                 .show(threshold, pressure, range, keep_field, window, app_context);
@@ -254,8 +267,9 @@ impl Calibration {
     fn toggle_picker(&mut self, window: &mut Window, context: &mut Context<Self>) {
         self.is_picker_open = !self.is_picker_open;
         if self.is_picker_open {
-            self.picker
-                .update(context, |picker, context| picker.reset(window, context));
+            self.picker.update(context, |picker, context| {
+                picker.open(None, window, context)
+            });
         }
         context.notify();
     }
@@ -354,6 +368,17 @@ impl Calibration {
                 self.pointer_handler(context),
             );
         stage().child(picture.upright(555.))
+    }
+}
+
+impl PageView for Calibration {
+    fn dismiss(&mut self, window: &mut Window, context: &mut Context<Self>) {
+        self.is_picker_open = false;
+        if let Some(typing) = self.typing.take() {
+            self.send(typing.before, context);
+        }
+        self.show_thresholds(window, context);
+        context.notify();
     }
 }
 

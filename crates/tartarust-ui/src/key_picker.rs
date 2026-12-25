@@ -1,29 +1,32 @@
 use gpui::prelude::*;
 use gpui::{
-    App, ClickEvent, Context, Deferred, Div, ElementId, Entity, EventEmitter, FontWeight,
-    KeyDownEvent, SharedString, Stateful, Window, div,
+    Anchor, AnyElement, App, ClickEvent, Context, Deferred, Div, ElementId, Entity, EventEmitter,
+    FontWeight, KeyDownEvent, ScrollHandle, SharedString, Stateful, Window, div,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 
 use tartarust_ipc::OutputKey;
 
-use crate::elements::{InstrumentStyle, PopupLayer, ViewCallback, caption, column, floating, row};
-use crate::model::{SearchEntry, key_label, search_index};
+use crate::elements::{
+    InstrumentStyle, ViewCallback, caption, popup, popup_height, popup_panel, row,
+};
+use crate::model::{KeyCategory, SearchEntry, key_label, search_index};
 use crate::theme::{palette, scaled};
 
-pub enum KeyPickerEvent {
-    Picked { key: OutputKey },
-    Dismissed,
-}
+pub struct KeyPicked(pub OutputKey);
 
 pub struct KeyPicker {
     search: Entity<InputState>,
+    /// `None` offers all of them.
+    category: Option<KeyCategory>,
     matches: Vec<&'static SearchEntry>,
-    /// Index into `matches`.
-    highlighted: usize,
+    /// Index into `matches`. Nothing is marked before the user types or moves, so that Enter picks
+    /// nothing that they have not looked at.
+    highlighted: Option<usize>,
+    list_scroll: ScrollHandle,
 }
 
-impl EventEmitter<KeyPickerEvent> for KeyPicker {}
+impl EventEmitter<KeyPicked> for KeyPicker {}
 
 impl KeyPicker {
     pub fn new(window: &mut Window, context: &mut Context<Self>) -> Self {
@@ -45,13 +48,21 @@ impl KeyPicker {
 
         Self {
             search,
-            matches: search_index().iter().collect(),
-            highlighted: 0,
+            category: None,
+            matches: Vec::new(),
+            highlighted: None,
+            list_scroll: ScrollHandle::new(),
         }
     }
 
-    /// Call when showing the picker.
-    pub fn reset(&mut self, window: &mut Window, context: &mut Context<Self>) {
+    /// Call when showing the picker. A `category` leaves out all others.
+    pub fn open(
+        &mut self,
+        category: Option<KeyCategory>,
+        window: &mut Window,
+        context: &mut Context<Self>,
+    ) {
+        self.category = category;
         self.search.update(context, |search, context| {
             search.set_value("", window, context);
             search.focus(window, context);
@@ -61,24 +72,30 @@ impl KeyPicker {
     }
 
     fn filter(&mut self, query: &str) {
+        let is_offered = |category| self.category.is_none_or(|only| only == category);
         self.matches = search_index()
             .iter()
-            .filter(|entry| entry.matches(query))
+            .filter(|entry| is_offered(entry.category) && entry.matches(query))
             .collect();
-        self.highlighted = 0;
+        self.highlighted = (!query.is_empty() && !self.matches.is_empty()).then_some(0);
+        self.list_scroll.scroll_to_item(0);
     }
 
     fn pick_highlighted(&self, context: &mut Context<Self>) {
-        if let Some(entry) = self.matches.get(self.highlighted) {
-            context.emit(KeyPickerEvent::Picked {
-                key: entry.key_entry.key,
-            });
+        if let Some(entry) = self.highlighted.and_then(|index| self.matches.get(index)) {
+            context.emit(KeyPicked(entry.key_entry.key));
         }
     }
 
-    fn highlight(&mut self, index: usize, context: &mut Context<Self>) {
-        let last_index = self.matches.len().saturating_sub(1);
-        self.highlighted = index.min(last_index);
+    /// Marks the row and scrolls to it.
+    fn move_to(&mut self, index: usize, context: &mut Context<Self>) {
+        let Some(last_index) = self.matches.len().checked_sub(1) else {
+            return;
+        };
+        let index = index.min(last_index);
+        self.highlighted = Some(index);
+        self.list_scroll
+            .scroll_to_item(position_in_list(&self.matches, index));
         context.notify();
     }
 
@@ -89,9 +106,11 @@ impl KeyPicker {
         context: &mut Context<Self>,
     ) {
         match event.keystroke.key.as_str() {
-            "escape" => context.emit(KeyPickerEvent::Dismissed),
-            "down" => self.highlight(self.highlighted + 1, context),
-            "up" => self.highlight(self.highlighted.saturating_sub(1), context),
+            "down" => self.move_to(self.highlighted.map_or(0, |index| index + 1), context),
+            "up" => self.move_to(
+                self.highlighted.map_or(0, |index| index.saturating_sub(1)),
+                context,
+            ),
             _ => {}
         }
     }
@@ -102,7 +121,7 @@ impl KeyPicker {
         entry: &'static SearchEntry,
         context: &Context<Self>,
     ) -> Stateful<Div> {
-        let highlighted = index == self.highlighted;
+        let highlighted = self.highlighted == Some(index);
         row()
             .id(("key-picker-entry", index))
             .justify_between()
@@ -119,14 +138,13 @@ impl KeyPicker {
             .hover(|style| style.bg(palette::panel_2()).text_color(palette::ink()))
             .cursor_pointer()
             .on_hover(context.listener(move |picker, hovered: &bool, _, context| {
-                if *hovered && picker.highlighted != index {
-                    picker.highlight(index, context);
+                if *hovered && picker.highlighted != Some(index) {
+                    picker.highlighted = Some(index);
+                    context.notify();
                 }
             }))
             .on_click(context.callback(move |_, _, context| {
-                context.emit(KeyPickerEvent::Picked {
-                    key: entry.key_entry.key,
-                });
+                context.emit(KeyPicked(entry.key_entry.key));
             }))
             .child(entry.key_entry.label)
             .child(
@@ -138,49 +156,47 @@ impl KeyPicker {
             )
     }
 
-    fn category_groups(&self, context: &Context<Self>) -> Vec<Div> {
-        let mut index = 0;
-        self.matches
-            .chunk_by(|previous, entry| previous.category == entry.category)
-            .map(|group| {
-                let entries = group.iter().map(|&entry| {
-                    let entry_row = self.entry_row(index, entry, context);
-                    index += 1;
-                    entry_row
-                });
-                div()
-                    .pt(scaled(2.))
-                    .child(
-                        caption(group[0].category.label())
-                            .px(scaled(9.))
-                            .pt(scaled(7.))
-                            .pb(scaled(5.))
-                            .bg(palette::panel_1())
-                            .text_scaled(9.5),
-                    )
-                    .children(entries)
-            })
-            .collect()
+    /// The entries, with a caption before each category.
+    fn list(&self, context: &Context<Self>) -> Vec<AnyElement> {
+        let mut elements = Vec::new();
+        let mut category = None;
+        for (index, entry) in self.matches.iter().enumerate() {
+            if category != Some(entry.category) {
+                category = Some(entry.category);
+                let caption = caption(entry.category.label())
+                    .px(scaled(9.))
+                    .pt(scaled(9.))
+                    .pb(scaled(5.))
+                    .text_scaled(9.5);
+                elements.push(caption.into_any_element());
+            }
+            elements.push(self.entry_row(index, entry, context).into_any_element());
+        }
+        elements
     }
 }
 
+/// Among the elements of the list, which also has the captions.
+fn position_in_list(matches: &[&SearchEntry], index: usize) -> usize {
+    let categories =
+        matches[..=index].chunk_by(|previous, entry| previous.category == entry.category);
+    index + categories.count()
+}
+
 impl Render for KeyPicker {
-    fn render(&mut self, _window: &mut Window, context: &mut Context<Self>) -> impl IntoElement {
-        let list = if self.matches.is_empty() {
+    fn render(&mut self, window: &mut Window, context: &mut Context<Self>) -> impl IntoElement {
+        let nothing = self.matches.is_empty().then(|| {
             div()
                 .padded(12., 22.)
                 .text_center()
                 .text_scaled(12.)
                 .text_color(palette::mute())
                 .child("No keys match")
-        } else {
-            div().children(self.category_groups(context))
-        };
+        });
 
-        column()
+        popup_panel()
             .w(scaled(280.))
-            .max_h(scaled(340.))
-            .raised_panel()
+            .max_h(scaled(340.).min(popup_height(window)))
             .overflow_hidden()
             .on_key_down(context.listener(Self::on_key_down))
             .child(
@@ -194,23 +210,18 @@ impl Render for KeyPicker {
                     .id("key-picker-list")
                     .flex_1()
                     .overflow_y_scroll()
+                    .track_scroll(&self.list_scroll)
                     .px(scaled(4.))
                     .pb(scaled(6.))
-                    .child(list),
+                    .children(self.list(context))
+                    .children(nothing),
             )
     }
 }
 
 pub fn anchored_key_picker(picker: &Entity<KeyPicker>, top_offset: f32) -> Deferred {
-    floating(
-        PopupLayer::Menu,
-        div()
-            .absolute()
-            .top(scaled(top_offset))
-            .left_0()
-            .block_mouse_down()
-            .child(picker.clone()),
-    )
+    let place = div().top(scaled(top_offset)).left_0();
+    popup(place, Anchor::TopLeft, picker.clone())
 }
 
 pub fn picker_trigger(
@@ -247,8 +258,30 @@ pub fn picker_trigger(
 pub fn key_trigger(
     element_id: impl Into<ElementId>,
     key: Option<OutputKey>,
+    placeholder: &'static str,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
-    let label = key.map_or_else(|| "Choose a key".to_string(), key_label);
+    let label = key.map_or_else(|| placeholder.to_string(), key_label);
     picker_trigger(element_id, label, on_click)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_marked_row_is_found_below_the_captions() {
+        let matches: Vec<&SearchEntry> = search_index().iter().collect();
+        let first_category = matches[0].category;
+        let is_first = |entry: &&SearchEntry| entry.category == first_category;
+        let count = matches
+            .iter()
+            .copied()
+            .filter(|entry| is_first(entry))
+            .count();
+        assert_eq!(position_in_list(&matches, 0), 1);
+        assert_eq!(position_in_list(&matches, 10), 11);
+        assert_eq!(position_in_list(&matches, count - 1), count);
+        assert_eq!(position_in_list(&matches, count), count + 2);
+    }
 }

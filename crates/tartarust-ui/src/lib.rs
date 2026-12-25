@@ -39,6 +39,7 @@ pub fn run_app() {
     gpui_platform::application().run(|app_context: &mut App| {
         gpui_component::init(app_context);
         theme::init(app_context);
+        shell::bind_keys(app_context);
 
         let uses_sample = desktop::uses_sample_data();
         let store = app_context.new(|_| match uses_sample {

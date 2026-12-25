@@ -1,10 +1,13 @@
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, Div, FontWeight, Stateful, div, transparent_black};
+use gpui::{
+    Anchor, AnyElement, Context, Deferred, Div, FontWeight, Pixels, Stateful, div,
+    transparent_black,
+};
 use tartarust_ipc::{RemappedDevice, UnsavedPart};
 
 use super::{Shell, ShellMenu, messages};
 use crate::elements::{
-    Button, InstrumentStyle, ViewCallback, option_list, option_row, row, status_led,
+    Button, InstrumentStyle, ViewCallback, option_list, option_row, popup, row, status_led,
 };
 use crate::key_picker::picker_trigger;
 use crate::model::AppState;
@@ -161,7 +164,12 @@ impl Shell {
             .child(trigger.h(scaled(27.)).py_0().bg(palette::chassis()))
     }
 
-    pub(super) fn profile_menu(&self, state: &AppState, context: &Context<Self>) -> Option<Div> {
+    pub(super) fn profile_menu(
+        &self,
+        state: &AppState,
+        height: Pixels,
+        context: &Context<Self>,
+    ) -> Option<Deferred> {
         let device = self.device.remapped()?;
         let opened = &state.view(device).opened_profile;
         let options = state
@@ -178,12 +186,13 @@ impl Shell {
                 )
             });
 
-        Some(
-            option_list()
-                .top(scaled(80.))
-                .right(scaled(22.))
-                .min_w(scaled(200.))
-                .children(options),
-        )
+        let list = option_list()
+            .id("profile-menu")
+            .min_w(scaled(200.))
+            .max_h(height)
+            .overflow_y_scroll()
+            .children(options);
+        let place = div().top(scaled(80.)).right(scaled(22.));
+        Some(popup(place, Anchor::TopRight, list))
     }
 }

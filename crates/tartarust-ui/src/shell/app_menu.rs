@@ -1,16 +1,16 @@
 use gpui::prelude::*;
-use gpui::{Context, Div, Rgba, div};
+use gpui::{Anchor, Context, Deferred, Div, Rgba, div};
 
 use super::{Shell, messages};
 use crate::elements::{
-    Button, InstrumentStyle, ViewCallback, popup_panel, row, spacer, status_led,
+    Button, InstrumentStyle, ViewCallback, popup, popup_panel, row, spacer, status_led,
 };
 use crate::model::{AppState, Link};
 use crate::store;
 use crate::theme::{self, palette, scaled};
 
 impl Shell {
-    pub(super) fn app_menu(&self, state: &AppState, context: &Context<Self>) -> Div {
+    pub(super) fn app_menu(&self, state: &AppState, context: &Context<Self>) -> Deferred {
         let step = |element_id: &'static str, glyph: &'static str, change: f32| {
             Button::quiet(element_id, glyph).on_click(move |_, _, app_context| {
                 theme::set_scale(theme::scale() + change, app_context);
@@ -51,9 +51,7 @@ impl Shell {
             );
 
         let failure = state.start_failure.clone().filter(|_| is_offline);
-        popup_panel()
-            .top(scaled(46.))
-            .right(scaled(10.))
+        let panel = popup_panel()
             .min_w(scaled(280.))
             .max_w(scaled(420.))
             .gap(scaled(10.))
@@ -65,7 +63,9 @@ impl Shell {
                     .into_iter()
                     .chain(messages(state))
                     .map(|message| div().text_color(palette::amber()).child(message)),
-            )
+            );
+        let place = div().top(scaled(46.)).right(scaled(10.));
+        popup(place, Anchor::TopRight, panel)
     }
 }
 

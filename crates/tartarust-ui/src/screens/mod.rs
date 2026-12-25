@@ -8,10 +8,45 @@ mod profiles;
 
 use std::str::FromStr;
 
-use gpui::{AnyView, App, AppContext, Context, Entity, Window};
+use gpui::{AnyView, App, AppContext, Context, Entity, Render, Window};
 use tartarust_ipc::{RemappedDevice, UnsavedPart};
 
 use crate::model::AppState;
+
+/// What the shell needs from a page. The shell has the focus while no field has it, so the keys come
+/// there first.
+pub trait PageView: Render {
+    /// Escape was pressed. Closes what is open and gives fields back the text that they had before.
+    fn dismiss(&mut self, _window: &mut Window, _context: &mut Context<Self>) {}
+
+    /// Enter was pressed, in a field or outside of one.
+    fn confirm(&mut self, _window: &mut Window, _context: &mut Context<Self>) {}
+}
+
+type KeyHandler = Box<dyn Fn(&mut Window, &mut App)>;
+
+/// A page of any type.
+pub struct OpenPage {
+    pub view: AnyView,
+    pub dismiss: KeyHandler,
+    pub confirm: KeyHandler,
+}
+
+impl OpenPage {
+    pub fn new<Page: PageView>(page: Entity<Page>) -> Self {
+        let handler = |handle: fn(&mut Page, &mut Window, &mut Context<Page>)| -> KeyHandler {
+            let page = page.clone();
+            Box::new(move |window, app_context| {
+                page.update(app_context, |page, context| handle(page, window, context));
+            })
+        };
+        OpenPage {
+            dismiss: handler(Page::dismiss),
+            confirm: handler(Page::confirm),
+            view: page.into(),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Device {
@@ -133,7 +168,7 @@ impl Place {
         store: Entity<AppState>,
         window: &mut Window,
         app_context: &mut App,
-    ) -> Option<AnyView> {
+    ) -> Option<OpenPage> {
         let remapped = self.device.remapped();
         Some(match self.page {
             Page::Customize => {
@@ -141,39 +176,39 @@ impl Place {
                 let view = |context: &mut Context<_>| {
                     customize::Customize::new(store, device, window, context)
                 };
-                app_context.new(view).into()
+                OpenPage::new(app_context.new(view))
             }
             Page::Lighting => {
                 let view = |context: &mut Context<_>| {
                     lighting::Lighting::new(store, self.device, window, context)
                 };
-                app_context.new(view).into()
+                OpenPage::new(app_context.new(view))
             }
             Page::Calibration => {
                 let view = |context: &mut Context<_>| {
                     calibration::Calibration::new(store, window, context)
                 };
-                app_context.new(view).into()
+                OpenPage::new(app_context.new(view))
             }
             Page::Performance => {
                 let view = |context: &mut Context<_>| {
                     performance::Performance::new(store, window, context)
                 };
-                app_context.new(view).into()
+                OpenPage::new(app_context.new(view))
             }
             Page::Macros => {
                 let view = |context: &mut Context<_>| macros::Macros::new(store, window, context);
-                app_context.new(view).into()
+                OpenPage::new(app_context.new(view))
             }
             Page::Profiles => {
                 let device = remapped?;
                 let view =
                     |context: &mut Context<_>| profiles::Profiles::new(store, device, context);
-                app_context.new(view).into()
+                OpenPage::new(app_context.new(view))
             }
             Page::Pairing => {
                 let view = |context: &mut Context<_>| pairing::PairingPage::new(store, context);
-                app_context.new(view).into()
+                OpenPage::new(app_context.new(view))
             }
         })
     }

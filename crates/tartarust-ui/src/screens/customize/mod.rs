@@ -14,13 +14,14 @@ use gpui_component::input::{InputEvent, InputState};
 use tartarust_ipc::{ControlId, Edit, OutputKey, ProfileName, RemappedDevice};
 
 use self::bind_kind::BindKind;
+use super::PageView;
 use crate::drawing::{PartId, Plate, PointerHandler, PointerPhase};
 use crate::elements::{
     InstrumentStyle, PopupLayer, ViewCallback, bench, dismiss_layer, floating, page, row,
     status_led,
 };
-use crate::key_picker::{KeyPicker, KeyPickerEvent};
-use crate::model::{AppState, BindAction, Layer};
+use crate::key_picker::{KeyPicked, KeyPicker};
+use crate::model::{AppState, BindAction, KeyCategory, Layer};
 use crate::store;
 use crate::theme::{palette, scaled};
 
@@ -74,9 +75,8 @@ impl Customize {
 
         let picker = context.new(|context| KeyPicker::new(window, context));
         context
-            .subscribe(&picker, |customize, _, event, context| match event {
-                KeyPickerEvent::Picked { key } => customize.apply_pick(*key, context),
-                KeyPickerEvent::Dismissed => customize.close_popup(context),
+            .subscribe(&picker, |customize, _, KeyPicked(key), context| {
+                customize.apply_pick(*key, context);
             })
             .detach();
 
@@ -127,12 +127,15 @@ impl Customize {
 
     fn toggle_popup(&mut self, popup: OpenPopup, window: &mut Window, context: &mut Context<Self>) {
         self.open_popup = (self.open_popup != Some(popup)).then_some(popup);
-        if matches!(
-            self.open_popup,
-            Some(OpenPopup::ChordKey | OpenPopup::MouseButton)
-        ) {
-            self.picker
-                .update(context, |picker, context| picker.reset(window, context));
+        let category = match self.open_popup {
+            Some(OpenPopup::ChordKey) => Some(None),
+            Some(OpenPopup::MouseButton) => Some(Some(KeyCategory::Mouse)),
+            Some(OpenPopup::Names) | None => None,
+        };
+        if let Some(category) = category {
+            self.picker.update(context, |picker, context| {
+                picker.open(category, window, context)
+            });
         }
         context.notify();
     }
@@ -329,6 +332,14 @@ impl Customize {
             .outlined(palette::line())
             .child(option(Layer::Base))
             .child(option(Layer::Hypershift))
+    }
+}
+
+impl PageView for Customize {
+    fn dismiss(&mut self, _window: &mut Window, context: &mut Context<Self>) {
+        // The next frame fills the field with the stored command.
+        self.launch_draft = None;
+        self.close_popup(context);
     }
 }
 

@@ -6,13 +6,28 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use gpui::prelude::*;
-use gpui::{AnyView, Context, Entity, ScrollDelta, ScrollEvent, Window, div, px};
+use gpui::{
+    App, Context, Entity, FocusHandle, KeyBinding, ScrollDelta, ScrollEvent, Window, actions, div,
+    px,
+};
 use tartarust_ipc::KeypadPresence;
 
-use crate::elements::{InstrumentStyle, Notice, ViewCallback, column, dismiss_layer};
+use crate::elements::{InstrumentStyle, Notice, ViewCallback, column, dismiss_layer, popup_height};
 use crate::model::{AppState, Layer, Link};
-use crate::screens::{Device, Page, Place};
+use crate::screens::{Device, OpenPage, Page, Place};
+use crate::store;
 use crate::theme::{self, palette, scaled};
+
+actions!(tartarust, [Dismiss, Confirm, Save]);
+
+/// Text fields handle Escape and Enter first and then pass them on.
+pub fn bind_keys(app_context: &mut App) {
+    app_context.bind_keys([
+        KeyBinding::new("escape", Dismiss, None),
+        KeyBinding::new("enter", Confirm, None),
+        KeyBinding::new("ctrl-s", Save, None),
+    ]);
+}
 
 /// Trackpads report pixels, mice report lines. This is how many pixels count as a line.
 const PIXELS_PER_SCROLL_LINE: f32 = 20.0;
@@ -29,17 +44,27 @@ pub struct Shell {
     /// The page that each device had open last.
     pages: HashMap<Device, Page>,
     /// Created on the first visit, since most sessions never open every page.
-    views: HashMap<Place, AnyView>,
+    views: HashMap<Place, OpenPage>,
     open_menu: Option<ShellMenu>,
     /// Discard was pressed, but reaches further than the open device.
     is_asking_to_discard: bool,
     last_header_press: Option<Instant>,
+    /// Has the focus while no field has it, because keys go nowhere without one.
+    focus: FocusHandle,
 }
 
 impl Shell {
     pub fn new(store: Entity<AppState>, window: &mut Window, context: &mut Context<Self>) -> Self {
         context
             .observe(&store, |_, _, context| context.notify())
+            .detach();
+        let focus = context.focus_handle();
+        window.focus(&focus, context);
+        // The field of a popup goes with it.
+        context
+            .on_focus_lost(window, |shell: &mut Self, window, context| {
+                window.focus(&shell.focus, context);
+            })
             .detach();
 
         let mut shell = Self {
@@ -50,6 +75,7 @@ impl Shell {
             open_menu: None,
             is_asking_to_discard: false,
             last_header_press: None,
+            focus,
         };
         // The headless harness cannot click, so it picks its start state here.
         let place = std::env::var("TARTARUST_SCREEN").ok();
@@ -103,6 +129,46 @@ impl Shell {
         context.notify();
     }
 
+    fn open_page(&self) -> Option<&OpenPage> {
+        self.views.get(&Place {
+            device: self.device,
+            page: self.page_of(self.device),
+        })
+    }
+
+    fn on_dismiss(&mut self, _: &Dismiss, window: &mut Window, context: &mut Context<Self>) {
+        let has_closed_menu = self.open_menu.take().is_some();
+        let has_kept_edits = std::mem::take(&mut self.is_asking_to_discard);
+        if !has_closed_menu
+            && !has_kept_edits
+            && let Some(page) = self.open_page()
+        {
+            (page.dismiss)(window, context);
+        }
+        window.focus(&self.focus, context);
+        context.notify();
+    }
+
+    fn on_confirm(&mut self, _: &Confirm, window: &mut Window, context: &mut Context<Self>) {
+        if let Some(page) = self.open_page() {
+            (page.confirm)(window, context);
+        }
+    }
+
+    /// A field applies its text when the focus leaves it, which the next frame tells it.
+    fn on_save(&mut self, _: &Save, window: &mut Window, context: &mut Context<Self>) {
+        window.focus(&self.focus, context);
+        context.on_next_frame(window, |_, window, context| {
+            context.on_next_frame(window, |shell, _, context| {
+                let state = shell.store.read(context);
+                if state.is_editable() && !state.unsaved.is_empty() {
+                    store::save_changes(&shell.store, context);
+                }
+            });
+        });
+        context.notify();
+    }
+
     fn zoom_on_scroll(
         &mut self,
         event: &ScrollEvent,
@@ -125,18 +191,15 @@ impl Shell {
 }
 
 impl Render for Shell {
-    fn render(&mut self, _window: &mut Window, context: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, context: &mut Context<Self>) -> impl IntoElement {
         let state = self.store.read(context);
         let has_settings = state.has_settings();
         let notice = link_notice(state);
         let menu = self.open_menu.and_then(|menu| match menu {
-            ShellMenu::Profiles => self.profile_menu(state, context),
+            ShellMenu::Profiles => self.profile_menu(state, popup_height(window), context),
             ShellMenu::App => Some(self.app_menu(state, context)),
         });
-        let place = Place {
-            device: self.device,
-            page: self.page_of(self.device),
-        };
+        let focus = self.focus.clone();
 
         column()
             .relative()
@@ -146,7 +209,13 @@ impl Render for Shell {
             .text_scaled(12.)
             .text_color(palette::ink())
             // In the capture phase, so a click on an input can focus it again afterwards.
-            .capture_any_mouse_down(|_, window, app_context| window.blur(app_context))
+            .capture_any_mouse_down(move |_, window, app_context| {
+                window.focus(&focus, app_context);
+            })
+            .track_focus(&self.focus)
+            .on_action(context.listener(Self::on_dismiss))
+            .on_action(context.listener(Self::on_confirm))
+            .on_action(context.listener(Self::on_save))
             .on_scroll(context.listener(Self::zoom_on_scroll))
             .child(self.tabs(state, context))
             .child(self.rail(state, context))
@@ -156,7 +225,7 @@ impl Render for Shell {
                     .flex_1()
                     .min_h_0()
                     .when(has_settings, |content| {
-                        content.children(self.views.get(&place).cloned())
+                        content.children(self.open_page().map(|page| page.view.clone()))
                     })
                     .when_some(notice, |content, notice| {
                         content.child(
@@ -232,4 +301,125 @@ fn link_notice(state: &AppState) -> Option<Notice> {
         headline,
         detail: detail.into(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::screens::PageView;
+    use gpui::{TestAppContext, VisualTestContext};
+    use gpui_component::Root;
+    use gpui_component::input::{Input, InputEvent, InputState};
+    use tartarust_ipc::{Edit, RemappedDevice};
+
+    /// Applies its text when the focus leaves it, as the fields of the real pages do.
+    struct FieldPage {
+        store: Entity<AppState>,
+        field: Entity<InputState>,
+    }
+
+    impl FieldPage {
+        fn new(store: Entity<AppState>, window: &mut Window, context: &mut Context<Self>) -> Self {
+            let field = context.new(|context| InputState::new(window, context).default_value("1"));
+            context
+                .subscribe(&field, |page, field, event: &InputEvent, context| {
+                    let brightness = field.read(context).value().parse().unwrap();
+                    if matches!(event, InputEvent::Blur) && brightness != 1 {
+                        let state = page.store.read(context);
+                        let profile = &state.view(RemappedDevice::Tartarus).opened_profile;
+                        let edit = Edit::SetBrightness {
+                            profile: profile.clone(),
+                            brightness,
+                        };
+                        store::edit(&page.store, edit, context);
+                    }
+                })
+                .detach();
+            field.update(context, |field, context| field.focus(window, context));
+            FieldPage { store, field }
+        }
+    }
+
+    impl PageView for FieldPage {
+        fn dismiss(&mut self, window: &mut Window, context: &mut Context<Self>) {
+            self.field.update(context, |field, context| {
+                field.set_value("1", window, context);
+            });
+        }
+    }
+
+    impl Render for FieldPage {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            Input::new(&self.field)
+        }
+    }
+
+    /// Shows a page with a field that has the focus.
+    fn open_shell(
+        context: &mut TestAppContext,
+    ) -> (Entity<AppState>, Entity<Shell>, &mut VisualTestContext) {
+        context.update(|app_context| {
+            gpui_component::init(app_context);
+            theme::init(app_context);
+            bind_keys(app_context);
+        });
+        let store = context.new(|_| AppState::sample());
+        let mut shell = None;
+        let (_, context) = context.add_window_view(|window, context| {
+            let opened = context.new(|context| {
+                let mut shell = Shell::new(store.clone(), window, context);
+                let page = context.new(|context| FieldPage::new(store.clone(), window, context));
+                let place = Place {
+                    device: shell.device,
+                    page: shell.page_of(shell.device),
+                };
+                shell.views.insert(place, OpenPage::new(page));
+                shell
+            });
+            shell = Some(opened.clone());
+            Root::new(opened, window, context)
+        });
+        // Without this, no field hears that it has lost the focus.
+        context.update(|window, _| window.activate_window());
+        context.run_until_parked();
+        (store, shell.unwrap(), context)
+    }
+
+    fn brightness(store: &Entity<AppState>, context: &mut VisualTestContext) -> u8 {
+        store.read_with(context, |state, _| state.profile().lighting.brightness)
+    }
+
+    #[gpui::test]
+    fn escape_closes_a_menu_and_then_gives_a_field_its_text_back(context: &mut TestAppContext) {
+        let (store, shell, context) = open_shell(context);
+        let before = brightness(&store, context);
+        context.simulate_input("7");
+        shell.update(context, |shell, context| {
+            shell.toggle_menu(ShellMenu::App, context);
+        });
+        context.simulate_keystrokes("escape");
+        assert!(shell.read_with(context, |shell, _| shell.open_menu.is_none()));
+
+        let (store, _, context) = open_shell(context);
+        context.simulate_input("7");
+        context.simulate_keystrokes("escape");
+        context.run_until_parked();
+        assert_eq!(brightness(&store, context), before);
+        assert!(store.read_with(context, |state, _| state.unsaved.is_empty()));
+    }
+
+    #[gpui::test]
+    fn a_save_with_the_keyboard_includes_the_open_field(context: &mut TestAppContext) {
+        let (store, _, context) = open_shell(context);
+        context.simulate_input("7");
+        context.simulate_keystrokes("ctrl-s");
+        while context.update(|window, app_context| window.simulate_next_frame(app_context)) > 0 {
+            context.run_until_parked();
+        }
+        assert!([17, 71].contains(&brightness(&store, context)));
+        assert!(
+            store.read_with(context, |state, _| state.unsaved.is_empty()),
+            "the save came before the edit"
+        );
+    }
 }

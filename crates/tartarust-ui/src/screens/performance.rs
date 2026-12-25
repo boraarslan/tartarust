@@ -6,6 +6,7 @@ use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::slider::{SliderEvent, SliderState};
 use tartarust_ipc::{MouseLink, NagaPresence, Request, ScrollMode, StoreFailure, StoredSetting};
 
+use super::PageView;
 use crate::drawing::{DevicePicture, Drawing, Plate};
 use crate::elements::{
     InstrumentStyle, SegmentedControl, SliderRow, ViewCallback, bench, card, column, empty_panel,
@@ -428,6 +429,12 @@ fn failure_note(state: &AppState, is_shown: fn(&StoredSetting) -> bool) -> Optio
         StoreFailure::Refused => "The mouse does not take this value",
     };
     Some(div().text_color(palette::amber()).child(reason))
+}
+
+impl PageView for Performance {
+    fn dismiss(&mut self, window: &mut Window, context: &mut Context<Self>) {
+        self.follow_settings(window, context);
+    }
 }
 
 impl Render for Performance {

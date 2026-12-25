@@ -159,6 +159,7 @@ impl Calibration {
         let trigger = key_trigger(
             "calibration-second-key",
             Some(edit.second_key),
+            "Choose a key",
             context.callback(Self::toggle_picker),
         );
         column()

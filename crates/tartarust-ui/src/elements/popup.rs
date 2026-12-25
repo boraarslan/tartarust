@@ -1,7 +1,7 @@
 use gpui::prelude::*;
 use gpui::{
-    App, ClickEvent, Deferred, Div, ElementId, FontWeight, MouseButton, MouseDownEvent,
-    SharedString, Stateful, Window, deferred, div,
+    Anchor, App, ClickEvent, Deferred, Div, ElementId, FontWeight, MouseButton, MouseDownEvent,
+    Pixels, SharedString, Stateful, Window, anchored, deferred, div,
 };
 
 use super::{InstrumentStyle, column, row};
@@ -31,10 +31,28 @@ pub fn dismiss_layer(
         .on_mouse_down(MouseButton::Left, on_dismiss)
 }
 
-/// The caller positions it. It blocks mouse-down because [`dismiss_layer`] also covers
-/// the area below the panel and would close it before a click inside completes.
+/// How far a popup stays away from the edges of the window.
+const WINDOW_MARGIN: f32 = 8.;
+
+/// The height that a popup can have in this window.
+pub fn popup_height(window: &Window) -> Pixels {
+    window.viewport_size().height - scaled(2. * WINDOW_MARGIN)
+}
+
+/// Hangs `panel` with its `corner` at `place`, which is only a position relative to the parent. A panel
+/// that would leave the window moves back into it.
+pub fn popup(place: Div, corner: Anchor, panel: impl IntoElement) -> Deferred {
+    let anchored = anchored()
+        .anchor(corner)
+        .snap_to_window_with_margin(scaled(WINDOW_MARGIN))
+        .child(panel);
+    floating(PopupLayer::Menu, place.absolute().child(anchored))
+}
+
+/// Goes into a [`popup`]. It blocks mouse-down because [`dismiss_layer`] also covers the area below the
+/// panel and would close it before a click inside completes.
 pub fn popup_panel() -> Div {
-    column().absolute().raised_panel().block_mouse_down()
+    column().raised_panel().block_mouse_down()
 }
 
 pub fn option_list() -> Div {

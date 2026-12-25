@@ -89,13 +89,13 @@ impl TransferDialog {
     }
 
     /// Stays open while a transfer runs, or its error would have nowhere to appear.
-    fn cancel(&mut self, _window: &mut Window, context: &mut Context<Self>) {
+    pub fn cancel(&mut self, _window: &mut Window, context: &mut Context<Self>) {
         if !self.running {
             context.emit(TransferDialogEvent::Cancelled);
         }
     }
 
-    fn confirm(&mut self, _window: &mut Window, context: &mut Context<Self>) {
+    pub fn confirm(&mut self, _window: &mut Window, context: &mut Context<Self>) {
         if self.running {
             return;
         }

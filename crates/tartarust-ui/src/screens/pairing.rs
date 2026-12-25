@@ -4,6 +4,7 @@ use gpui::prelude::*;
 use gpui::{AnyElement, Context, Div, Entity, Window, div};
 use tartarust_ipc::{MouseProduct, PairedMouse, Pairing, Request};
 
+use super::PageView;
 use super::lighting::dock_preview;
 use crate::elements::{
     Button, InstrumentStyle, ViewCallback, bench, card, column, empty_panel, page, remove_button,
@@ -162,6 +163,13 @@ impl PairingPage {
                 outcome(dock.pairing)
                     .map(|outcome| div().text_color(palette::amber()).child(outcome)),
             )
+    }
+}
+
+impl PageView for PairingPage {
+    fn dismiss(&mut self, _window: &mut Window, context: &mut Context<Self>) {
+        self.removed = None;
+        context.notify();
     }
 }
 

@@ -7,11 +7,12 @@ use gpui::{
 use gpui_component::input::{Input, InputEvent, InputState};
 use tartarust_ipc::{Edit, MacroName, OutputKey};
 
+use super::PageView;
 use crate::elements::{
     Button, InstrumentStyle, PopupLayer, ViewCallback, card, column, dismiss_layer, divider,
     empty_panel, floating, page_frame, remove_button, row, spacer,
 };
-use crate::key_picker::{KeyPicker, KeyPickerEvent, anchored_key_picker};
+use crate::key_picker::{KeyPicked, KeyPicker, anchored_key_picker};
 use crate::model::{AppState, MAX_MACRO_DELAY_MS, Macro, MacroStep, unique_name};
 use crate::store;
 use crate::theme::{palette, scaled};
@@ -57,9 +58,8 @@ impl Macros {
 
         let picker = context.new(|context| KeyPicker::new(window, context));
         context
-            .subscribe(&picker, |macros, _, event, context| match event {
-                KeyPickerEvent::Picked { key } => macros.apply_pick(*key, context),
-                KeyPickerEvent::Dismissed => macros.close_picker(context),
+            .subscribe(&picker, |macros, _, KeyPicked(key), context| {
+                macros.apply_pick(*key, context);
             })
             .detach();
 
@@ -223,8 +223,9 @@ impl Macros {
         if let PickTarget::ReplaceStep(index) = target {
             self.open_step = Some(OpenStep::Key(index));
         }
-        self.picker
-            .update(context, |picker, context| picker.reset(window, context));
+        self.picker.update(context, |picker, context| {
+            picker.open(None, window, context)
+        });
         context.notify();
     }
 
@@ -473,6 +474,16 @@ fn open_macro_name(store: &Entity<AppState>, app_context: &App) -> MacroName {
         .open_macro()
         .map(|(name, _)| name.clone())
         .unwrap_or_default()
+}
+
+impl PageView for Macros {
+    fn dismiss(&mut self, window: &mut Window, context: &mut Context<Self>) {
+        if self.pick_target.is_none() {
+            self.reset_name_draft(self.draft_name.clone(), window, context);
+            self.open_step = None;
+        }
+        self.close_picker(context);
+    }
 }
 
 impl Render for Macros {

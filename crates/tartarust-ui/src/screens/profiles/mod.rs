@@ -10,6 +10,7 @@ use tartarust_ipc::{Edit, ProfileChange, ProfileName, RemappedDevice, WindowClas
 
 use self::dialog::TransferDialog;
 use self::inline_edit::{EditedField, InlineEdit};
+use super::PageView;
 use crate::elements::{
     Button, PopupLayer, ViewCallback, column, dismiss_layer, floating, page_frame, row, spacer,
 };
@@ -246,6 +247,22 @@ impl Profiles {
                 Button::primary("profiles-new", "New profile")
                     .on_click(context.callback(Self::create_profile)),
             )
+    }
+}
+
+impl PageView for Profiles {
+    fn dismiss(&mut self, window: &mut Window, context: &mut Context<Self>) {
+        self.inline_edit = None;
+        self.close_menu(context);
+        if let Some(dialog) = self.dialog.clone() {
+            dialog.update(context, |dialog, context| dialog.cancel(window, context));
+        }
+    }
+
+    fn confirm(&mut self, window: &mut Window, context: &mut Context<Self>) {
+        if let Some(dialog) = self.dialog.clone() {
+            dialog.update(context, |dialog, context| dialog.confirm(window, context));
+        }
     }
 }
 

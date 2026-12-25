@@ -17,7 +17,7 @@ use self::effect_kind::{
     with_speed,
 };
 use self::preview::Light;
-use super::Device;
+use super::{Device, PageView};
 use crate::drawing::{DevicePicture, Drawing, PointerHandler, PointerPhase};
 use crate::elements::{
     Button, ChoiceGrid, SegmentedControl, SliderRow, ViewCallback, bench, card, column, divider,
@@ -527,6 +527,12 @@ fn dock_picture(light: &Light) -> Div {
 /// The dock with its light at rest, for other pages. A breath is at its height then.
 pub fn dock_preview(state: &AppState) -> Div {
     dock_picture(&Setting::of(state, Device::Dock).light(preview::BREATH_SECONDS / 2.))
+}
+
+impl PageView for Lighting {
+    fn dismiss(&mut self, window: &mut Window, context: &mut Context<Self>) {
+        self.follow_settings(window, context);
+    }
 }
 
 impl Render for Lighting {

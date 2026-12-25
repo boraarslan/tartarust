@@ -107,6 +107,7 @@ impl Macros {
         div().flex_none().w(scaled(150.)).child(key_trigger(
             ("macro-step-key", index),
             Some(key),
+            "Choose a key",
             context.callback(move |macros: &mut Self, window, context| {
                 macros.open_picker(PickTarget::ReplaceStep(index), window, context);
             }),

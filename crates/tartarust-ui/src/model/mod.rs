@@ -19,7 +19,7 @@ use tartarust_ipc::{
 };
 
 pub use controls::{Legend, LegendTone, control_name, factory_legend};
-pub use key_catalog::{SearchEntry, key_label, search_index};
+pub use key_catalog::{KeyCategory, SearchEntry, key_label, search_index};
 pub use naming::unique_name;
 use sample::sample_state;
 use session::Session;

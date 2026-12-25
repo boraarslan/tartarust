@@ -1,5 +1,5 @@
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, Div, FontWeight, SharedString, Stateful, div};
+use gpui::{Anchor, AnyElement, Context, Div, FontWeight, SharedString, Stateful, div};
 use gpui_component::input::Input;
 
 use tartarust_ipc::{ControlId, DeviceAction, OutputKey};
@@ -8,9 +8,8 @@ use super::bind_kind::{DPI_ACTIONS, WHEEL_ACTIONS};
 use super::{BindKind, Customize, EditTarget, OpenPopup, launch_command};
 use crate::drawing::PartId;
 use crate::elements::{
-    Button, ChoiceGrid, InstrumentStyle, PopupLayer, ViewCallback, card, column, divider,
-    empty_panel, field_label, floating, option_list, option_row, remove_button, row, spacer,
-    status_led,
+    Button, ChoiceGrid, InstrumentStyle, ViewCallback, card, column, divider, empty_panel,
+    field_label, option_list, option_row, popup, remove_button, row, spacer, status_led,
 };
 use crate::key_picker::{anchored_key_picker, key_trigger, picker_trigger};
 use crate::model::{
@@ -209,6 +208,7 @@ impl Customize {
             .child(key_trigger(
                 "bind-mouse-button",
                 button,
+                "Choose a button",
                 context.callback(|customize: &mut Self, window, context| {
                     customize.toggle_popup(OpenPopup::MouseButton, window, context);
                 }),
@@ -295,19 +295,18 @@ impl NameChoice<'_> {
         });
         let list = option_list()
             .id("bind-name-list")
-            .top(scaled(42.))
-            .left_0()
-            .right_0()
+            .w(scaled(280.))
             .max_h(scaled(240.))
             .overflow_y_scroll()
             .children(options);
 
-        div()
-            .relative()
-            .child(trigger)
-            .when(customize.open_popup == Some(OpenPopup::Names), |choice| {
-                choice.child(floating(PopupLayer::Menu, list))
-            })
+        div().relative().child(trigger).when(
+            customize.open_popup == Some(OpenPopup::Names),
+            |choice| {
+                let place = div().top(scaled(42.)).left_0();
+                choice.child(popup(place, Anchor::TopLeft, list))
+            },
+        )
     }
 }
 

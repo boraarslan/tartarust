@@ -14,7 +14,8 @@ pub use choice::{ChoiceGrid, SegmentedControl};
 pub use layout::{column, page, page_frame, row, spacer, stage};
 pub use panel::{Notice, bench, card, divider, empty_panel, status_led};
 pub use popup::{
-    MenuItem, PopupLayer, dismiss_layer, floating, option_list, option_row, popup_panel,
+    MenuItem, PopupLayer, dismiss_layer, floating, option_list, option_row, popup, popup_height,
+    popup_panel,
 };
 pub use slider_row::{SliderAccent, SliderRow, redraw_next_frame, switch_row};
 pub use style::InstrumentStyle;

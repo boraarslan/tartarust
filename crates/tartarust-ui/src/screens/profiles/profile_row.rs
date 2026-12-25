@@ -1,13 +1,13 @@
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, Div, FontWeight, Rgba, Stateful, div, transparent_black};
+use gpui::{Anchor, AnyElement, Context, Div, FontWeight, Rgba, Stateful, div, transparent_black};
 use gpui_component::input::Input;
 
 use tartarust_ipc::{ProfileName, RemappedDevice, WindowClass};
 
 use super::{EditedField, Profiles};
 use crate::elements::{
-    InstrumentStyle, MenuItem, PopupLayer, ViewCallback, divider, floating, glyph_button,
-    popup_panel, remove_button, row, spacer,
+    InstrumentStyle, MenuItem, ViewCallback, divider, glyph_button, popup, popup_panel,
+    remove_button, row, spacer,
 };
 use crate::theme::{palette, scaled};
 
@@ -172,7 +172,12 @@ impl Profiles {
                     })),
             )
             .when(self.open_menu.as_ref() == Some(name), |cell| {
-                cell.child(floating(PopupLayer::Menu, self.menu(name, status, context)))
+                let place = div().top(scaled(36.)).right_0();
+                cell.child(popup(
+                    place,
+                    Anchor::TopRight,
+                    self.menu(name, status, context),
+                ))
             })
     }
 
@@ -192,8 +197,6 @@ impl Profiles {
         let (export_name, rename_name) = (name.clone(), name.clone());
 
         popup_panel()
-            .top(scaled(36.))
-            .right_0()
             .w(scaled(210.))
             .gap(scaled(1.))
             .p(scaled(5.))
