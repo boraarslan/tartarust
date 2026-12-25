@@ -798,11 +798,13 @@ impl<Node: ControlNode> Owner<Node> {
             };
             results.push((setting, result));
         }
-        self.report();
+
+        // Before the report, so that the engine can tell the save from a key that sets the scroll mode.
         let _ = self.engine_sender.send(EngineMessage::Stored {
             results,
             reply_sender,
         });
+        self.report();
     }
 
     /// Tells the engine and the input thread what has changed.

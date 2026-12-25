@@ -13,6 +13,7 @@ use tartarust_ipc::{
 };
 use tartarust_protocol::control::{ControlId, GridKey};
 use tartarust_protocol::naga::SpecialButton;
+use tartarust_protocol::stored::StoredKind;
 
 use crate::actuator::ActuationUpdate;
 use crate::battery::BatteryWatch;
@@ -190,6 +191,7 @@ impl Engine {
             LinkEvent::Dock(state) => self.dock = Some(state),
             LinkEvent::Mouse(Some(report)) => {
                 if report.is_online {
+                    self.follow_scroll_mode(&report.state);
                     self.last_mouse = Some(report.state.clone());
                 }
                 self.mice.insert(link, report);
@@ -207,6 +209,19 @@ impl Engine {
             }
         }
         Frame::new()
+    }
+
+    /// A key or the mouse's own button has set another scroll mode since the last report. That is newer
+    /// than one that waits for a save.
+    fn follow_scroll_mode(&mut self, reported: &MouseState) {
+        let is_scroll_mode = |setting: &&StoredSetting| setting.kind() == StoredKind::ScrollMode;
+        let known = self.last_mouse.as_ref();
+        let known = known.and_then(|mouse| mouse.stored.iter().find(is_scroll_mode));
+        let reported = reported.stored.iter().find(is_scroll_mode);
+        if known.is_some() && reported.is_some() && known != reported {
+            self.waiting
+                .retain(|waiting| waiting.setting.kind() != StoredKind::ScrollMode);
+        }
     }
 
     pub fn online_link(&self) -> Option<MouseLink> {
@@ -267,7 +282,14 @@ impl Engine {
         let mut outcome = Ok(());
         for (setting, result) in results {
             match result {
-                Ok(()) => self.waiting.retain(|waiting| waiting.setting != setting),
+                Ok(()) => {
+                    self.waiting.retain(|waiting| waiting.setting != setting);
+                    // The next report is no news then.
+                    if let Some(mouse) = &mut self.last_mouse {
+                        mouse.stored.retain(|known| known.kind() != setting.kind());
+                        mouse.stored.push(setting);
+                    }
+                }
                 Err(failure) => {
                     outcome = Err(Refusal::SettingsWait);
                     let mut waiting = self.waiting.iter_mut();
@@ -595,7 +617,7 @@ mod tests {
     use std::collections::BTreeMap;
     use tartarust_ipc::{
         BindAction, Effect, KeyActuation, Layer, LightingState, Macro, MacroName, MacroStep, Rgb,
-        SecondStep, Settings, ThumbAxisMode,
+        ScrollMode, SecondStep, Settings, ThumbAxisMode,
     };
     use tartarust_protocol::control::{NagaControl, ThumbDirection};
 
@@ -1029,6 +1051,43 @@ mod tests {
                 waiting(sleep(900), None)
             ]
         );
+    }
+
+    #[test]
+    fn a_scroll_mode_that_waits_goes_when_a_key_sets_another_one() {
+        let mut engine = single_profile_engine();
+        let mode = |mode| StoredSetting::ScrollMode { mode };
+        let [tactile, free_spin, precision] = [
+            ScrollMode::Tactile,
+            ScrollMode::FreeSpin,
+            ScrollMode::PrecisionTactile,
+        ]
+        .map(mode);
+        let report = |engine: &mut Engine, stored: &[&StoredSetting]| {
+            let state = MouseState {
+                stored: stored.iter().copied().cloned().collect(),
+                ..MouseState::default()
+            };
+            let report = MouseReport {
+                is_online: true,
+                state,
+            };
+            engine.on_mouse_link(MouseLink::Dock, LinkEvent::Mouse(Some(report)));
+        };
+        engine.set_stored(free_spin.clone()).unwrap();
+        report(&mut engine, &[]);
+        report(&mut engine, &[&tactile]);
+        report(&mut engine, &[&tactile]);
+        assert_eq!(engine.settings_to_store(), std::slice::from_ref(&free_spin));
+        report(&mut engine, &[&precision]);
+        assert_eq!(engine.settings_to_store(), []);
+
+        // The report after a save is no key, so it leaves a choice that was made in the meantime.
+        engine.set_stored(free_spin.clone()).unwrap();
+        engine.set_stored(tactile.clone()).unwrap();
+        engine.on_stored(vec![(free_spin.clone(), Ok(()))]).unwrap();
+        report(&mut engine, &[&free_spin]);
+        assert_eq!(engine.settings_to_store(), [tactile]);
     }
 
     #[test]
