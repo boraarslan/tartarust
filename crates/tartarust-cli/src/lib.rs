@@ -516,6 +516,7 @@ fn print_info() -> Result<()> {
     let problems: Vec<String> = state.problems.iter().map(Problem::to_string).collect();
     print_json(&json!({
         "daemon": daemon.0.daemon_build,
+        "program": tartarust_ipc::BUILD_VERSION,
         "keypad": state.keypad,
         "naga": state.naga,
         "dock": state.dock,

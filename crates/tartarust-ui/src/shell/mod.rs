@@ -10,9 +10,11 @@ use gpui::{
     App, Context, Entity, FocusHandle, KeyBinding, ScrollDelta, ScrollEvent, Window, actions, div,
     px,
 };
-use tartarust_ipc::KeypadPresence;
+use tartarust_ipc::{BUILD_VERSION, KeypadPresence};
 
-use crate::elements::{InstrumentStyle, Notice, ViewCallback, column, dismiss_layer, popup_height};
+use crate::elements::{
+    Button, InstrumentStyle, Notice, ViewCallback, column, dismiss_layer, popup_height,
+};
 use crate::model::{AppState, Layer, Link};
 use crate::screens::{Device, OpenPage, Page, Place};
 use crate::store;
@@ -169,6 +171,27 @@ impl Shell {
         context.notify();
     }
 
+    fn link_notice(&self, notice: LinkNotice, context: &Context<Self>) -> Notice {
+        let remedy = notice.remedy.map(|label| {
+            let restart = context.callback(|shell: &mut Self, _, context| {
+                store::restart_daemon(&shell.store, context);
+            });
+            Button::primary("daemon-remedy", label)
+                .on_click(restart)
+                .into_any_element()
+        });
+        let detail = match notice.detail.is_empty() {
+            true => String::new(),
+            false => format!(" — {}", notice.detail),
+        };
+        Notice {
+            glyph: "○",
+            headline: notice.headline,
+            detail: detail.into(),
+            action: remedy,
+        }
+    }
+
     fn zoom_on_scroll(
         &mut self,
         event: &ScrollEvent,
@@ -194,7 +217,7 @@ impl Render for Shell {
     fn render(&mut self, window: &mut Window, context: &mut Context<Self>) -> impl IntoElement {
         let state = self.store.read(context);
         let has_settings = state.has_settings();
-        let notice = link_notice(state);
+        let notice = link_notice(state).map(|notice| self.link_notice(notice, context));
         let menu = self.open_menu.and_then(|menu| match menu {
             ShellMenu::Profiles => self.profile_menu(state, popup_height(window), context),
             ShellMenu::App => Some(self.app_menu(state, context)),
@@ -264,42 +287,64 @@ fn messages(state: &AppState) -> Vec<String> {
         .then(|| "release all keys of the keypad, so that the driver can take it over".into());
     let refusal = state.refusal.iter().map(ToString::to_string);
     let problems = state.problems.iter().map(ToString::to_string);
-    refusal.chain(held).chain(problems).collect()
+    let builds = state.daemon_build.iter();
+    let other_build = builds
+        .filter(|build| *build != BUILD_VERSION)
+        .map(|build| format!("the daemon still runs {build}: restart it from the ☰ menu"));
+    refusal
+        .chain(held)
+        .chain(problems)
+        .chain(other_build)
+        .collect()
+}
+
+/// Why nothing can be edited.
+#[derive(Debug, PartialEq, Eq)]
+struct LinkNotice {
+    headline: &'static str,
+    detail: String,
+    /// What the button is called that starts or restarts the daemon.
+    remedy: Option<&'static str>,
 }
 
 /// Covers the pages while nothing can be edited.
-fn link_notice(state: &AppState) -> Option<Notice> {
-    let (headline, detail) = match &state.link {
+fn link_notice(state: &AppState) -> Option<LinkNotice> {
+    let (headline, detail, remedy) = match &state.link {
         Link::Live | Link::Sample => return None,
-        Link::Connecting => ("Connecting to the daemon", String::new()),
+        Link::Connecting => ("Connecting to the daemon", String::new(), None),
         Link::Offline => (
             "The daemon does not run",
-            " — start it from the ☰ menu.".into(),
+            String::new(),
+            Some("Start daemon"),
         ),
         Link::BrokenConfig { line, reason } => {
             let place = line.map_or(String::new(), |line| format!("line {line}: "));
             (
                 "The config file is broken",
-                format!(" — {place}{reason}. Repair it, then restart the daemon."),
+                format!("{place}{reason}"),
+                Some("Restart daemon"),
             )
         }
         Link::OutdatedDaemon { keeps_edits } => (
             "The running daemon is older than this app",
             match keeps_edits {
-                true => " — restart it from the ☰ menu.",
-                false => " — restart it from the ☰ menu. Edits that were not saved are lost.",
-            }
-            .into(),
+                true => String::new(),
+                false => "a restart loses the edits that were not saved".into(),
+            },
+            Some("Restart daemon"),
         ),
         Link::OutdatedClient => (
             "This app is older than the running daemon",
-            " — close it and start it again.".into(),
+            "close it and start it again".into(),
+            None,
         ),
     };
-    Some(Notice {
-        glyph: "○",
+    // The last try is newer than what led to it.
+    let detail = state.start_failure.clone().unwrap_or(detail);
+    Some(LinkNotice {
         headline,
-        detail: detail.into(),
+        detail,
+        remedy,
     })
 }
 
@@ -387,6 +432,49 @@ mod tests {
 
     fn brightness(store: &Entity<AppState>, context: &mut VisualTestContext) -> u8 {
         store.read_with(context, |state, _| state.profile().lighting.brightness)
+    }
+
+    #[test]
+    fn the_notice_says_what_helps() {
+        let mut state = AppState::sample();
+        assert_eq!(link_notice(&state), None);
+
+        state.link = Link::Offline;
+        let notice = link_notice(&state).unwrap();
+        assert_eq!(
+            (notice.detail.as_str(), notice.remedy),
+            ("", Some("Start daemon"))
+        );
+        state.start_failure = Some("no systemctl".into());
+        assert_eq!(link_notice(&state).unwrap().detail, "no systemctl");
+
+        state.start_failure = None;
+        for (link, has_remedy) in [
+            (Link::OutdatedDaemon { keeps_edits: true }, true),
+            (Link::OutdatedClient, false),
+            (Link::Connecting, false),
+        ] {
+            state.link = link;
+            assert_eq!(link_notice(&state).unwrap().remedy.is_some(), has_remedy);
+        }
+        state.link = Link::BrokenConfig {
+            line: Some(3),
+            reason: "expected `=`".into(),
+        };
+        let notice = link_notice(&state).unwrap();
+        assert_eq!(notice.detail, "line 3: expected `=`");
+        assert_eq!(notice.remedy, Some("Restart daemon"));
+    }
+
+    #[test]
+    fn a_daemon_of_another_build_is_mentioned() {
+        let mut state = AppState::sample();
+        state.daemon_build = Some(BUILD_VERSION.into());
+        let expected = messages(&state).len();
+        state.daemon_build = Some("0.2.0 (abcdef012)".into());
+        let messages = messages(&state);
+        assert_eq!(messages.len(), expected + 1);
+        assert!(messages[expected].contains("0.2.0"));
     }
 
     #[gpui::test]

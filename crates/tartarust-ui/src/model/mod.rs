@@ -13,9 +13,9 @@ pub use tartarust_ipc::model::{
     ThumbAxisMode, WaveDirection,
 };
 use tartarust_ipc::{
-    Config, ControlId, DeviceAction, DockState, KeypadState, MacroName, NagaPresence, NagaState,
-    Problem, ProfileName, Refusal, RemappedDevice, ScrollMode, ServerMessage, StoredSetting,
-    UnsavedPart, WindowClass,
+    Config, ControlId, DeviceAction, DockState, FocusState, KeypadState, MacroName, NagaPresence,
+    NagaState, Problem, ProfileName, Refusal, RemappedDevice, ScrollMode, ServerMessage,
+    StoredSetting, UnsavedPart, WindowClass,
 };
 
 pub use controls::{Legend, LegendTone, control_name, factory_legend};
@@ -82,6 +82,7 @@ pub struct AppState {
     pub naga: NagaState,
     pub dock: Option<DockState>,
     pub problems: Vec<Problem>,
+    pub focus: FocusState,
     pub config: Config,
     pub unsaved: BTreeSet<UnsavedPart>,
 
@@ -118,6 +119,7 @@ impl AppState {
             },
             dock: None,
             problems: Vec::new(),
+            focus: FocusState::default(),
             keypad_view: view(RemappedDevice::Tartarus),
             naga_view: view(RemappedDevice::Naga),
             config,
@@ -151,6 +153,16 @@ impl AppState {
     /// A restart then uses the changed config file, and the edits go into a copy.
     pub fn restart_sets_edits_aside(&self) -> bool {
         !self.unsaved.is_empty() && self.problems.contains(&Problem::ConfigEditedByHand)
+    }
+
+    /// The app that had the focus before this window, if a profile of the device can be linked to it.
+    pub fn linkable_app(&self, device: RemappedDevice) -> Option<&WindowClass> {
+        let FocusState::Watching { last_window } = &self.focus else {
+            return None;
+        };
+        let app = last_window.as_ref()?;
+        let is_free = self.config.linked_profile(device, app).is_none();
+        is_free.then_some(app)
     }
 
     /// The opened one of the keypad.

@@ -50,7 +50,6 @@ impl Shell {
                 )),
             );
 
-        let failure = state.start_failure.clone().filter(|_| is_offline);
         let panel = popup_panel()
             .min_w(scaled(280.))
             .max_w(scaled(420.))
@@ -59,9 +58,8 @@ impl Shell {
             .child(scale)
             .child(daemon)
             .children(
-                failure
+                messages(state)
                     .into_iter()
-                    .chain(messages(state))
                     .map(|message| div().text_color(palette::amber()).child(message)),
             );
         let place = div().top(scaled(46.)).right(scaled(10.));

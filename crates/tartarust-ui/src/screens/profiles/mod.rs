@@ -6,7 +6,7 @@ mod transfer;
 use gpui::prelude::*;
 use gpui::{App, Context, Div, Entity, Window, div};
 use gpui_component::switch::Switch;
-use tartarust_ipc::{Edit, ProfileChange, ProfileName, RemappedDevice, WindowClass};
+use tartarust_ipc::{Edit, FocusState, ProfileChange, ProfileName, RemappedDevice, WindowClass};
 
 use self::dialog::TransferDialog;
 use self::inline_edit::{EditedField, InlineEdit};
@@ -229,6 +229,10 @@ impl Profiles {
                     })),
             )
             .child("Auto-switch by focused app")
+            .when(state.focus == FocusState::Unavailable, |toolbar| {
+                let reason = "This desktop does not tell which app has the focus";
+                toolbar.child(div().text_color(palette::amber()).child(reason))
+            })
             .children(self.transfer_note.clone().map(|note| {
                 div()
                     .min_w_0()

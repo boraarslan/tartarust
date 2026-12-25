@@ -10,7 +10,7 @@ use std::time::Duration;
 use async_channel::{Receiver, RecvError};
 use gpui::{App, AsyncApp, Context, Entity};
 use tartarust_ipc::client::{Client, ConnectError, REPLY_TIMEOUT};
-use tartarust_ipc::service::{self, ServiceAction};
+use tartarust_ipc::service::{self, ServiceAction, UNIT_NAME};
 use tartarust_ipc::{
     Edit, ProfileChange, ProfileName, Refusal, RemappedDevice, Request, ServerMessage, socket_path,
 };
@@ -20,6 +20,8 @@ use crate::model::{AppState, Link, Reply};
 
 const FIRST_PAUSE: Duration = Duration::from_millis(100);
 const LONGEST_PAUSE: Duration = Duration::from_secs(2);
+/// A daemon that was started has to be reachable after this.
+const START_DEADLINE: Duration = Duration::from_secs(3);
 
 /// Keeps a connection to the daemon for as long as the app runs.
 pub fn connect(store: &Entity<AppState>, app_context: &mut App) {
@@ -239,8 +241,28 @@ async fn control_daemon(store: &Entity<AppState>, action: ServiceAction, context
         .background_executor()
         .spawn(async move { service::control(action) })
         .await;
+    let has_started = outcome.is_ok();
     store.update(context, |state, context| {
         state.start_failure = outcome.err().map(|error| error.to_string());
         context.notify();
     });
+    if !has_started {
+        return;
+    }
+
+    // systemd counts a daemon as started that ends right away.
+    let store = store.clone();
+    context
+        .spawn(async move |context| {
+            context.background_executor().timer(START_DEADLINE).await;
+            store.update(context, |state, context| {
+                if state.link == Link::Offline {
+                    let reason =
+                        format!("it ended again. Its log: journalctl --user -u {UNIT_NAME}");
+                    state.start_failure = Some(reason);
+                    context.notify();
+                }
+            });
+        })
+        .detach();
 }

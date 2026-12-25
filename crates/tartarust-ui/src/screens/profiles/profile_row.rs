@@ -1,5 +1,8 @@
 use gpui::prelude::*;
-use gpui::{Anchor, AnyElement, Context, Div, FontWeight, Rgba, Stateful, div, transparent_black};
+use gpui::{
+    Anchor, AnyElement, Context, Div, ElementId, FontWeight, Rgba, SharedString, Stateful, div,
+    transparent_black,
+};
 use gpui_component::input::Input;
 
 use tartarust_ipc::{ProfileName, RemappedDevice, WindowClass};
@@ -114,13 +117,15 @@ impl Profiles {
         }
 
         let profile_name = name.clone();
-        let auto_switch = self.store.read(context).config.auto_switch;
+        let state = self.store.read(context);
+        let auto_switch = state.config.auto_switch;
+        let last_app = state.linkable_app(self.device).cloned();
         let enable_auto_switch = context.callback(|profiles: &mut Self, _, context| {
             profiles.set_auto_switch(true, context);
         });
         let cell = match linked_app {
             Some(app_name) => linked_app_chip(index, app_name),
-            None => add_link_button(index),
+            None => add_link_button(("profile-link-add", index), "+ Link app".into()),
         };
         let cell = match (auto_switch, linked_app) {
             (false, _) => cell
@@ -134,19 +139,28 @@ impl Profiles {
                     },
                 )),
             ),
-            (true, None) => cell
-                .cursor_pointer()
-                .hover(|style| {
-                    style
-                        .border_color(palette::rust())
-                        .text_color(palette::ink())
-                })
-                .on_click(
-                    context.callback(move |profiles: &mut Self, window, context| {
+            (true, None) => {
+                let last_app = last_app.map(|app| {
+                    let name = profile_name.clone();
+                    let label = format!("+ {app}").into();
+                    add_link_button(("profile-link-last", index), label).on_click(context.callback(
+                        move |profiles: &mut Self, _, context| {
+                            profiles.link_app(name.clone(), Some(app.clone()), context);
+                        },
+                    ))
+                });
+                let by_name = cell.on_click(context.callback(
+                    move |profiles: &mut Self, window, context| {
                         let name = profile_name.clone();
                         profiles.open_inline_edit(EditedField::LinkedApp, name, window, context);
-                    }),
-                ),
+                    },
+                ));
+                return row()
+                    .gap(scaled(6.))
+                    .child(by_name)
+                    .children(last_app)
+                    .into_any_element();
+            }
         };
         cell.into_any_element()
     }
@@ -280,9 +294,9 @@ fn linked_app_chip(index: usize, app_name: &WindowClass) -> Stateful<Div> {
         .child(div().min_w_0().truncate().child(app_name.to_string()))
 }
 
-fn add_link_button(index: usize) -> Stateful<Div> {
+fn add_link_button(element_id: impl Into<ElementId>, label: SharedString) -> Stateful<Div> {
     row()
-        .id(("profile-link-add", index))
+        .id(element_id)
         .h(scaled(28.))
         .px(scaled(10.))
         .control_corners()
@@ -291,5 +305,11 @@ fn add_link_button(index: usize) -> Stateful<Div> {
         .text_scaled(11.)
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(palette::dim())
-        .child("+ Link app")
+        .cursor_pointer()
+        .hover(|style| {
+            style
+                .border_color(palette::rust())
+                .text_color(palette::ink())
+        })
+        .child(div().min_w_0().truncate().child(label))
 }

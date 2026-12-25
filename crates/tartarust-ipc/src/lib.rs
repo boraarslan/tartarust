@@ -43,7 +43,7 @@ pub use tartarust_protocol::stored::{ScrollMode, StoredSetting};
 pub const BUILD_VERSION: &str = env!("TARTARUST_BUILD_VERSION");
 
 /// Raise it with every change to a message. `samples/` has the messages of this number.
-pub const PROTOCOL_VERSION: u32 = 11;
+pub const PROTOCOL_VERSION: u32 = 12;
 
 /// Daemons from this number on keep unsaved edits over a restart.
 const KEEPS_EDITS_SINCE: u32 = 10;
@@ -689,6 +689,10 @@ mod tests {
             Refusal::ProfileExists { name: name() },
             Refusal::ActiveProfile { name: name() },
             Refusal::StartProfile { name: name() },
+            Refusal::AppLinked {
+                app: "cs2".into(),
+                profile: name(),
+            },
             Refusal::NoSuchMacro { name: macro_name() },
             Refusal::MacroExists { name: macro_name() },
             Refusal::MacroDiffers { name: macro_name() },

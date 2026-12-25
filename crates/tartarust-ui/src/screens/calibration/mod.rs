@@ -310,6 +310,7 @@ impl Calibration {
             glyph: "⚠",
             headline,
             detail: detail.into(),
+            action: None,
         })
     }
 

@@ -101,6 +101,7 @@ pub struct Notice {
     pub glyph: &'static str,
     pub headline: &'static str,
     pub detail: SharedString,
+    pub action: Option<AnyElement>,
 }
 
 impl RenderOnce for Notice {
@@ -127,6 +128,10 @@ impl RenderOnce for Notice {
                             .child(self.headline),
                     )
                     .child(self.detail),
+            )
+            .children(
+                self.action
+                    .map(|action| div().flex_none().ml_auto().child(action)),
             )
     }
 }

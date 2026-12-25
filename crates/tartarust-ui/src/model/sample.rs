@@ -43,7 +43,9 @@ pub fn sample_state() -> DaemonState {
         settings: Settings::Loaded(Box::new(config)),
         unsaved: BTreeSet::new(),
         active_profile: "Shooter".into(),
-        focus: FocusState::default(),
+        focus: FocusState::Watching {
+            last_window: Some("cs2".into()),
+        },
         keypad: KeypadState {
             presence: KeypadPresence::Attached,
             firmware: Some("v1.02".into()),

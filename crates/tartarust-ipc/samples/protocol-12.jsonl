@@ -1,6 +1,6 @@
-{"kind":"hello","protocol":11}
-{"kind":"welcome","protocol":11,"build":"0.3.0 (abcdef012)"}
-{"kind":"version_mismatch","protocol":11,"build":"0.3.0 (abcdef012)"}
+{"kind":"hello","protocol":12}
+{"kind":"welcome","protocol":12,"build":"0.3.0 (abcdef012)"}
+{"kind":"version_mismatch","protocol":12,"build":"0.3.0 (abcdef012)"}
 {"kind":"subscribe"}
 {"kind":"watch_pressure","enabled":true}
 {"kind":"get_state"}
@@ -80,6 +80,7 @@
 {"kind":"refused","refusal":{"reason":"profile_exists","name":"x"}}
 {"kind":"refused","refusal":{"reason":"active_profile","name":"x"}}
 {"kind":"refused","refusal":{"reason":"start_profile","name":"x"}}
+{"kind":"refused","refusal":{"reason":"app_linked","app":"cs2","profile":"x"}}
 {"kind":"refused","refusal":{"reason":"no_such_macro","name":"x"}}
 {"kind":"refused","refusal":{"reason":"macro_exists","name":"x"}}
 {"kind":"refused","refusal":{"reason":"macro_differs","name":"x"}}

@@ -150,18 +150,21 @@ impl Shell {
         state: &AppState,
         context: &Context<Self>,
     ) -> Div {
-        let name = state.view(device).opened_profile.to_string();
+        let view = state.view(device);
+        let is_active = view.opened_profile == view.active_profile;
         let trigger = picker_trigger(
             "profile-picker",
-            name,
+            view.opened_profile.to_string(),
             context.callback(|shell: &mut Self, _, context| {
                 shell.toggle_menu(ShellMenu::Profiles, context);
             }),
         );
-        div()
+        let trigger = trigger.h(scaled(27.)).py_0().bg(palette::chassis());
+        row()
             .flex_none()
-            .min_w(scaled(120.))
-            .child(trigger.h(scaled(27.)).py_0().bg(palette::chassis()))
+            .gap(scaled(8.))
+            .child(status_led(is_active.then(palette::live)))
+            .child(div().min_w(scaled(120.)).child(trigger))
     }
 
     pub(super) fn profile_menu(
@@ -171,19 +174,25 @@ impl Shell {
         context: &Context<Self>,
     ) -> Option<Deferred> {
         let device = self.device.remapped()?;
-        let opened = &state.view(device).opened_profile;
+        let view = state.view(device);
         let options = state
             .profiles(device)
             .into_iter()
             .enumerate()
             .map(|(index, (name, _))| {
                 let profile = name.clone();
-                option_row(("profile-option", index), name.to_string(), name == opened).on_click(
-                    context.callback(move |shell: &mut Self, window, context| {
+                let is_opened = *name == view.opened_profile;
+                option_row(("profile-option", index), name.to_string(), is_opened)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .when(*name == view.active_profile, |option| {
+                        option.child(status_led(Some(palette::live())))
+                    })
+                    .on_click(context.callback(move |shell: &mut Self, window, context| {
                         shell.close_menu(window, context);
                         store::switch_profile(&shell.store, device, profile.clone(), context);
-                    }),
-                )
+                    }))
             });
 
         let list = option_list()

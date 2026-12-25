@@ -64,6 +64,7 @@ impl AppState {
 
     pub fn on_connected(&mut self, daemon_build: String) {
         self.daemon_build = Some(daemon_build);
+        self.start_failure = None;
         self.session.is_connected = true;
         self.enqueue(Request::Subscribe, None);
         if self.session.pressure_watcher.is_some() {
@@ -218,6 +219,7 @@ impl AppState {
         self.naga = daemon.naga.clone();
         self.dock = daemon.dock.clone();
         self.problems = daemon.problems.clone();
+        self.focus = daemon.focus.clone();
         let Settings::Loaded(config) = &daemon.settings else {
             return;
         };

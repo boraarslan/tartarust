@@ -143,6 +143,11 @@ pub enum Refusal {
     StartProfile {
         name: ProfileName,
     },
+    /// Another profile of the device is linked to the app, and only one can follow it.
+    AppLinked {
+        app: WindowClass,
+        profile: ProfileName,
+    },
     NoSuchMacro {
         name: MacroName,
     },
@@ -201,6 +206,9 @@ impl fmt::Display for Refusal {
             Refusal::ActiveProfile { name } => write!(formatter, "“{name}” is the active profile"),
             Refusal::StartProfile { name } => {
                 write!(formatter, "“{name}” is the profile for the start")
+            }
+            Refusal::AppLinked { app, profile } => {
+                write!(formatter, "“{app}” is already linked to “{profile}”")
             }
             Refusal::NoSuchMacro { name } => write!(formatter, "there is no macro “{name}”"),
             Refusal::MacroExists { name } => write!(formatter, "a macro “{name}” already exists"),
@@ -441,7 +449,20 @@ impl<Profile: DeviceProfile> Profiles<'_, Profile> {
                     &mut |action| !matches!(action, BindAction::SwitchProfile { name: target } if *target == name),
                 );
             }
-            ProfileChange::LinkApp { name, app } => *self.get(&name)?.linked_app_mut() = app,
+            ProfileChange::LinkApp { name, app } => {
+                for (other, profile) in self.profiles.iter_mut() {
+                    if *other != name
+                        && let Some(app) = &app
+                        && profile.linked_app_mut().as_ref() == Some(app)
+                    {
+                        return Err(Refusal::AppLinked {
+                            app: app.clone(),
+                            profile: other.clone(),
+                        });
+                    }
+                }
+                *self.get(&name)?.linked_app_mut() = app;
+            }
             ProfileChange::UseAtStart { name } => *self.default_profile = name,
         }
         Ok(())
@@ -629,6 +650,37 @@ mod tests {
             config.apply(rename),
             Err(Refusal::MacroExists { .. })
         ));
+    }
+
+    #[test]
+    fn an_app_has_one_profile_on_each_device() {
+        let link = |device, name: &str| Edit::Profile {
+            device,
+            change: ProfileChange::LinkApp {
+                name: name.into(),
+                app: Some("cs2".into()),
+            },
+        };
+        let mut config = config();
+        config
+            .apply(link(RemappedDevice::Tartarus, "game"))
+            .unwrap();
+        config
+            .apply(link(RemappedDevice::Tartarus, "game"))
+            .unwrap();
+        config.apply(link(RemappedDevice::Naga, "default")).unwrap();
+        assert_eq!(
+            config.apply(link(RemappedDevice::Tartarus, "default")),
+            Err(Refusal::AppLinked {
+                app: "cs2".into(),
+                profile: "game".into()
+            })
+        );
+
+        // An older version allowed it, and such a file still has to load.
+        let profiles = &mut config.tartarus.profiles;
+        profiles.get_mut("default").unwrap().linked_app = Some("cs2".into());
+        assert_eq!(Config::from_toml(&config.to_toml()), Ok(config));
     }
 
     #[test]
