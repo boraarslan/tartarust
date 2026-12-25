@@ -22,6 +22,8 @@ use crate::state::{ConfigFile, UnsavedEdits};
 
 /// How often unsaved edits are written at most, and the config file is looked at while there are some.
 const UNSAVED_PAUSE: Duration = Duration::from_secs(2);
+/// Starts every other program.
+pub const SCOPE_PROGRAM: &str = "systemd-run";
 
 pub enum ServiceRequest {
     /// Answered through [`EngineMessage::SaveFinished`], so that the engine knows what is
@@ -90,7 +92,7 @@ pub async fn run(
             }
             ServiceRequest::LaunchProgram(command_line) => {
                 let _ = engine_sender.send(match launch_program(&command_line) {
-                    Ok(()) => EngineMessage::ProgramStarted,
+                    Ok(name) => EngineMessage::ProgramStarted { name },
                     Err(problem) => EngineMessage::Problem(problem),
                 });
             }
@@ -149,9 +151,9 @@ async fn keep_edits(
     }
 }
 
-/// Looked up here and not by `systemd-run`, whose exit code does not tell a missing program from one
-/// that failed.
-fn launch_program(command_line: &[String]) -> Result<(), Problem> {
+/// Looked up here and not by [`SCOPE_PROGRAM`], whose exit code does not tell a missing program from one
+/// that failed. Returns the name of the program.
+fn launch_program(command_line: &[String]) -> Result<String, Problem> {
     let (name, arguments) = match command_line.split_first() {
         Some((name, arguments)) => (name.as_str(), arguments),
         None => ("", &[][..]),
@@ -163,25 +165,36 @@ fn launch_program(command_line: &[String]) -> Result<(), Problem> {
     };
 
     tracing::info!(?command_line, "launching program");
-    let mut command = Command::new("systemd-run");
+    let mut command = Command::new(SCOPE_PROGRAM);
     command
         .args(scope_arguments(&program, arguments))
+        // The daemon's own group gets the signals of a terminal that it was started from.
+        .process_group(0)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    match command.spawn() {
-        Ok(mut child) => {
-            // An exited child stays a zombie until it is waited for.
-            tokio::spawn(async move { child.wait().await });
-        }
-        Err(error) => {
-            tracing::error!(%error, ?command_line, "failed to run systemd-run");
-            return Err(Problem::ProgramNotFound {
-                name: "systemd-run".into(),
-            });
-        }
+        // Its errors go where the messages of the daemon go, which is the journal for the service.
+        .stderr(Stdio::inherit());
+    if let Some(home) = std::env::home_dir() {
+        command.current_dir(home);
     }
-    Ok(())
+    let mut child = command.spawn().map_err(|error| {
+        tracing::error!(%error, ?command_line, "failed to run {SCOPE_PROGRAM}");
+        Problem::ProgramNotFound {
+            name: SCOPE_PROGRAM.into(),
+        }
+    })?;
+
+    let started_name = name.to_owned();
+    tokio::spawn(async move {
+        match child.wait().await {
+            Ok(status) if !status.success() => {
+                tracing::warn!(name = started_name, %status, "a program ended with an error");
+            }
+            Ok(_) => {}
+            Err(error) => tracing::warn!(%error, "cannot wait for a program"),
+        }
+    });
+    Ok(name.to_owned())
 }
 
 /// In a scope of its own the program does not end with the daemon's service.

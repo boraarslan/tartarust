@@ -81,7 +81,9 @@ pub enum EngineMessage {
     Problem(Problem),
     /// Looking for the keypad found nothing to complain about.
     KeypadAbsent,
-    ProgramStarted,
+    ProgramStarted {
+        name: String,
+    },
     /// Whether someone else has changed the config file while something is unsaved.
     ConfigEditedByHand(bool),
 }

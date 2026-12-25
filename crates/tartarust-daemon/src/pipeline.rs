@@ -18,7 +18,7 @@ use crate::engine::{Command, Engine};
 use crate::ipc_server::{EngineMessage, Reply};
 use crate::key_machine::Frame;
 use crate::mouse_link::{LinkEvent, LinkMessage, Wishes};
-use crate::services::ServiceRequest;
+use crate::services::{SCOPE_PROGRAM, ServiceRequest};
 
 /// Writes to the virtual keyboard.
 pub type WriteFrame = Box<dyn FnMut(&[InputEvent]) -> io::Result<()> + Send>;
@@ -231,8 +231,11 @@ pub fn spawn_engine(
                     EngineMessage::ConfigEditedByHand(false) => {
                         engine.solve(|problem| *problem == Problem::ConfigEditedByHand);
                     }
-                    EngineMessage::ProgramStarted => {
-                        engine.solve(|problem| matches!(problem, Problem::ProgramNotFound { .. }));
+                    EngineMessage::ProgramStarted { name: started } => {
+                        engine.solve(|problem| {
+                            matches!(problem, Problem::ProgramNotFound { name }
+                                if [started.as_str(), SCOPE_PROGRAM].contains(&name.as_str()))
+                        });
                     }
                 }
                 outputs.publish(&engine);
