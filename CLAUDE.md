@@ -32,7 +32,7 @@ crates:
   `MINOR`. The `tartarust-ipc` wire schema is the compatibility surface between a
   running daemon and its clients. With every change to a message, raise
   `PROTOCOL_VERSION`, store its new samples (the failing test in `tartarust-ipc` says
-  how) and bump `MINOR`. The daemon turns away clients with another number, so restart
+  how) in place of the older ones, and bump `MINOR`. The daemon turns away clients with another number, so restart
   it after IPC changes.
 
 ## Common commands
@@ -59,8 +59,9 @@ cargo build --bin tartarust-ui && ./scripts/headless-screenshot.sh ./target/debu
   `TARTARUST_SOCKET`). Only grab the supported devices, matched by exact USB ID:
   the Tartarus Pro (`1532:0244`) and the Naga V3 Pro (`1532:00e7` cable,
   `1532:00e8` dongle, `1532:00a4` Mouse Dock Pro). Of the mouse and
-  the dock, the daemon opens only the keyboard node of the side plate (interface 2), never the pointer,
-  and it writes only live values. What the mouse has stored is changed by a save of the user and
+  the dock, the daemon opens the control node, the node with the notices, and the keyboard node of the side
+  plate (interface 2). It grabs only the last one, and never opens the event node of the pointer. By
+  itself it writes only live values. What the mouse has stored is changed by a save of the user and
   nothing else (`tartarust-protocol/src/stored.rs`), except the scroll mode, for which the mouse has a
   single value: a key bound to it changes that, as the mouse's own button does.
 - **Tests never type on the desktop.** Press a key of a uinput keyboard only after it was grabbed; the

@@ -14,5 +14,13 @@ spike/**/target
 .DS_Store
 
 # Agent-generated research / review notes (working documents, not source)
-/docs/research/
+/docs/research/*
+# What was found out about the devices is the source of the bytes in the code.
+!/docs/research/02-tartarus-pro-device.md
+!/docs/research/03-analog-actuation.md
+!/docs/research/04-headless.md
+!/docs/research/08-analog-handshake.md
+!/docs/research/09-lighting-modes-and-usb-raw-data.md
+!/docs/research/12-naga-v3-pro-handshake.md
+!/docs/research/13-tartarus-pro-recordings.md
 /docs/review/

@@ -37,7 +37,7 @@ This document covers what is new.
   Tartarus and the Naga. The selected key stays selected when the layer changes, and opening
   another device starts on Base.
 - In the Hypershift view, amber is an action set on Hypershift. Dim is a key that falls through
-  to its Base action, which matches `resolve` in the daemon's `engine.rs`.
+  to its Base action, which matches `Keymap` in the daemon's `key_machine.rs`.
 - Tartarus keys show the printed number (01 to 20) and what the key does now, instead of the
   default key name.
 - Keys are chosen from the searchable list in the side panel. No on-screen keyboard.

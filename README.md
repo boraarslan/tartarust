@@ -33,6 +33,8 @@ socket.
 - **Mouse Dock Pro** — its light, and pairing a mouse to it.
   The driver changes what the mouse and the dock do now, not what they have stored.
   DPI stages, polling rate and the like are stored in the mouse, and only by a save.
+  The scroll mode is the exception: the mouse has a single value for it, so a key that is
+  bound to it changes that one, as the mouse's own button does.
 - **Analog actuation** — per-key actuation points / dual-step, working out of
   the box: the byte→key map is a device-family constant and ships built into
   the daemon (see [`docs/research/03-analog-actuation.md`](docs/research/03-analog-actuation.md)).
@@ -102,7 +104,7 @@ The installed `tartarust-ui` integrates itself with the desktop on launch:
   (refreshed automatically if the binary moves). To (re)install explicitly
   without opening a window: `tartarust-ui install-desktop`.
 - **Daemon start** — if no daemon answers on the control socket, the UI asks
-  systemd to start the service. If that fails, the menu at the bottom left says why.
+  systemd to start the service. If that fails, the window says why.
 
 Opt-outs (set to `1`): `TARTARUST_UI_NO_DESKTOP_INSTALL` skips the entry/icon
 install, `TARTARUST_UI_NO_AUTOSTART` skips the daemon start (the headless screenshot
@@ -112,7 +114,7 @@ harness sets both).
 
 The control `hidraw` node, the keypad's `/dev/input/event*` nodes, and
 `/dev/uinput` are root-owned by default. Install the shipped udev rule to grant
-your user (via `uaccess`/`plugdev`) access:
+the user at the screen access. Any program of that user can then create key presses, too:
 
 ```sh
 sudo ./scripts/install-udev.sh     # installs docs/packaging/70-tartarust.rules

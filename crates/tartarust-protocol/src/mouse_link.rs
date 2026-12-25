@@ -52,9 +52,9 @@ pub fn get_firmware_version(address: Address) -> RazerReport {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Store {
-    /// What the device does now, until it sleeps or loses its power. The driver writes nothing else.
+    /// What the device does now, until it sleeps or loses its power.
     Live = NOSTORE,
-    /// What it does after that.
+    /// What it does after that. Only `stored.rs` writes it, for a save of the user.
     Stored = 0x01,
 }
 
