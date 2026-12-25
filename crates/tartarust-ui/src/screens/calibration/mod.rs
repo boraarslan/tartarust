@@ -278,9 +278,13 @@ impl Calibration {
             return None;
         }
         let (headline, detail) = match (state.config.tartarus.input_mode, state.keypad.presence) {
+            (InputMode::Digital, _) if state.unsaved => (
+                "Analog mode is off",
+                " — press Save first. Then set input_mode = \"analog\" in the config file and restart the daemon.",
+            ),
             (InputMode::Digital, _) => (
                 "Analog mode is off",
-                " — set input_mode = \"analog\" in the config file.",
+                " — set input_mode = \"analog\" in the config file and restart the daemon.",
             ),
             (InputMode::Analog, KeypadPresence::Attached) => (
                 "The keypad sends no pressure",

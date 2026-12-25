@@ -82,6 +82,8 @@ pub enum EngineMessage {
     /// Looking for the keypad found nothing to complain about.
     KeypadAbsent,
     ProgramStarted,
+    /// Whether someone else has changed the config file while something is unsaved.
+    ConfigEditedByHand(bool),
 }
 
 /// Probing, unlinking and binding is check-then-act, so an flock on a sidecar

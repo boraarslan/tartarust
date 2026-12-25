@@ -25,6 +25,7 @@ use crate::link::AnalogLink;
 use crate::mouse_link::{LinkEvent, MouseReport, NagaWishes, Wishes};
 use crate::selection::ProfileSelection;
 use crate::settings::SettingsStore;
+use crate::state::UnsavedEdits;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
@@ -109,6 +110,19 @@ impl Engine {
             problems: Vec::new(),
             key_delays: KeyDelayHistogram::default(),
         }
+    }
+
+    /// Starts with edits that an earlier daemon had not saved.
+    pub fn with_edits(edits: UnsavedEdits, saved: Config) -> Self {
+        let mut engine = Engine::new(edits.live);
+        engine.settings.mark_saved(saved);
+        let waiting = edits.waiting.into_iter();
+        let waiting = waiting.map(|setting| WaitingSetting {
+            setting,
+            failure: None,
+        });
+        engine.waiting = waiting.collect();
+        engine
     }
 
     pub fn attach(

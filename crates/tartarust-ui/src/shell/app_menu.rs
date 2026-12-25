@@ -28,12 +28,12 @@ impl Shell {
         let version = match (&state.link, &state.daemon_build) {
             (Link::Live | Link::BrokenConfig { .. }, Some(build)) => build.clone(),
             (Link::Sample, _) => "Sample data".into(),
-            (Link::OutdatedDaemon | Link::OutdatedClient, _) => "Another version".into(),
+            (Link::OutdatedDaemon { .. } | Link::OutdatedClient, _) => "Another version".into(),
             _ => "Not running".into(),
         };
-        let restart = match (is_offline, state.unsaved) {
+        let restart = match (is_offline, state.restart_sets_edits_aside()) {
             (true, _) => "Start daemon",
-            (false, true) => "Discard edits and restart",
+            (false, true) => "Set edits aside and restart",
             (false, false) => "Restart daemon",
         };
         let daemon = row()
@@ -72,7 +72,7 @@ impl Shell {
 fn lamp(link: &Link) -> Option<Rgba> {
     match link {
         Link::Live => Some(palette::live()),
-        Link::BrokenConfig { .. } | Link::OutdatedDaemon | Link::OutdatedClient => {
+        Link::BrokenConfig { .. } | Link::OutdatedDaemon { .. } | Link::OutdatedClient => {
             Some(palette::amber())
         }
         Link::Connecting | Link::Offline | Link::Sample => None,

@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 
 use evdev::uinput::VirtualDevice;
 use evdev::{AttributeSet, Device, EventType, InputEvent, KeyCode, KeyEvent};
-use tokio::sync::watch;
+use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::{oneshot, watch};
 
 use tartarust_daemon::controls::{ControlEvent, HoldKey, keypad_control};
 use tartarust_daemon::engine::Engine;
@@ -20,7 +21,7 @@ use tartarust_daemon::link::{Link, LinkParts};
 use tartarust_daemon::mouse_link::Wishes;
 use tartarust_daemon::output;
 use tartarust_daemon::pipeline::{self, EngineOutputs};
-use tartarust_daemon::services;
+use tartarust_daemon::services::{self, ServiceRequest};
 use tartarust_daemon::state::ConfigFile;
 use tartarust_hid::fake::FakeKeypad;
 use tartarust_hid::{AnalogReader, Transport};
@@ -276,6 +277,7 @@ pub struct TestDaemon {
     pub keypad: FakeKeypad,
     pub pressures: watch::Sender<Pressures>,
     pub socket: PathBuf,
+    services: UnboundedSender<ServiceRequest>,
     directory: PathBuf,
 }
 
@@ -293,6 +295,7 @@ impl TestDaemon {
         let (pressures, pressure_receiver) = watch::channel([0; _]);
         let engine = Engine::new(config);
         let (state_sender, state) = watch::channel(Arc::new(engine.state()));
+        let services = service_sender.clone();
         let outputs = EngineOutputs {
             write_frame: Some(Box::new(move |frame: &[InputEvent]| {
                 let _ = frame_sender.send(frame.to_vec());
@@ -327,6 +330,7 @@ impl TestDaemon {
                     service_receiver,
                     config_file,
                     server_sender.clone(),
+                    state.clone(),
                 ));
                 let (listener, _lock) = ipc_server::bind(&socket).await.expect("bind socket");
                 ready_sender.send(()).expect("the test waits for this");
@@ -346,8 +350,16 @@ impl TestDaemon {
             keypad,
             pressures,
             socket: directory.join("socket"),
+            services,
             directory,
         }
+    }
+
+    /// Lets the services finish, as at the end of the real daemon.
+    pub fn finish(&self) {
+        let (done_sender, done) = oneshot::channel();
+        let _ = self.services.send(ServiceRequest::Finish(done_sender));
+        done.blocking_recv().expect("the services run");
     }
 
     pub fn config_path(&self) -> PathBuf {

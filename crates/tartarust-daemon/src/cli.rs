@@ -137,8 +137,15 @@ fn run(config_path: Option<PathBuf>) -> Result<()> {
     let (service_sender, service_receiver) = tokio::sync::mpsc::unbounded_channel();
     let input_mode = config.tartarus.input_mode;
     let tray_enabled = config.tray;
-    let mut engine = Engine::new(config);
+    let (edits, problem) = config_file.restore_edits();
+    let mut engine = match edits {
+        Some(edits) => Engine::with_edits(edits, config),
+        None => Engine::new(config),
+    };
     engine.settings.invalid = invalid_settings;
+    if let Some(problem) = problem {
+        engine.report(problem);
+    }
     let (state_sender, state) = watch::channel(Arc::new(engine.state()));
     let outputs = EngineOutputs {
         write_frame: None,
@@ -161,6 +168,7 @@ fn run(config_path: Option<PathBuf>) -> Result<()> {
             service_receiver,
             config_file,
             engine_sender.clone(),
+            state.clone(),
         ));
         let sources = Sources {
             engine_sender: engine_sender.clone(),

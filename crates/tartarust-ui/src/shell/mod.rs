@@ -199,10 +199,6 @@ fn link_notice(state: &AppState) -> Option<Notice> {
     let (headline, detail) = match &state.link {
         Link::Live | Link::Sample => return None,
         Link::Connecting => ("Connecting to the daemon", String::new()),
-        Link::Offline if state.unsaved => (
-            "The daemon does not run",
-            " — start it from the ☰ menu. Edits that were not saved are lost.".into(),
-        ),
         Link::Offline => (
             "The daemon does not run",
             " — start it from the ☰ menu.".into(),
@@ -214,9 +210,13 @@ fn link_notice(state: &AppState) -> Option<Notice> {
                 format!(" — {place}{reason}. Repair it, then restart the daemon."),
             )
         }
-        Link::OutdatedDaemon => (
+        Link::OutdatedDaemon { keeps_edits } => (
             "The running daemon is older than this app",
-            " — restart it from the ☰ menu.".into(),
+            match keeps_edits {
+                true => " — restart it from the ☰ menu.",
+                false => " — restart it from the ☰ menu. Edits that were not saved are lost.",
+            }
+            .into(),
         ),
         Link::OutdatedClient => (
             "This app is older than the running daemon",

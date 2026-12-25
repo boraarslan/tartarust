@@ -45,7 +45,9 @@ pub fn connect(store: &Entity<AppState>, app_context: &mut App) {
                         Link::Offline
                     }
                     Err(ConnectError::Unreachable(_)) => Link::Offline,
-                    Err(ConnectError::OutdatedDaemon) => Link::OutdatedDaemon,
+                    Err(ConnectError::OutdatedDaemon { keeps_edits }) => {
+                        Link::OutdatedDaemon { keeps_edits }
+                    }
                     Err(ConnectError::OutdatedClient) => Link::OutdatedClient,
                 };
 
@@ -222,7 +224,7 @@ pub fn watch_pressure(store: &Entity<AppState>, app_context: &mut App) -> Receiv
     pressures
 }
 
-/// Also starts a daemon that does not run. Unsaved edits are lost.
+/// Also starts a daemon that does not run.
 pub fn restart_daemon(store: &Entity<AppState>, app_context: &mut App) {
     let store = store.clone();
     app_context

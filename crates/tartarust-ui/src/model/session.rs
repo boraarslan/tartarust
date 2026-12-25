@@ -21,7 +21,10 @@ pub enum Link {
         reason: String,
     },
     Offline,
-    OutdatedDaemon,
+    OutdatedDaemon {
+        /// Whether a restart brings its unsaved edits back.
+        keeps_edits: bool,
+    },
     OutdatedClient,
     /// For the screenshot harness. There is no daemon, and edits only change the sample.
     Sample,

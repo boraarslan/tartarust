@@ -6,17 +6,22 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use tokio::process::Command;
 use tokio::sync::mpsc::UnboundedReceiver;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
+use tokio::time::MissedTickBehavior;
 
-use tartarust_ipc::Problem;
 use tartarust_ipc::config::Config;
+use tartarust_ipc::{DaemonState, Problem, Settings};
 
 use crate::battery;
 use crate::ipc_server::{EngineMessage, Reply};
-use crate::state::ConfigFile;
+use crate::state::{ConfigFile, UnsavedEdits};
+
+/// How often unsaved edits are written at most, and the config file is looked at while there are some.
+const UNSAVED_PAUSE: Duration = Duration::from_secs(2);
 
 pub enum ServiceRequest {
     /// Answered through [`EngineMessage::SaveFinished`], so that the engine knows what is
@@ -32,14 +37,36 @@ pub enum ServiceRequest {
     Finish(oneshot::Sender<()>),
 }
 
-/// Handles one request after another, so a later save always writes the later config.
+/// Handles one request after another, so a later save always writes the later config. In between, it
+/// keeps the unsaved edits on disk.
 pub async fn run(
     mut requests: UnboundedReceiver<ServiceRequest>,
     config_file: ConfigFile,
     engine_sender: Sender<EngineMessage>,
+    mut state: watch::Receiver<Arc<DaemonState>>,
 ) {
     let config_file = Arc::new(Mutex::new(config_file));
-    while let Some(request) = requests.recv().await {
+    let mut unsaved_tick = tokio::time::interval(UNSAVED_PAUSE);
+    unsaved_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    state.mark_changed();
+    loop {
+        let is_unsaved = state.borrow().unsaved;
+        let request = tokio::select! {
+            request = requests.recv() => match request {
+                Some(request) => request,
+                None => return,
+            },
+            _ = unsaved_tick.tick(), if is_unsaved => {
+                keep_edits(&config_file, &state, &engine_sender).await;
+                continue;
+            }
+            Ok(()) = state.changed() => {
+                if !state.borrow_and_update().unsaved {
+                    keep_edits(&config_file, &state, &engine_sender).await;
+                }
+                continue;
+            }
+        };
         match request {
             ServiceRequest::Save {
                 config,
@@ -77,9 +104,44 @@ pub async fn run(
                 });
             }
             ServiceRequest::Finish(done_sender) => {
+                keep_edits(&config_file, &state, &engine_sender).await;
                 let _ = done_sender.send(());
             }
         }
+    }
+}
+
+/// Also tells the engine whether the user has changed the config file since the daemon read it, which
+/// only matters while something is unsaved.
+async fn keep_edits(
+    config_file: &Arc<Mutex<ConfigFile>>,
+    state: &watch::Receiver<Arc<DaemonState>>,
+    engine_sender: &Sender<EngineMessage>,
+) {
+    let state = state.borrow().clone();
+    let Settings::Loaded(live) = &state.settings else {
+        return;
+    };
+    let edits = state.unsaved.then(|| UnsavedEdits {
+        live: (**live).clone(),
+        waiting: {
+            let waiting = state.naga.waiting.iter();
+            waiting.map(|waiting| waiting.setting.clone()).collect()
+        },
+    });
+
+    let file = config_file.clone();
+    let is_unsaved = state.unsaved;
+    let work = tokio::task::spawn_blocking(move || {
+        let mut file = file.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Err(error) = file.keep_edits(edits) {
+            tracing::error!(%error, "cannot keep the unsaved edits on disk");
+        }
+        is_unsaved && file.is_edited_by_hand()
+    });
+    let is_edited = work.await.unwrap_or(false);
+    if is_edited != state.problems.contains(&Problem::ConfigEditedByHand) {
+        let _ = engine_sender.send(EngineMessage::ConfigEditedByHand(is_edited));
     }
 }
 

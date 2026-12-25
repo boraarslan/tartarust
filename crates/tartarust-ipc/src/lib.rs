@@ -41,7 +41,10 @@ pub use tartarust_protocol::stored::{ScrollMode, StoredSetting};
 pub const BUILD_VERSION: &str = env!("TARTARUST_BUILD_VERSION");
 
 /// Raise it with every change to a message. `samples/` has the messages of this number.
-pub const PROTOCOL_VERSION: u32 = 9;
+pub const PROTOCOL_VERSION: u32 = 10;
+
+/// Daemons from this number on keep unsaved edits over a restart.
+const KEEPS_EDITS_SINCE: u32 = 10;
 
 /// What the desktop calls the window of the UI.
 pub const UI_WINDOW_CLASS: &str = "tartarust-ui";
@@ -305,6 +308,14 @@ pub enum Problem {
     ProgramNotFound {
         name: String,
     },
+    /// While something is unsaved. A save would replace what the user wrote.
+    ConfigEditedByHand,
+    /// The config file had changed when the daemon started with unsaved edits. Shows until the next
+    /// save.
+    EditsSetAside {
+        /// The file they are in.
+        copy: String,
+    },
 }
 
 impl std::fmt::Display for Problem {
@@ -332,6 +343,13 @@ impl std::fmt::Display for Problem {
             Problem::ProgramNotFound { name } => {
                 write!(formatter, "the program “{name}” was not found")
             }
+            Problem::ConfigEditedByHand => formatter.write_str(
+                "the config file was changed by hand: restart the daemon to use it, or save to replace it",
+            ),
+            Problem::EditsSetAside { copy } => write!(
+                formatter,
+                "the config file was changed, so the unsaved edits are only in {copy}"
+            ),
         }
     }
 }
@@ -774,6 +792,8 @@ mod tests {
                     },
                     Problem::NoPressure,
                     Problem::ProgramNotFound { name: "x".into() },
+                    Problem::ConfigEditedByHand,
+                    Problem::EditsSetAside { copy: "x".into() },
                 ],
             ),
             state(

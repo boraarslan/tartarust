@@ -85,10 +85,16 @@ fn summary(state: &DaemonState) -> String {
     match (&state.settings, state.problems.first()) {
         (Settings::Invalid { reason, .. }, _) => format!("The config file is broken: {reason}"),
         (_, Some(problem)) => problem.to_string(),
-        (_, None) if state.keypad.presence == KeypadPresence::Attached => {
-            format!("Profile {}", state.active_profile)
+        (_, None) => {
+            let keypad = match state.keypad.presence {
+                KeypadPresence::Attached => format!("Profile {}", state.active_profile),
+                KeypadPresence::KeyHeld | KeypadPresence::Absent => "No keypad".into(),
+            };
+            match state.unsaved {
+                true => format!("{keypad}, unsaved edits"),
+                false => keypad,
+            }
         }
-        (_, None) => "No keypad".into(),
     }
 }
 

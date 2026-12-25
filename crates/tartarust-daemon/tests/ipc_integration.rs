@@ -8,6 +8,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use tartarust_daemon::engine::Engine;
 use tartarust_daemon::input;
 use tartarust_daemon::ipc_server::EngineMessage;
 use tartarust_daemon::mouse_link::{LinkParts, MouseLinkThread};
@@ -18,8 +19,8 @@ use tartarust_ipc::client::Client;
 use tartarust_ipc::config::Config;
 use tartarust_ipc::{
     BindAction, ControlId, Edit, Effect, GreetingReply, Layer, LiveLightTarget, MAX_LINE_BYTES,
-    MouseLink, NagaPresence, PROTOCOL_VERSION, Pairing, ProfileChange, Refusal, RemappedDevice,
-    Request, ServerMessage, Settings, StoreFailure, StoredSetting,
+    MouseLink, NagaPresence, PROTOCOL_VERSION, Pairing, Problem, ProfileChange, Refusal,
+    RemappedDevice, Request, ServerMessage, Settings, StoreFailure, StoredSetting,
 };
 use tartarust_protocol::{device, lighting};
 
@@ -65,6 +66,52 @@ fn answer_to_first_line(socket: &Path, line: &str) -> String {
     let mut answer = String::new();
     stream.read_to_string(&mut answer).expect("read to the end");
     answer
+}
+
+#[test]
+fn unsaved_edits_survive_the_end_of_the_daemon() {
+    let daemon = start("unsaved-edits");
+    let sleep = StoredSetting::SleepAfter { seconds: 120 };
+    ask(&daemon.socket, &disable_thumb_button()).unwrap();
+    ask(&daemon.socket, &Request::SetStored(sleep)).unwrap();
+    daemon.finish();
+    let before = state(&daemon.socket);
+
+    let restore = || {
+        let (file, saved) = ConfigFile::open(daemon.config_path());
+        let (edits, problem) = file.restore_edits();
+        assert_eq!(problem, None);
+        Some(Engine::with_edits(edits?, saved.unwrap()).state())
+    };
+    let after = restore().expect("there are edits");
+    assert!(after.unsaved);
+    assert_eq!(after.settings, before.settings);
+    assert_eq!(after.naga.waiting, before.naga.waiting);
+
+    ask(&daemon.socket, &Request::Discard).unwrap();
+    daemon.finish();
+    assert_eq!(restore(), None);
+}
+
+#[test]
+fn a_config_changed_by_hand_is_told_and_not_overwritten_at_once() {
+    let daemon = start("changed-by-hand");
+    ask(&daemon.socket, &disable_thumb_button()).unwrap();
+    let is_told = || {
+        let problems = state(&daemon.socket).problems;
+        problems.contains(&Problem::ConfigEditedByHand)
+    };
+    let by_hand = "# mine\nversion = 2\n";
+    std::fs::write(daemon.config_path(), by_hand).unwrap();
+    wait_until("the message", is_told);
+
+    let refusal = ask(&daemon.socket, &Request::Save).unwrap_err();
+    assert!(matches!(refusal, Refusal::SaveFailed { .. }));
+    let kept = std::fs::read_to_string(daemon.config_path()).unwrap();
+    assert_eq!(kept, by_hand);
+    ask(&daemon.socket, &Request::Save).unwrap();
+    assert!(!is_told());
+    assert!(!state(&daemon.socket).unsaved);
 }
 
 #[test]

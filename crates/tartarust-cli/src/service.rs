@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use clap::Subcommand;
 
+use tartarust_ipc::Problem;
 use tartarust_ipc::client::{Client, ConnectError};
 use tartarust_ipc::service::{self, ServiceAction, UNIT_NAME};
 
@@ -30,15 +31,23 @@ pub fn run(command: ServiceCommand) -> Result<()> {
         );
     }
     let warning = match connection {
-        Ok(mut daemon) => daemon
-            .state()?
-            .unsaved
-            .then_some("The daemon has unsaved edits, which a restart discards."),
-        Err(ConnectError::Unreachable(_)) => None,
-        Err(ConnectError::OutdatedDaemon | ConnectError::OutdatedClient) => Some(
-            "The daemon has another version than this program. If it has unsaved edits, a restart \
-             discards them.",
+        Ok(mut daemon) => {
+            let state = daemon.state()?;
+            let is_edited = state.problems.contains(&Problem::ConfigEditedByHand);
+            (state.unsaved && is_edited).then_some(
+                "The config file was changed by hand. A restart uses it and puts the unsaved edits \
+                 into a copy.",
+            )
+        }
+        Err(ConnectError::OutdatedDaemon { keeps_edits: false }) => Some(
+            "The daemon is older than this program. If it has unsaved edits, a restart discards \
+             them.",
         ),
+        Err(
+            ConnectError::Unreachable(_)
+            | ConnectError::OutdatedDaemon { keeps_edits: true }
+            | ConnectError::OutdatedClient,
+        ) => None,
     };
     if let Some(warning) = warning
         && !confirm(warning)?

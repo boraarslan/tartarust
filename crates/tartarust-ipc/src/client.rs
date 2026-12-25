@@ -8,7 +8,9 @@ use std::time::Duration;
 
 use serde::Serialize;
 
-use crate::{Greeting, GreetingReply, PROTOCOL_VERSION, Refusal, Request, ServerMessage};
+use crate::{
+    Greeting, GreetingReply, KEEPS_EDITS_SINCE, PROTOCOL_VERSION, Refusal, Request, ServerMessage,
+};
 
 /// A daemon that accepts a connection and then hangs must not hold its client.
 pub const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -17,7 +19,10 @@ pub const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 pub enum ConnectError {
     Unreachable(io::Error),
     /// The running daemon is older than this program.
-    OutdatedDaemon,
+    OutdatedDaemon {
+        /// Whether a restart brings its unsaved edits back.
+        keeps_edits: bool,
+    },
     /// This program is older than the running daemon.
     OutdatedClient,
 }
@@ -28,7 +33,7 @@ impl fmt::Display for ConnectError {
             ConnectError::Unreachable(error) => {
                 write!(formatter, "cannot reach the daemon: {error}")
             }
-            ConnectError::OutdatedDaemon => formatter.write_str(
+            ConnectError::OutdatedDaemon { .. } => formatter.write_str(
                 "the running daemon is older than this program: run `tartarust service restart`",
             ),
             ConnectError::OutdatedClient => {
@@ -77,7 +82,12 @@ impl Client {
             Ok(GreetingReply::VersionMismatch { protocol, .. }) if protocol > PROTOCOL_VERSION => {
                 Err(ConnectError::OutdatedClient)
             }
-            Ok(GreetingReply::VersionMismatch { .. }) | Err(_) => Err(ConnectError::OutdatedDaemon),
+            Ok(GreetingReply::VersionMismatch { protocol, .. }) => {
+                Err(ConnectError::OutdatedDaemon {
+                    keeps_edits: protocol >= KEEPS_EDITS_SINCE,
+                })
+            }
+            Err(_) => Err(ConnectError::OutdatedDaemon { keeps_edits: false }),
         }
     }
 
@@ -173,13 +183,13 @@ mod tests {
             Err(ConnectError::OutdatedClient)
         ));
         assert!(matches!(
-            connect_to_daemon_with("older", &mismatch(PROTOCOL_VERSION - 1)),
-            Err(ConnectError::OutdatedDaemon)
+            connect_to_daemon_with("older", &mismatch(KEEPS_EDITS_SINCE - 1)),
+            Err(ConnectError::OutdatedDaemon { keeps_edits: false })
         ));
         let before_the_greeting = r#"{"kind":"error","message":"malformed request"}"#;
         assert!(matches!(
             connect_to_daemon_with("ancient", before_the_greeting),
-            Err(ConnectError::OutdatedDaemon)
+            Err(ConnectError::OutdatedDaemon { keeps_edits: false })
         ));
     }
 }

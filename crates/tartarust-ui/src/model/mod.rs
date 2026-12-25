@@ -148,6 +148,11 @@ impl AppState {
         }
     }
 
+    /// A restart then uses the changed config file, and the edits go into a copy.
+    pub fn restart_sets_edits_aside(&self) -> bool {
+        self.unsaved && self.problems.contains(&Problem::ConfigEditedByHand)
+    }
+
     /// The opened one of the keypad.
     pub fn profile(&self) -> &Profile {
         &self.config.tartarus.profiles[&self.keypad_view.opened_profile]

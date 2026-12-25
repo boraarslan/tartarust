@@ -114,6 +114,14 @@ pub fn spawn_engine(
                         let outcome = outcome
                             .map(|written| engine.settings.mark_saved(*written))
                             .map_err(|detail| Refusal::SaveFailed { detail });
+                        if outcome.is_ok() {
+                            engine.solve(|problem| {
+                                matches!(
+                                    problem,
+                                    Problem::ConfigEditedByHand | Problem::EditsSetAside { .. }
+                                )
+                            });
+                        }
                         let waiting = engine.waiting_settings();
                         if outcome.is_ok() && !waiting.is_empty() {
                             outputs.store_in_mouse(&mut engine, waiting, reply_sender);
@@ -211,6 +219,12 @@ pub fn spawn_engine(
                     EngineMessage::Problem(problem) => engine.report(problem),
                     EngineMessage::KeypadAbsent => {
                         engine.solve(|problem| matches!(problem, Problem::KeypadUnusable { .. }));
+                    }
+                    EngineMessage::ConfigEditedByHand(true) => {
+                        engine.report(Problem::ConfigEditedByHand);
+                    }
+                    EngineMessage::ConfigEditedByHand(false) => {
+                        engine.solve(|problem| *problem == Problem::ConfigEditedByHand);
                     }
                     EngineMessage::ProgramStarted => {
                         engine.solve(|problem| matches!(problem, Problem::ProgramNotFound { .. }));
