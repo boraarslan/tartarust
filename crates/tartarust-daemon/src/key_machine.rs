@@ -74,13 +74,21 @@ impl<'config> Keymap<'config> {
     }
 }
 
+/// What a key that is down has started.
+#[derive(Default)]
+struct Hold {
+    outputs: Vec<KeyCode>,
+    /// For when the key goes down further.
+    second_step: Option<KeyCode>,
+}
+
 #[derive(Default)]
 pub struct KeyMachine {
     /// A set, so that releasing one of two Hypershift keys leaves the layer active.
     hypershift_held_by: HashSet<HoldKey>,
     /// A press resolves its bind once and the release replays these outputs, so a profile
     /// or layer change in between cannot strand a key.
-    held: HashMap<HoldKey, Vec<KeyCode>>,
+    held: HashMap<HoldKey, Hold>,
     /// An output held by several controls or macros goes up with the last one.
     output_counts: HashMap<KeyCode, u32>,
     playbacks: Vec<Playback>,
@@ -145,7 +153,7 @@ impl KeyMachine {
         let held_keys = self
             .held
             .extract_if(|key, _| key.link == link)
-            .flat_map(|(_, outputs)| outputs.into_iter().rev());
+            .flat_map(|(_, hold)| hold.outputs.into_iter().rev());
         let outputs: Vec<KeyCode> = macro_keys.chain(held_keys).collect();
 
         let mut frame = Frame::new();
@@ -214,6 +222,23 @@ impl KeyMachine {
             return;
         }
 
+        let mut hold = Hold::default();
+        if key.stage == Stage::Second {
+            let first = HoldKey {
+                stage: Stage::First,
+                ..key
+            };
+            let first = self.held.get(&first);
+            hold.outputs
+                .extend(first.and_then(|first| first.second_step));
+            return self.hold(key, hold, outcome);
+        }
+        let bind = keymap.bind(key.control, self.is_hypershift_held());
+        if bind != Some(&BindAction::Disable) {
+            let second_step = keymap.second_step(key.control);
+            hold.second_step = second_step.map(|step| step.key.code());
+        }
+
         // Before any bind is looked up, so that it also works after a profile switch.
         let stopped: Vec<Playback> = self
             .playbacks
@@ -223,22 +248,17 @@ impl KeyMachine {
             for playback in stopped {
                 self.end(playback, &mut outcome.frames);
             }
-            self.held.insert(key, Vec::new());
-            return;
+            return self.hold(key, hold, outcome);
         }
 
-        let mut frame = Frame::new();
-        let mut pressed = Vec::new();
-        match keymap.bind(key.control, self.is_hypershift_held()) {
-            _ if key.stage == Stage::Second => {
-                let second_step = keymap.second_step(key.control);
-                pressed.extend(second_step.map(|step| step.key.code()));
-            }
+        match bind {
             Some(BindAction::Hypershift) => {
                 self.hypershift_held_by.insert(key);
             }
-            Some(BindAction::Key { keys }) => pressed.extend(keys.iter().map(|key| key.code())),
-            Some(BindAction::MouseButton { button }) => pressed.push(button.code()),
+            Some(BindAction::Key { keys }) => {
+                hold.outputs.extend(keys.iter().map(|key| key.code()));
+            }
+            Some(BindAction::MouseButton { button }) => hold.outputs.push(button.code()),
             Some(BindAction::Macro { name }) => match keymap.macros.get(name) {
                 Some(definition) => {
                     let playback = Playback::new(&definition.steps, key, now);
@@ -261,21 +281,26 @@ impl KeyMachine {
                 outcome.commands.push(KeyCommand::ChangeMouse(*action));
             }
             Some(BindAction::Disable) => {}
-            Some(BindAction::Passthrough) | None => pressed.extend(own_key(key.control)),
+            Some(BindAction::Passthrough) | None => hold.outputs.extend(own_key(key.control)),
         }
+        self.hold(key, hold, outcome);
+    }
 
-        for code in &pressed {
+    fn hold(&mut self, key: HoldKey, hold: Hold, outcome: &mut KeyOutcome) {
+        let mut frame = Frame::new();
+        for code in &hold.outputs {
             self.press_output(*code, &mut frame);
         }
         push_frame(&mut outcome.frames, frame);
-        self.held.insert(key, pressed);
+        self.held.insert(key, hold);
     }
 
     fn on_release(&mut self, key: HoldKey, outcome: &mut KeyOutcome) {
         self.hypershift_held_by.remove(&key);
 
         let mut frame = Frame::new();
-        for code in self.held.remove(&key).into_iter().flatten().rev() {
+        let hold = self.held.remove(&key).unwrap_or_default();
+        for code in hold.outputs.into_iter().rev() {
             self.release_output(code, &mut frame);
         }
         push_frame(&mut outcome.frames, frame);

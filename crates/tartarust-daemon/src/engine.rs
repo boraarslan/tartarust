@@ -1187,6 +1187,35 @@ mod tests {
     }
 
     #[test]
+    fn a_second_step_belongs_to_the_press_of_the_first() {
+        let deep_key = |action| Profile {
+            base: BTreeMap::from([(control("KEY_A"), action)]),
+            actuation: deep_shift("KEY_A"),
+            ..Profile::default()
+        };
+        let disabled = config_with("one", vec![("one", deep_key(BindAction::Disable))]);
+        let mut engine = Engine::new(disabled);
+        engine.key(KeyCode::KEY_A, 1);
+        let deep = engine.on_control(deep_press(KeyCode::KEY_A, true), Instant::now());
+        assert!(deep.frames.is_empty(), "a disabled key stays silent");
+
+        let switch = |name: &str| BindAction::SwitchProfile { name: name.into() };
+        let plain = Profile {
+            actuation: BTreeMap::new(),
+            ..deep_key(switch("deep"))
+        };
+        let profiles = vec![("plain", plain), ("deep", deep_key(switch("plain")))];
+        let mut engine = Engine::new(config_with("plain", profiles));
+        for expected in [vec![], vec![(KeyCode::KEY_LEFTSHIFT.0, 1)]] {
+            engine.key(KeyCode::KEY_A, 1);
+            let deep = engine.on_control(deep_press(KeyCode::KEY_A, true), Instant::now());
+            assert_eq!(emitted_keys(&deep), expected, "of the profile at the press");
+            engine.on_control(deep_press(KeyCode::KEY_A, false), Instant::now());
+            engine.key(KeyCode::KEY_A, 0);
+        }
+    }
+
+    #[test]
     fn only_another_profile_sets_the_light() {
         let mut engine = auto_switch_engine(false);
         let focus = |engine: &mut Engine, class: &str| {
