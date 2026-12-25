@@ -40,7 +40,7 @@ pub use tartarust_protocol::stored::{ScrollMode, StoredSetting};
 /// The version and the commit it was built from.
 pub const BUILD_VERSION: &str = env!("TARTARUST_BUILD_VERSION");
 
-/// Raise it with every change to a message. `samples/` has one file per number.
+/// Raise it with every change to a message. `samples/` has the messages of this number.
 pub const PROTOCOL_VERSION: u32 = 9;
 
 /// What the desktop calls the window of the UI.
@@ -349,9 +349,12 @@ pub struct KeyDelays {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde::de::DeserializeOwned;
+    use crate::config::{InputMode, NagaConfig, TartarusConfig};
+    use crate::model::NagaProfile;
+    use serde::de::value::{MapDeserializer, StrDeserializer};
+    use serde::de::{self, DeserializeOwned};
     use std::collections::BTreeMap;
-    use std::fmt::Debug;
+    use std::fmt::{self, Debug};
 
     /// Writes the messages one per line and checks that they read back.
     fn render<Message>(messages: impl IntoIterator<Item = Message>) -> String
@@ -367,6 +370,89 @@ mod tests {
                 line + "\n"
             })
             .collect()
+    }
+
+    /// Keeps the names that serde lists when it does not know a variant.
+    #[derive(Debug)]
+    struct KnownVariants(&'static [&'static str]);
+
+    impl fmt::Display for KnownVariants {
+        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(formatter, "{:?}", self.0)
+        }
+    }
+
+    impl std::error::Error for KnownVariants {}
+
+    impl de::Error for KnownVariants {
+        fn custom<Message: fmt::Display>(message: Message) -> Self {
+            panic!("another error came first: {message}")
+        }
+
+        fn unknown_variant(_: &str, expected: &'static [&'static str]) -> Self {
+            KnownVariants(expected)
+        }
+    }
+
+    /// Finds the variants without a sample. `tag` is the field that names the variant, or `None` if a
+    /// variant is only a text.
+    fn missing_variants<Message: DeserializeOwned + Debug>(
+        tag: Option<&'static str>,
+        samples: &str,
+    ) -> Vec<String> {
+        let outcome = match tag {
+            Some(tag) => Message::deserialize(MapDeserializer::new([(tag, "?")].into_iter())),
+            None => Message::deserialize(StrDeserializer::new("?")),
+        };
+        let KnownVariants(names) = outcome.expect_err("no variant has this name");
+        let written = |name: &&str| match tag {
+            Some(tag) => format!(r#""{tag}":"{name}""#),
+            None => format!(r#":"{name}""#),
+        };
+        let written = names.iter().map(written);
+        written.filter(|text| !samples.contains(text)).collect()
+    }
+
+    /// Everything that a config can hold.
+    fn full_config() -> Config {
+        let binds = |device| {
+            let controls = ControlId::all_of(device);
+            BTreeMap::from_iter(controls.map(|control| (control, BindAction::Disable)))
+        };
+        let light = LiveLight {
+            effect: Some(Effect::default()),
+            brightness: Some(9),
+        };
+        let name = ProfileName::from("game");
+        let keypad = Profile {
+            linked_app: Some("cs2".into()),
+            base: binds(RemappedDevice::Tartarus),
+            hypershift: binds(RemappedDevice::Tartarus),
+            ..Profile::default()
+        };
+        let naga = NagaProfile {
+            linked_app: Some("cs2".into()),
+            base: binds(RemappedDevice::Naga),
+            hypershift: binds(RemappedDevice::Naga),
+            lighting: light.clone(),
+        };
+        let click = Macro {
+            steps: vec![MacroStep::Delay { milliseconds: 5 }],
+        };
+        Config {
+            tartarus: TartarusConfig {
+                input_mode: InputMode::Analog,
+                default_profile: name.clone(),
+                profiles: BTreeMap::from([(name.clone(), keypad)]),
+            },
+            naga: NagaConfig {
+                default_profile: name.clone(),
+                profiles: BTreeMap::from([(name, naga)]),
+            },
+            dock: light,
+            macros: BTreeMap::from([("click".into(), click)]),
+            ..Config::default_single()
+        }
     }
 
     fn edits() -> Vec<Edit> {
@@ -411,6 +497,10 @@ mod tests {
                 profile: profile.clone(),
                 mode: ThumbAxisMode::Four,
             },
+            Edit::SetThumbAxisMode {
+                profile: profile.clone(),
+                mode: ThumbAxisMode::Eight,
+            },
             Edit::SetBrightness {
                 profile: profile.clone(),
                 brightness: 200,
@@ -438,6 +528,12 @@ mod tests {
                 new_name: "hello".into(),
             },
             Edit::DeleteMacro { name: name.clone() },
+            Edit::SetBind {
+                profile: profile.clone(),
+                layer: Layer::Base,
+                control: ControlId::ThumbButton,
+                action: None,
+            },
             Edit::SetActuation {
                 profile: profile.clone(),
                 keys,
@@ -516,6 +612,10 @@ mod tests {
             Effect::Wave {
                 direction: WaveDirection::Left,
                 speed: EffectSpeed::FASTEST,
+            },
+            Effect::Wave {
+                direction: WaveDirection::Right,
+                speed: EffectSpeed::default(),
             },
             Effect::Reactive { speed: 2, color },
             Effect::Starlight {
@@ -655,7 +755,7 @@ mod tests {
         };
         let mut messages = vec![
             state(
-                Settings::Loaded(Box::new(Config::default_single())),
+                Settings::Loaded(Box::new(full_config())),
                 KeypadPresence::Attached,
                 dock(Pairing::Idle),
                 vec![
@@ -718,20 +818,24 @@ mod tests {
                 link: MouseLink::Dongle,
             },
         ];
-        messages.extend(
-            pairings
-                .into_iter()
-                .zip(presences)
-                .map(|(pairing, presence)| {
-                    let settings = Settings::Loaded(Box::new(Config::default_single()));
-                    let mut message =
-                        state(settings, KeypadPresence::Absent, dock(pairing), vec![]);
-                    if let ServerMessage::State(state) = &mut message {
-                        state.naga.presence = presence;
-                    }
-                    message
-                }),
-        );
+        let side_plates = [
+            None,
+            Some(SidePlate::Two),
+            Some(SidePlate::Six),
+            Some(SidePlate::Twelve),
+        ];
+        messages.extend(pairings.into_iter().zip(presences).zip(side_plates).map(
+            |((pairing, presence), side_plate)| {
+                let settings = Settings::Loaded(Box::new(Config::default_single()));
+                let mut message = state(settings, KeypadPresence::Absent, dock(pairing), vec![]);
+                if let ServerMessage::State(state) = &mut message {
+                    state.naga.presence = presence;
+                    state.naga.mouse.as_mut().unwrap().side_plate = side_plate;
+                    state.focus = FocusState::Unavailable;
+                }
+                message
+            },
+        ));
         messages.extend(refusals.map(|refusal| ServerMessage::Refused { refusal }));
         messages
     }
@@ -773,6 +877,38 @@ mod tests {
             render(server_messages()),
         ]
         .concat();
+        let missing = [
+            missing_variants::<Greeting>(Some("kind"), &rendered),
+            missing_variants::<GreetingReply>(Some("kind"), &rendered),
+            missing_variants::<Request>(Some("kind"), &rendered),
+            missing_variants::<ServerMessage>(Some("kind"), &rendered),
+            missing_variants::<Edit>(Some("edit"), &rendered),
+            missing_variants::<ProfileChange>(Some("change"), &rendered),
+            missing_variants::<LiveLightTarget>(Some("device"), &rendered),
+            missing_variants::<Refusal>(Some("reason"), &rendered),
+            missing_variants::<BindAction>(Some("type"), &rendered),
+            missing_variants::<DeviceAction>(Some("action"), &rendered),
+            missing_variants::<Effect>(Some("effect"), &rendered),
+            missing_variants::<MacroStep>(Some("step"), &rendered),
+            missing_variants::<StoredSetting>(Some("setting"), &rendered),
+            missing_variants::<Settings>(Some("status"), &rendered),
+            missing_variants::<FocusState>(Some("status"), &rendered),
+            missing_variants::<NagaPresence>(Some("status"), &rendered),
+            missing_variants::<Pairing>(Some("status"), &rendered),
+            missing_variants::<Problem>(Some("problem"), &rendered),
+            missing_variants::<KeypadPresence>(None, &rendered),
+            missing_variants::<StoreFailure>(None, &rendered),
+            missing_variants::<MouseLink>(None, &rendered),
+            missing_variants::<SidePlate>(None, &rendered),
+            missing_variants::<ScrollMode>(None, &rendered),
+            missing_variants::<WaveDirection>(None, &rendered),
+            missing_variants::<ThumbAxisMode>(None, &rendered),
+            missing_variants::<Layer>(None, &rendered),
+            missing_variants::<RemappedDevice>(None, &rendered),
+            missing_variants::<InputMode>(None, &rendered),
+        ]
+        .concat();
+        assert!(missing.is_empty(), "no sample has {missing:?}");
 
         let path = format!(
             "{}/samples/protocol-{PROTOCOL_VERSION}.jsonl",
@@ -783,7 +919,7 @@ mod tests {
             let new_path = format!("{path}.new");
             std::fs::write(&new_path, rendered).unwrap();
             panic!(
-                "a message has changed: raise PROTOCOL_VERSION and store {new_path} as the samples"
+                "a message has changed: raise PROTOCOL_VERSION and store {new_path} as the only samples"
             );
         }
     }
