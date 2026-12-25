@@ -345,14 +345,26 @@ pub fn main() -> Result<()> {
                 speed,
             } => {
                 let effect = build_effect(&effect, color.as_deref(), speed)?;
-                let is_lit = effect != Effect::None;
                 let mut daemon = Daemon::connect()?;
-                let Some(target) = daemon.live_light(device)? else {
-                    let profile = daemon.state()?.active_profile;
-                    return daemon.edit(Edit::SetEffect { profile, effect });
+                let target = daemon.live_light(device)?;
+                let (config, state) = daemon.settings()?;
+                let Some(target) = target else {
+                    let profile = state.active_profile;
+                    let shown = config.tartarus.profiles[&profile].lighting.brightness;
+                    let needed = effect.needed_brightness(Some(shown));
+                    daemon.edit(Edit::SetEffect {
+                        profile: profile.clone(),
+                        effect,
+                    })?;
+                    return match needed {
+                        Some(brightness) => daemon.edit(Edit::SetBrightness {
+                            profile,
+                            brightness,
+                        }),
+                        None => Ok(()),
+                    };
                 };
 
-                let (config, state) = daemon.settings()?;
                 let (own, stored) = match &target {
                     LiveLightTarget::Dock => {
                         (&config.dock, state.dock.map(|dock| dock.stored_light))
@@ -362,19 +374,19 @@ pub fn main() -> Result<()> {
                         state.naga.mouse.map(|mouse| mouse.stored_light),
                     ),
                 };
+                let shown = own.brightness.or_else(|| stored?.brightness);
+                let needed = effect.needed_brightness(shown);
                 daemon.edit(Edit::SetLiveEffect {
                     target: target.clone(),
                     effect: Some(effect),
                 })?;
-                // Without this, nobody would see the effect.
-                let brightness = own.brightness.or_else(|| stored?.brightness);
-                if is_lit && brightness == Some(0) {
-                    daemon.edit(Edit::SetLiveBrightness {
+                match needed {
+                    Some(_) => daemon.edit(Edit::SetLiveBrightness {
                         target,
-                        brightness: Some(255),
-                    })?;
+                        brightness: needed,
+                    }),
+                    None => Ok(()),
                 }
-                Ok(())
             }
             LightingOperation::Reset { device } => {
                 let mut daemon = Daemon::connect()?;

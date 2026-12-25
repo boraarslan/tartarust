@@ -15,7 +15,6 @@ use anyhow::Result;
 use tokio::sync::oneshot;
 
 use tartarust_hid::{ControlNode, HidError, MouseControl, open_notices};
-use tartarust_ipc::config::LiveLight;
 use tartarust_ipc::{
     DeviceAction, DockState, MouseLink, MouseProduct, MouseState, Problem, Refusal, StoreFailure,
     StoredSetting,
@@ -32,6 +31,7 @@ use crate::input_thread::{
     InputMessage, InputNotice, InputSender, InputThread, LinkInput, input_channel,
 };
 use crate::ipc_server::{EngineMessage, Reply};
+use crate::live_light::WantedLight;
 use crate::mouse::{MousePart, Written};
 use crate::supervisor::Hotplug;
 
@@ -67,13 +67,13 @@ const MODELS: [LinkModel; 3] = [
 /// What the devices should do now. Each link takes from it what it can reach.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Wishes {
-    pub dock: LiveLight,
+    pub dock: WantedLight,
     pub naga: NagaWishes,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct NagaWishes {
-    pub light: LiveLight,
+    pub light: WantedLight,
     /// Those with a bind. The others do what they do by themselves.
     pub buttons: BTreeSet<SpecialButton>,
 }
@@ -469,17 +469,15 @@ impl<Node: ControlNode> Owner<Node> {
             mouse.ask(&mut self.control);
         }
 
-        let is_charging = self
-            .mouse
-            .as_ref()
-            .is_some_and(|mouse| mouse.is_online && mouse.state.is_charging);
-        if let Some(dock) = &mut self.dock {
-            match is_charging {
-                // The dock shows the charge of the mouse, and tells when that ends.
-                true => dock.light.wait_for_charge(),
-                false => dock.light.look_for_leftovers(&mut self.control),
-            }
+        if !self.shows_charge()
+            && let Some(dock) = &mut self.dock
+        {
+            dock.light.look_for_leftovers(&mut self.control);
         }
+    }
+
+    fn shows_charge(&self) -> bool {
+        self.mouse.as_ref().is_some_and(MousePart::shows_charge)
     }
 
     /// On its cable and dongle the mouse is always the first one. On the dock it is where it was paired.
@@ -504,7 +502,9 @@ impl<Node: ControlNode> Owner<Node> {
             (None, _) => self.mouse = None,
             (Some(address), None) => {
                 let naga = &self.wishes.naga;
-                self.mouse = Some(MousePart::new(address, naga, self.are_keys_grabbed));
+                let is_on_dock = self.link == MouseLink::Dock;
+                let mouse = MousePart::new(address, is_on_dock, naga, self.are_keys_grabbed);
+                self.mouse = Some(mouse);
             }
             (Some(_), Some(_)) => {}
         }
@@ -602,9 +602,11 @@ impl<Node: ControlNode> Owner<Node> {
         if !self.has_started {
             return false;
         }
+        let shows_charge = self.shows_charge();
         let from_dock = self
             .dock
             .as_mut()
+            .filter(|_| !shows_charge)
             .and_then(|dock| dock.light.write_next(&mut self.control))
             .map(|outcome| outcome.map(|()| Written::Light));
         let written = from_dock.or_else(|| self.mouse.as_mut()?.write_next(&mut self.control));
@@ -698,7 +700,7 @@ mod tests {
     use tartarust_hid::fake::{
         DPI, DPI_STAGES, FakeMouseLink, LOW_BATTERY, SCROLL_MODE, SLEEP_AFTER, SMART_REEL,
     };
-    use tartarust_ipc::{Effect, NagaControl, Pairing, Rgb, ScrollMode};
+    use tartarust_ipc::{Effect, LiveLight, NagaControl, Pairing, Rgb, ScrollMode};
     use tartarust_protocol::naga::SidePlate;
 
     const SPECTRUM: u8 = 3;
@@ -785,16 +787,19 @@ mod tests {
         }
     }
 
-    fn green(brightness: Option<u8>) -> LiveLight {
-        LiveLight {
-            effect: Some(Effect::Static {
-                color: Rgb::new(0, 255, 0),
-            }),
-            brightness,
+    fn green(brightness: Option<u8>) -> WantedLight {
+        WantedLight {
+            light: LiveLight {
+                effect: Some(Effect::Static {
+                    color: Rgb::new(0, 255, 0),
+                }),
+                brightness,
+            },
+            picks: 0,
         }
     }
 
-    fn dock_light(light: LiveLight) -> LinkMessage {
+    fn dock_light(light: WantedLight) -> LinkMessage {
         LinkMessage::Wishes(Wishes {
             dock: light,
             ..Wishes::default()
@@ -805,7 +810,7 @@ mod tests {
         LinkMessage::Wishes(Wishes::default())
     }
 
-    fn mouse_wishes(light: LiveLight, buttons: &[NagaControl]) -> LinkMessage {
+    fn mouse_wishes(light: WantedLight, buttons: &[NagaControl]) -> LinkMessage {
         let is_wanted = |button: &SpecialButton| buttons.contains(&button.control());
         LinkMessage::Wishes(Wishes {
             naga: NagaWishes {
@@ -874,7 +879,7 @@ mod tests {
 
     #[test]
     fn the_charge_is_shown_until_the_mouse_leaves_the_dock() {
-        for (light, expected) in [(LiveLight::default(), SPECTRUM), (green(None), STATIC)] {
+        for (light, expected) in [(WantedLight::default(), SPECTRUM), (green(None), STATIC)] {
             let fake = FakeMouseLink::new();
             fake.charge();
             let mut harness = Harness::new(&fake);
@@ -892,6 +897,76 @@ mod tests {
             assert_eq!(fake.dock_light().0, expected);
             assert_eq!(fake.mouse_light().0, expected);
         }
+    }
+
+    #[test]
+    fn a_light_that_is_picked_during_a_charge_comes_after_it() {
+        let fake = FakeMouseLink::new();
+        let mut harness = Harness::new(&fake);
+        harness.send(mouse_wishes(green(Some(9)), &[]));
+        fake.charge();
+        harness.notice(Notice::Charging(true));
+        assert_eq!(harness.writes_after(&fake, LinkMessage::Resumed), 0);
+        let wishes = Wishes {
+            dock: green(Some(7)),
+            naga: NagaWishes {
+                light: green(Some(8)),
+                ..NagaWishes::default()
+            },
+        };
+        let writes = harness.writes_after(&fake, LinkMessage::Wishes(wishes));
+        assert_eq!(writes, 0);
+        fake.end_charging();
+        harness.notice(Notice::Charging(false));
+        assert_eq!(fake.dock_light(), (STATIC, 7));
+        assert_eq!(fake.mouse_light(), (STATIC, 8));
+    }
+
+    /// Recorded: the dock hears of the charge just before the mouse goes over to its cable.
+    #[test]
+    fn a_mouse_that_leaves_while_it_charges_frees_the_light_of_the_dock() {
+        let fake = FakeMouseLink::new();
+        let mut harness = Harness::new(&fake);
+        harness.send(nothing());
+        fake.charge();
+        harness.notice(Notice::Charging(true));
+        assert_eq!(harness.writes_after(&fake, dock_light(green(Some(7)))), 0);
+        fake.fall_asleep();
+        harness.notice(Notice::LinkDown);
+        assert_eq!(fake.dock_light(), (STATIC, 7));
+    }
+
+    #[test]
+    fn a_mouse_that_charges_on_its_cable_shows_the_light_of_the_profile() {
+        let fake = FakeMouseLink::on_cable();
+        fake.charge();
+        let mut harness = Harness::of(MouseLink::Cable, &fake);
+        harness.send(mouse_wishes(green(Some(9)), &[]));
+        assert_eq!(fake.mouse_light(), (STATIC, 9));
+        fake.fall_asleep();
+        fake.wake();
+        harness.notice(Notice::LinkUp);
+        assert_eq!(fake.mouse_light(), (STATIC, 9));
+    }
+
+    #[test]
+    fn picking_the_same_light_again_repairs_the_device() {
+        let fake = FakeMouseLink::new();
+        let mut harness = Harness::new(&fake);
+        let picked = |picks| WantedLight {
+            picks,
+            ..green(Some(9))
+        };
+        harness.send(dock_light(picked(0)));
+        fake.end_charging();
+        assert_eq!(
+            fake.dock_light().0,
+            SPECTRUM,
+            "another program has done that"
+        );
+        assert_eq!(harness.writes_after(&fake, dock_light(picked(0))), 0);
+        harness.send(dock_light(picked(1)));
+        assert_eq!(fake.dock_light(), (STATIC, 9));
     }
 
     #[test]
@@ -1014,7 +1089,7 @@ mod tests {
     fn a_button_sends_a_key_only_while_it_is_bound_and_grabbed() {
         on_every_link(|_, fake, mut harness| {
             let both = [NagaControl::DpiUp, NagaControl::TiltLeft];
-            harness.send(mouse_wishes(LiveLight::default(), &both));
+            harness.send(mouse_wishes(WantedLight::default(), &both));
             assert!(
                 fake.changed_buttons().is_empty(),
                 "its key would reach the focused window"
@@ -1022,7 +1097,7 @@ mod tests {
             harness.send(LinkMessage::KeysGrabbed);
             assert_eq!(fake.changed_buttons(), [DPI_UP, TILT_LEFT]);
 
-            harness.send(mouse_wishes(LiveLight::default(), &both[..1]));
+            harness.send(mouse_wishes(WantedLight::default(), &both[..1]));
             assert_eq!(fake.changed_buttons(), [DPI_UP]);
             let released: Vec<InputMessage> = harness.input.messages.try_iter().collect();
             assert!(

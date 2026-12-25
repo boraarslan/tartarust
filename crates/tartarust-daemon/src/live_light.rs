@@ -9,10 +9,19 @@ use tartarust_protocol::mouse_link::{self, Address, LightSetting, LightZone, Sto
 
 use crate::device::{effect_of, effect_reports};
 
+/// What a device should show.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct WantedLight {
+    pub light: LiveLight,
+    /// Counts how often the user has picked the light that is set already. That is how they repair a
+    /// device that shows another one.
+    pub picks: u32,
+}
+
 pub struct LightWriter {
     address: Address,
     zones: Vec<LightZone>,
-    wanted: LiveLight,
+    wanted: WantedLight,
     has_to_write_effect: bool,
     has_to_write_brightness: bool,
 }
@@ -22,7 +31,7 @@ impl LightWriter {
         LightWriter {
             address,
             zones: zones.to_vec(),
-            wanted: LiveLight::default(),
+            wanted: WantedLight::default(),
             has_to_write_effect: false,
             has_to_write_brightness: false,
         }
@@ -41,22 +50,21 @@ impl LightWriter {
     }
 
     /// Only what has changed is written.
-    pub fn want(&mut self, wanted: LiveLight) {
-        self.has_to_write_effect |= wanted.effect != self.wanted.effect;
-        self.has_to_write_brightness |= wanted.brightness != self.wanted.brightness;
+    pub fn want(&mut self, wanted: WantedLight) {
+        let known = &self.wanted.light;
+        self.has_to_write_effect |= wanted.light.effect != known.effect;
+        self.has_to_write_brightness |= wanted.light.brightness != known.brightness;
+        let is_picked_again = wanted.picks != self.wanted.picks;
         self.wanted = wanted;
+        if is_picked_again {
+            self.on_live_light_lost();
+        }
     }
 
     /// The device shows the stored light again.
     pub fn on_live_light_lost(&mut self) {
-        self.has_to_write_effect = self.wanted.effect.is_some();
-        self.has_to_write_brightness = self.wanted.brightness.is_some();
-    }
-
-    /// Leaves the light alone until [`LightWriter::on_live_light_lost`].
-    pub fn wait_for_charge(&mut self) {
-        self.has_to_write_effect = false;
-        self.has_to_write_brightness = false;
+        self.has_to_write_effect = self.wanted.light.effect.is_some();
+        self.has_to_write_brightness = self.wanted.light.brightness.is_some();
     }
 
     /// An earlier daemon may have left a light behind that nobody wants any more.
@@ -83,12 +91,12 @@ impl LightWriter {
         control: &mut MouseControl<Node>,
     ) -> Option<Result<(), HidError>> {
         let (setting, wanted) = if std::mem::take(&mut self.has_to_write_effect) {
-            let effect = self.wanted.effect.as_ref().map(effect_reports);
+            let effect = self.wanted.light.effect.as_ref().map(effect_reports);
             let for_device = |report| mouse_link::set_effect(self.address, report);
             let reports = effect.map(|reports| reports.into_iter().map(for_device).collect());
             (LightSetting::Effect, reports)
         } else if std::mem::take(&mut self.has_to_write_brightness) {
-            let level = self.wanted.brightness;
+            let level = self.wanted.light.brightness;
             let report = level.map(|level| vec![mouse_link::set_brightness(self.address, level)]);
             (LightSetting::Brightness, report)
         } else {

@@ -106,6 +106,17 @@ pub enum Effect {
     },
 }
 
+impl Effect {
+    pub const FULL_BRIGHTNESS: u8 = 255;
+
+    /// An effect that the user picks has to be visible. Returns the brightness to set with it if the
+    /// device is dark now, or if nobody knows its brightness.
+    pub fn needed_brightness(&self, shown: Option<u8>) -> Option<u8> {
+        let is_dark = shown.unwrap_or(0) == 0;
+        (is_dark && *self != Effect::None).then_some(Self::FULL_BRIGHTNESS)
+    }
+}
+
 impl Default for Effect {
     fn default() -> Self {
         Effect::Spectrum {
@@ -240,4 +251,18 @@ pub fn referenced_macro_names(profile: &Profile) -> BTreeSet<MacroName> {
             _ => None,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_picked_effect_lights_up_a_dark_device() {
+        let spectrum = Effect::default();
+        assert_eq!(spectrum.needed_brightness(Some(0)), Some(255));
+        assert_eq!(spectrum.needed_brightness(None), Some(255), "nobody knows");
+        assert_eq!(spectrum.needed_brightness(Some(9)), None);
+        assert_eq!(Effect::None.needed_brightness(Some(0)), None);
+    }
 }

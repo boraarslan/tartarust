@@ -30,6 +30,7 @@ const BATTERY_PAUSE: Duration = Duration::from_secs(20 * 60);
 
 pub struct MousePart {
     address: Address,
+    is_on_dock: bool,
     pub is_online: bool,
     pub state: MouseState,
     light: LightWriter,
@@ -45,11 +46,17 @@ pub struct MousePart {
 }
 
 impl MousePart {
-    pub fn new(address: Address, wishes: &NagaWishes, are_keys_grabbed: bool) -> Self {
+    pub fn new(
+        address: Address,
+        is_on_dock: bool,
+        wishes: &NagaWishes,
+        are_keys_grabbed: bool,
+    ) -> Self {
         let mut light = LightWriter::new(address, &mouse_link::mouse_zones(address));
         light.want(wishes.light.clone());
         MousePart {
             address,
+            is_on_dock,
             is_online: false,
             state: MouseState::default(),
             light,
@@ -60,6 +67,12 @@ impl MousePart {
             waking: None,
             next_battery_read: None,
         }
+    }
+
+    /// While it charges on the dock, both show that as a colour, which no light may replace. On its cable
+    /// the mouse says that it charges, too, but shows its usual light.
+    pub fn shows_charge(&self) -> bool {
+        self.is_on_dock && self.is_online && self.state.is_charging
     }
 
     /// [`MousePart::run_due`] has to be called then.
@@ -130,9 +143,6 @@ impl MousePart {
 
         if !std::mem::replace(&mut self.has_been_online, true) {
             self.look_for_leftovers(control);
-        }
-        if self.state.is_charging {
-            self.light.wait_for_charge();
         }
     }
 
@@ -292,7 +302,10 @@ impl MousePart {
                 self.written_buttons.insert(button);
             }
         }
-        self.light.look_for_leftovers(control);
+        // The charge has replaced them already.
+        if !self.shows_charge() {
+            self.light.look_for_leftovers(control);
+        }
     }
 
     /// Lets every button do again what it does by itself.
@@ -310,6 +323,9 @@ impl MousePart {
             return None;
         }
         self.write_next_button(control).or_else(|| {
+            if self.shows_charge() {
+                return None;
+            }
             let written = self.light.write_next(control)?;
             Some(written.map(|()| Written::Light))
         })

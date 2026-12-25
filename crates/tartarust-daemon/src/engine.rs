@@ -7,9 +7,9 @@ use tartarust_ipc::config::{Config, InputMode};
 use tartarust_ipc::model::{BindAction, DeviceAction, Profile};
 use tartarust_ipc::names::ProfileName;
 use tartarust_ipc::{
-    DaemonState, DockState, Edit, FocusState, KeypadPresence, KeypadState, MouseLink, MouseState,
-    NagaPresence, NagaState, Problem, ProfileChange, Refusal, RemappedDevice, StoreFailure,
-    StoredSetting, UnsavedPart, WaitingSetting,
+    DaemonState, DockState, Edit, FocusState, KeypadPresence, KeypadState, LiveLightTarget,
+    MouseLink, MouseState, NagaPresence, NagaState, Problem, ProfileChange, Refusal,
+    RemappedDevice, StoreFailure, StoredSetting, UnsavedPart, WaitingSetting,
 };
 use tartarust_protocol::control::{ControlId, GridKey};
 use tartarust_protocol::naga::SpecialButton;
@@ -22,6 +22,7 @@ use crate::input_thread::InputMessage;
 use crate::key_delay::KeyDelayHistogram;
 use crate::key_machine::{Frame, KeyCommand, KeyMachine, KeyOutcome, Keymap};
 use crate::link::AnalogLink;
+use crate::live_light::WantedLight;
 use crate::mouse_link::{LinkEvent, MouseReport, NagaWishes, Wishes};
 use crate::selection::ProfileSelection;
 use crate::settings::SettingsStore;
@@ -89,6 +90,9 @@ pub struct Engine {
     battery: BatteryWatch,
     /// For the next save.
     waiting: Vec<WaitingSetting>,
+    /// See [`WantedLight::picks`].
+    dock_light_picks: u32,
+    naga_light_picks: u32,
     problems: Vec<Problem>,
     pub key_delays: KeyDelayHistogram,
 }
@@ -107,6 +111,8 @@ impl Engine {
             last_mouse: None,
             battery: BatteryWatch::default(),
             waiting: Vec::new(),
+            dock_light_picks: 0,
+            naga_light_picks: 0,
             problems: Vec::new(),
             key_delays: KeyDelayHistogram::default(),
         }
@@ -278,9 +284,15 @@ impl Engine {
                 .any(|layer| !matches!(layer.get(&control), None | Some(BindAction::Passthrough)))
         };
         Wishes {
-            dock: config.dock.clone(),
+            dock: WantedLight {
+                light: config.dock.clone(),
+                picks: self.dock_light_picks,
+            },
             naga: NagaWishes {
-                light: profile.lighting.clone(),
+                light: WantedLight {
+                    light: profile.lighting.clone(),
+                    picks: self.naga_light_picks,
+                },
                 buttons: SpecialButton::all().filter(is_bound).collect(),
             },
         }
@@ -437,7 +449,25 @@ impl Engine {
             _ => false,
         };
 
+        let picked_light = match &edit {
+            Edit::SetLiveEffect { target, .. } => Some(target.clone()),
+            _ => None,
+        };
+
         let previous = self.settings.edit(edit)?;
+        let live = self.settings.live();
+        match picked_light {
+            Some(LiveLightTarget::Dock) if live.dock == previous.dock => {
+                self.dock_light_picks += 1;
+            }
+            Some(LiveLightTarget::Naga { profile })
+                if profile == self.naga_profile.name
+                    && live.naga.profiles[&profile] == previous.naga.profiles[&profile] =>
+            {
+                self.naga_light_picks += 1;
+            }
+            _ => {}
+        }
         let previous = &previous.tartarus.profiles[&self.keypad_profile.name];
         if let Some((device, name, new_name)) = renamed {
             self.active_profile_mut(device).rename(&name, &new_name);
@@ -526,8 +556,8 @@ mod tests {
     use evdev::{EventType, KeyCode};
     use std::collections::BTreeMap;
     use tartarust_ipc::{
-        BindAction, Effect, KeyActuation, Layer, LightingState, LiveLightTarget, Macro, MacroName,
-        MacroStep, Rgb, SecondStep, Settings, ThumbAxisMode,
+        BindAction, Effect, KeyActuation, Layer, LightingState, Macro, MacroName, MacroStep, Rgb,
+        SecondStep, Settings, ThumbAxisMode,
     };
     use tartarust_protocol::control::{NagaControl, ThumbDirection};
 
@@ -1348,6 +1378,27 @@ mod tests {
             [UnsavedPart::Keypad],
             "edited while the save ran"
         );
+    }
+
+    #[test]
+    fn a_light_that_is_picked_again_is_wished_for_again() {
+        let mut engine = single_profile_engine();
+        let naga = LiveLightTarget::Naga {
+            profile: "default".into(),
+        };
+        let pick = |engine: &mut Engine, target: &LiveLightTarget| {
+            let edit = Edit::SetLiveEffect {
+                target: target.clone(),
+                effect: Some(Effect::default()),
+            };
+            engine.edit(edit).unwrap();
+            let wishes = engine.wishes();
+            (wishes.dock.picks, wishes.naga.light.picks)
+        };
+        assert_eq!(pick(&mut engine, &LiveLightTarget::Dock), (0, 0));
+        assert_eq!(pick(&mut engine, &LiveLightTarget::Dock), (1, 0));
+        assert_eq!(pick(&mut engine, &naga), (1, 0));
+        assert_eq!(pick(&mut engine, &naga), (1, 1));
     }
 
     #[test]

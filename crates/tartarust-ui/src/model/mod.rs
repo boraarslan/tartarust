@@ -13,9 +13,9 @@ pub use tartarust_ipc::model::{
     ThumbAxisMode, WaveDirection,
 };
 use tartarust_ipc::{
-    Config, ControlId, DeviceAction, DockState, FocusState, KeypadState, MacroName, NagaPresence,
-    NagaState, Problem, ProfileName, Refusal, RemappedDevice, ScrollMode, ServerMessage,
-    StoredSetting, UnsavedPart, WindowClass,
+    Config, ControlId, DeviceAction, DockState, FocusState, KeypadState, MacroName, MouseLink,
+    NagaPresence, NagaState, Problem, ProfileName, Refusal, RemappedDevice, ScrollMode,
+    ServerMessage, StoredSetting, UnsavedPart, WindowClass,
 };
 
 pub use controls::{Legend, LegendTone, control_name, factory_legend};
@@ -163,6 +163,20 @@ impl AppState {
         let app = last_window.as_ref()?;
         let is_free = self.config.linked_profile(device, app).is_none();
         is_free.then_some(app)
+    }
+
+    /// The mouse charges on the dock. Both show that as a colour, and no other light.
+    pub fn shows_charge(&self) -> bool {
+        let is_docked = self.naga.presence
+            == NagaPresence::Online {
+                link: MouseLink::Dock,
+            };
+        is_docked
+            && self
+                .naga
+                .mouse
+                .as_ref()
+                .is_some_and(|mouse| mouse.is_charging)
     }
 
     /// The opened one of the keypad.

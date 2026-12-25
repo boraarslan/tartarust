@@ -3,10 +3,10 @@ mod effect_kind;
 mod preview;
 
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Context, Div, Entity, FontWeight, Window, div};
+use gpui::{AnyElement, App, Context, Div, Entity, FontWeight, Task, Window, div};
 use gpui_component::input::{InputEvent, InputState};
 use gpui_component::slider::{SliderEvent, SliderState};
 use tartarust_ipc::{Edit, EffectSpeed, LiveLightTarget, RemappedDevice};
@@ -21,7 +21,7 @@ use super::{Device, PageView};
 use crate::drawing::{DevicePicture, Drawing, PointerHandler, PointerPhase};
 use crate::elements::{
     Button, ChoiceGrid, SegmentedControl, SliderRow, ViewCallback, bench, card, column, divider,
-    field_label, page, redraw_next_frame, row, spacer, stage,
+    field_label, page, redraw_next_frame, row, spacer, stage, status_led,
 };
 use crate::model::{AppState, Effect, Rgb, WaveDirection};
 use crate::store;
@@ -29,7 +29,13 @@ use crate::theme::{palette, scaled};
 
 const DURATIONS: [(u8, &str); 3] = [(1, "Short"), (MEDIUM_SPEED, "Medium"), (3, "Long")];
 const TWINKLE_SPEEDS: [(u8, &str); 3] = [(1, "Fast"), (MEDIUM_SPEED, "Medium"), (3, "Slow")];
-const FULL: u8 = 255;
+const FULL: u8 = Effect::FULL_BRIGHTNESS;
+/// While the mouse charges, as recorded with a full battery.
+const CHARGE_LIGHT: Effect = Effect::Static {
+    color: Rgb::new(0, 255, 0),
+};
+/// The preview moves with this pause between its frames.
+const FRAME_PAUSE: Duration = Duration::from_millis(33);
 
 /// The light of a device: what the settings say, and where they leave it to the mouse or the dock, what
 /// that has stored.
@@ -40,6 +46,8 @@ struct Setting {
     brightness: Option<u8>,
     /// The settings say something about it.
     is_own: bool,
+    /// The device shows [`CHARGE_LIGHT`] with this brightness instead.
+    charge_brightness: Option<u8>,
 }
 
 impl Setting {
@@ -52,6 +60,7 @@ impl Setting {
                     effect: Some(lighting.effect.clone()),
                     brightness: Some(lighting.brightness),
                     is_own: true,
+                    charge_brightness: None,
                 };
             }
             Device::Naga => (
@@ -67,6 +76,9 @@ impl Setting {
             effect: own.effect.clone().or_else(|| stored?.effect.clone()),
             brightness: own.brightness.or_else(|| stored?.brightness),
             is_own: !own.is_empty(),
+            charge_brightness: stored
+                .filter(|_| state.shows_charge())
+                .map(|stored| stored.brightness.unwrap_or(FULL)),
         }
     }
 
@@ -75,10 +87,18 @@ impl Setting {
         self.brightness.unwrap_or(FULL)
     }
 
+    /// What the device shows now.
     fn light(&self, seconds: f32) -> Light<'_> {
+        let (effect, brightness) = match self.charge_brightness {
+            Some(brightness) => (&CHARGE_LIGHT, brightness),
+            None => (
+                self.effect.as_ref().unwrap_or(&Effect::None),
+                self.shown_brightness(),
+            ),
+        };
         Light {
-            effect: self.effect.as_ref().unwrap_or(&Effect::None),
-            brightness: f32::from(self.shown_brightness()) / f32::from(FULL),
+            effect,
+            brightness: f32::from(brightness) / f32::from(FULL),
             seconds,
         }
     }
@@ -94,6 +114,8 @@ pub struct Lighting {
     /// The colours of the open effect as text.
     color_fields: [Entity<InputState>; 2],
     last_effects: EffectMemory,
+    /// Draws the next frame of the preview, unless it is dropped before.
+    next_frame: Option<Task<()>>,
 }
 
 impl Lighting {
@@ -161,6 +183,9 @@ impl Lighting {
                 context.notify();
             })
             .detach();
+        context
+            .observe_window_activation(window, |_, _, context| context.notify())
+            .detach();
         redraw_next_frame(context);
 
         let mut lighting = Self {
@@ -171,6 +196,7 @@ impl Lighting {
             speed,
             color_fields,
             last_effects: EffectMemory::default(),
+            next_frame: None,
         };
         lighting.follow_settings(window, context);
         lighting
@@ -180,10 +206,8 @@ impl Lighting {
         Setting::of(self.store.read(app_context), self.device)
     }
 
-    /// An effect that the user picks has to be visible, so a dark light becomes a bright one.
     fn pick_effect(&mut self, kind: EffectKind, app_context: &mut App) {
         let setting = self.setting(app_context);
-        let is_dark = setting.brightness.unwrap_or(0) == 0;
         let state = self.store.read(app_context);
         let device = match self.device {
             Device::Tartarus => Some(RemappedDevice::Tartarus),
@@ -192,10 +216,10 @@ impl Lighting {
         };
         let profile = device.map(|device| state.view(device).opened_profile.clone());
         let effect = self.last_effects.pick(profile, setting.effect, kind);
-        let is_lit = effect != Effect::None;
+        let needed_brightness = effect.needed_brightness(setting.brightness);
         self.set_effect(Some(effect), app_context);
-        if is_dark && is_lit {
-            self.set_brightness(FULL, app_context);
+        if let Some(brightness) = needed_brightness {
+            self.set_brightness(brightness, app_context);
         }
     }
 
@@ -413,7 +437,15 @@ impl Lighting {
         )
         .weight(FontWeight::MEDIUM);
 
-        let mut sections: Vec<AnyElement> = vec![kinds.into_any_element()];
+        let mut sections: Vec<AnyElement> = Vec::new();
+        if setting.charge_brightness.is_some() {
+            let charging = row()
+                .gap(scaled(8.))
+                .child(status_led(Some(palette::live())))
+                .child("Charging");
+            sections.push(charging.into_any_element());
+        }
+        sections.push(kinds.into_any_element());
         if let Some(effect) = &setting.effect {
             let painted = self.painted(context);
             sections.extend(self.color_count(effect, context));
@@ -526,7 +558,9 @@ fn dock_picture(light: &Light) -> Div {
 
 /// The dock with its light at rest, for other pages. A breath is at its height then.
 pub fn dock_preview(state: &AppState) -> Div {
-    dock_picture(&Setting::of(state, Device::Dock).light(preview::BREATH_SECONDS / 2.))
+    let setting = Setting::of(state, Device::Dock);
+    let speed = setting.effect.as_ref().and_then(speed).unwrap_or_default();
+    dock_picture(&setting.light(preview::BREATH_SECONDS / 2. / speed.factor()))
 }
 
 impl PageView for Lighting {
@@ -539,9 +573,14 @@ impl Render for Lighting {
     fn render(&mut self, window: &mut Window, context: &mut Context<Self>) -> impl IntoElement {
         let setting = self.setting(context);
         let light = setting.light(self.opened.elapsed().as_secs_f32());
-        if light.is_moving() {
-            window.request_animation_frame();
-        }
+        // Nobody looks at a window in the background, and it would cost time while a game runs.
+        let is_watched = window.is_window_active() && self.store.read(context).is_editable();
+        self.next_frame = (light.is_moving() && is_watched).then(|| {
+            context.spawn(async |lighting, context| {
+                context.background_executor().timer(FRAME_PAUSE).await;
+                let _ = lighting.update(context, |_, context| context.notify());
+            })
+        });
         page(
             bench(
                 "lighting-bench",
@@ -557,6 +596,7 @@ impl Render for Lighting {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tartarust_ipc::{MouseLink, NagaPresence};
 
     /// The mouse of the sample has stored a dark light, as the user's has.
     #[test]
@@ -587,6 +627,20 @@ mod tests {
         let setting = Setting::of(&state, Device::Naga);
         assert_eq!(setting.effect, Some(Effect::None));
         assert_eq!((setting.shown_brightness(), setting.is_own), (0, true));
+
+        // What each has stored counts for the charge, and the mouse has stored a dark light.
+        state.naga.mouse.as_mut().unwrap().is_charging = true;
+        let light = |state: &AppState, device| {
+            let setting = Setting::of(state, device);
+            let light = setting.light(0.);
+            (light.effect == &CHARGE_LIGHT, light.brightness)
+        };
+        assert_eq!(light(&state, Device::Naga), (true, 0.));
+        assert_eq!(light(&state, Device::Dock), (true, 1.));
+        state.naga.presence = NagaPresence::Online {
+            link: MouseLink::Cable,
+        };
+        assert!(!light(&state, Device::Naga).0, "not on its cable");
 
         state.dock = None;
         state.config.dock = Default::default();
