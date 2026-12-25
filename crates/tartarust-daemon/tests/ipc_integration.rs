@@ -6,10 +6,11 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use tartarust_daemon::engine::Engine;
-use tartarust_daemon::input;
+use tartarust_daemon::input::{self, DeviceNode};
 use tartarust_daemon::ipc_server::EngineMessage;
 use tartarust_daemon::mouse_link::{LinkParts, MouseLinkThread};
 use tartarust_daemon::state::ConfigFile;
@@ -19,12 +20,16 @@ use tartarust_ipc::client::Client;
 use tartarust_ipc::config::Config;
 use tartarust_ipc::{
     BindAction, ControlId, DeviceAction, Edit, Effect, GreetingReply, Layer, LiveLightTarget,
-    MAX_LINE_BYTES, MouseLink, NagaPresence, PROTOCOL_VERSION, Pairing, Problem, ProfileChange,
-    Refusal, RemappedDevice, Request, ServerMessage, Settings, StoreFailure, StoredSetting,
+    MAX_LINE_BYTES, MouseLink, NagaControl, NagaPresence, PROTOCOL_VERSION, Pairing, Problem,
+    ProfileChange, Refusal, RemappedDevice, Request, ServerMessage, Settings, StoreFailure,
+    StoredSetting,
 };
 use tartarust_protocol::{RazerReport, device, lighting};
 
-use support::{TestDaemon, ask, has_keypad, state, wait_until};
+use support::{
+    TestDaemon, ask, build_keyboard, has_keypad, node_path, press, release, source_node, state,
+    uinput_available, wait_until,
+};
 
 fn start(test_name: &str) -> TestDaemon {
     let keypad = FakeKeypad::new(Duration::ZERO);
@@ -353,7 +358,7 @@ fn a_client_sets_the_light_of_the_dock_and_takes_it_back() {
     let parts = LinkParts {
         control: MouseControl::over(Transport::over(fake.clone())),
         notices: reader,
-        keys: None,
+        find_keys: Box::new(|| anyhow::bail!("there is no keyboard")),
         grab: input::grab,
     };
     let link = MouseLinkThread::spawn(MouseLink::Dock, parts, daemon.engine_sender.clone());
@@ -392,7 +397,7 @@ fn a_key_of_the_keypad_changes_the_wheel_of_the_mouse() {
     let parts = LinkParts {
         control: MouseControl::over(Transport::over(fake.clone())),
         notices: reader,
-        keys: None,
+        find_keys: Box::new(|| anyhow::bail!("there is no keyboard")),
         grab: input::grab,
     };
     let _link = MouseLinkThread::spawn(MouseLink::Dock, parts, daemon.engine_sender.clone());
@@ -424,6 +429,75 @@ fn a_key_of_the_keypad_changes_the_wheel_of_the_mouse() {
     });
 }
 
+#[test]
+fn a_mouse_without_its_buttons_keeps_everything_else() {
+    static GRABS: AtomicU32 = AtomicU32::new(0);
+    fn grab_at_the_third_try(node: &mut DeviceNode) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            GRABS.fetch_add(1, Ordering::SeqCst) >= 2,
+            "another program has it"
+        );
+        input::grab_unchecked(node)
+    }
+
+    if !uinput_available() {
+        return;
+    }
+    let daemon = start("no-buttons");
+    let dpi_up = ControlId::Naga(NagaControl::DpiUp);
+    let edits = [
+        Edit::SetBind {
+            profile: "default".into(),
+            layer: Layer::Base,
+            control: dpi_up,
+            action: Some(BindAction::Disable),
+        },
+        Edit::SetLiveEffect {
+            target: LiveLightTarget::Naga {
+                profile: "default".into(),
+            },
+            effect: Some(Effect::None),
+        },
+    ];
+    for edit in edits {
+        ask(&daemon.socket, &Request::Edit(edit)).unwrap();
+    }
+
+    let mut side_plate = build_keyboard("tartarust-test-taken-plate");
+    let plate_path = node_path(&mut side_plate);
+    let fake = FakeMouseLink::new();
+    let (_notices, reader) = UnixStream::pair().unwrap();
+    let parts = LinkParts {
+        control: MouseControl::over(Transport::over(fake.clone())),
+        notices: reader,
+        find_keys: Box::new(move || Ok(source_node(&plate_path, None))),
+        grab: grab_at_the_third_try,
+    };
+    let link = MouseLinkThread::spawn(MouseLink::Dock, parts, daemon.engine_sender.clone());
+    let has_problem = || {
+        let problems = state(&daemon.socket).problems;
+        let mut problems = problems.iter();
+        problems.any(|problem| matches!(problem, Problem::MouseButtonsUnusable { .. }))
+    };
+    wait_until("the light", || fake.mouse_light().0 == 0);
+    wait_until("the message", has_problem);
+    let presence = state(&daemon.socket).naga.presence;
+    assert!(matches!(presence, NagaPresence::Online { .. }));
+    assert!(
+        fake.changed_buttons().is_empty(),
+        "their keys would reach the desktop"
+    );
+
+    link.on_devices_changed();
+    wait_until("the bound button", || !fake.changed_buttons().is_empty());
+    assert!(!has_problem());
+    // The new thread knows the plate, so this is a named button and types its key.
+    press(&mut side_plate, evdev::KeyCode::KEY_1);
+    assert_eq!(daemon.next_key(), (evdev::KeyCode::KEY_1, 1));
+    release(&mut side_plate, evdev::KeyCode::KEY_1);
+    assert_eq!(daemon.next_key(), (evdev::KeyCode::KEY_1, 0));
+}
+
 /// Save writes the config file even then.
 #[test]
 fn a_save_for_a_sleeping_mouse_waits_for_the_next_one() {
@@ -434,7 +508,7 @@ fn a_save_for_a_sleeping_mouse_waits_for_the_next_one() {
     let parts = LinkParts {
         control: MouseControl::over(Transport::over(fake.clone())),
         notices: reader,
-        keys: None,
+        find_keys: Box::new(|| anyhow::bail!("there is no keyboard")),
         grab: input::grab,
     };
     let _link = MouseLinkThread::spawn(MouseLink::Dock, parts, daemon.engine_sender.clone());

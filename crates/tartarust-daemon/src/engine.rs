@@ -75,6 +75,12 @@ impl ActiveProfile {
     }
 }
 
+/// What is wrong with a link to the mouse, as long as it is.
+enum LinkTrouble {
+    Unusable(String),
+    NoButtons(String),
+}
+
 pub struct Engine {
     pub settings: SettingsStore,
     keys: KeyMachine,
@@ -86,6 +92,7 @@ pub struct Engine {
     dock: Option<DockState>,
     /// The links through which the mouse is known, awake or not.
     mice: BTreeMap<MouseLink, MouseReport>,
+    link_troubles: BTreeMap<MouseLink, LinkTrouble>,
     last_mouse: Option<MouseState>,
     battery: BatteryWatch,
     /// For the next save.
@@ -108,6 +115,7 @@ impl Engine {
             analog_link: None,
             dock: None,
             mice: BTreeMap::new(),
+            link_troubles: BTreeMap::new(),
             last_mouse: None,
             battery: BatteryWatch::default(),
             waiting: Vec::new(),
@@ -167,7 +175,18 @@ impl Engine {
     /// Returns the releases of what the link held if it is gone.
     pub fn on_mouse_link(&mut self, link: MouseLink, event: LinkEvent) -> Frame {
         match event {
-            LinkEvent::Attached(_) => self.solve_link(link),
+            LinkEvent::Attached(_) | LinkEvent::ButtonsWork => {
+                self.link_troubles.remove(&link);
+            }
+            LinkEvent::Unusable { reason } => {
+                self.link_troubles
+                    .insert(link, LinkTrouble::Unusable(reason));
+            }
+            LinkEvent::ButtonsUnusable { reason } => {
+                self.link_troubles
+                    .insert(link, LinkTrouble::NoButtons(reason));
+            }
+            LinkEvent::ButtonsLost => return self.keys.release_link(LinkKind::Mouse(link)),
             LinkEvent::Dock(state) => self.dock = Some(state),
             LinkEvent::Mouse(Some(report)) => {
                 if report.is_online {
@@ -179,7 +198,7 @@ impl Engine {
                 self.mice.remove(&link);
             }
             LinkEvent::Detached => {
-                self.solve_link(link);
+                self.link_troubles.remove(&link);
                 self.mice.remove(&link);
                 if link == MouseLink::Dock {
                     self.dock = None;
@@ -188,14 +207,6 @@ impl Engine {
             }
         }
         Frame::new()
-    }
-
-    fn solve_link(&mut self, link: MouseLink) {
-        self.solve(|problem| match problem {
-            Problem::DockUnusable { .. } => link == MouseLink::Dock,
-            Problem::MouseUnusable { link: other, .. } => *other == link,
-            _ => false,
-        });
     }
 
     pub fn online_link(&self) -> Option<MouseLink> {
@@ -516,6 +527,19 @@ impl Engine {
         if is_analog && is_attached && !has_pressure {
             problems.push(Problem::NoPressure);
         }
+        let troubles = self.link_troubles.iter();
+        problems.extend(troubles.map(|(link, trouble)| match (trouble, link) {
+            (LinkTrouble::Unusable(reason), MouseLink::Dock) => Problem::DockUnusable {
+                reason: reason.clone(),
+            },
+            (LinkTrouble::Unusable(reason), link) => Problem::MouseUnusable {
+                link: *link,
+                reason: reason.clone(),
+            },
+            (LinkTrouble::NoButtons(reason), _) => Problem::MouseButtonsUnusable {
+                reason: reason.clone(),
+            },
+        }));
         let mut unsaved = self.settings.unsaved();
         if !self.waiting.is_empty() {
             unsaved.insert(UnsavedPart::MouseSettings);

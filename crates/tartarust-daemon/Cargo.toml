@@ -31,6 +31,7 @@ zbus = { version = "5", default-features = false, features = ["async-io"] }
 
 [dev-dependencies]
 tartarust-hid = { workspace = true, features = ["fake"] }
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

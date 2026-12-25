@@ -310,7 +310,7 @@ impl MousePart {
 
     /// Lets every button do again what it does by itself.
     pub fn give_back_buttons<Node: ControlNode>(&mut self, control: &mut MouseControl<Node>) {
-        self.wanted_buttons.clear();
+        self.are_keys_grabbed = false;
         while let Some(Ok(_)) = self.write_next_button(control) {}
     }
 
@@ -338,10 +338,12 @@ impl MousePart {
         if !self.is_online {
             return None;
         }
-        let mut missing = self.wanted_buttons.difference(&self.written_buttons);
-        if self.are_keys_grabbed
-            && let Some(button) = missing.next().copied()
-        {
+        let no_buttons = BTreeSet::new();
+        let sending = match self.are_keys_grabbed {
+            true => &self.wanted_buttons,
+            false => &no_buttons,
+        };
+        if let Some(button) = sending.difference(&self.written_buttons).next().copied() {
             let outcome = control.command(button.send_key(self.address));
             if is_settled(&outcome) {
                 self.written_buttons.insert(button);
@@ -349,10 +351,7 @@ impl MousePart {
             return Some(outcome.map(|_| Written::Button));
         }
 
-        let button = *self
-            .written_buttons
-            .difference(&self.wanted_buttons)
-            .next()?;
+        let button = *self.written_buttons.difference(sending).next()?;
         let stored = control.command(button.get_function(self.address, Store::Stored));
         let outcome =
             stored.and_then(|stored| control.command(button.set_function(self.address, &stored)));

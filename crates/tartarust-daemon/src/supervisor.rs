@@ -85,6 +85,8 @@ impl Hotplug {
         }
     }
 
+    /// Has to be waited for all the time. When too many events lie unread, the kernel drops every new
+    /// one, also after this has read some of them.
     pub async fn wait(&mut self) {
         let Some(monitor) = &self.monitor else {
             return std::future::pending().await;
@@ -252,7 +254,7 @@ where
 
 /// Keeps a link that fails at once from being started without a pause.
 #[derive(Default)]
-struct LinkHistory {
+pub struct LinkHistory {
     short_links: u32,
     /// OpenRazer users report keypads that reconnect whenever DRIVER mode is set.
     losses_after_driver_mode: u32,
@@ -265,7 +267,7 @@ impl LinkHistory {
     const DRIVER_MODE_ATTEMPTS: u32 = 3;
     const LONGEST_PAUSE: Duration = Duration::from_secs(30);
 
-    fn on_link_end(&mut self, lasted: Duration, was_in_driver_mode: bool) {
+    pub fn on_link_end(&mut self, lasted: Duration, was_in_driver_mode: bool) {
         self.short_links = match lasted < Self::GOOD_LINK {
             true => self.short_links.saturating_add(1),
             false => 0,
@@ -277,7 +279,7 @@ impl LinkHistory {
         }
     }
 
-    fn pause(&self) -> Duration {
+    pub fn pause(&self) -> Duration {
         let doublings = self.short_links.saturating_sub(1).min(5);
         Duration::from_secs(1 << doublings).min(Self::LONGEST_PAUSE)
     }

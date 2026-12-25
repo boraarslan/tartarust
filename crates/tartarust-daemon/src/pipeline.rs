@@ -201,7 +201,12 @@ pub fn spawn_engine(
                             LinkEvent::Detached => {
                                 outputs.mouse_links.remove(&link);
                             }
-                            LinkEvent::Dock(_) | LinkEvent::Mouse(_) => {}
+                            LinkEvent::Dock(_)
+                            | LinkEvent::Mouse(_)
+                            | LinkEvent::ButtonsLost
+                            | LinkEvent::ButtonsUnusable { .. }
+                            | LinkEvent::ButtonsWork
+                            | LinkEvent::Unusable { .. } => {}
                         }
                         outputs.write_frames([engine.on_mouse_link(link, event)]);
                         if let Some(percent) = engine.low_battery_news() {
@@ -243,7 +248,8 @@ impl EngineOutputs {
         let Some(write_frame) = &mut self.write_frame else {
             return;
         };
-        for frame in frames {
+        // Many events release nothing.
+        for frame in frames.into_iter().filter(|frame| !frame.is_empty()) {
             if let Err(error) = write_frame(&frame) {
                 tracing::warn!(?error, "failed to write to the virtual keyboard");
             }

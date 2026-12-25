@@ -11,12 +11,12 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use tokio::sync::oneshot;
 
 use tartarust_hid::{ControlNode, HidError, MouseControl, open_notices};
 use tartarust_ipc::{
-    DeviceAction, DockState, MouseLink, MouseProduct, MouseState, Problem, Refusal, StoreFailure,
+    DeviceAction, DockState, MouseLink, MouseProduct, MouseState, Refusal, StoreFailure,
     StoredSetting,
 };
 use tartarust_protocol::mouse_link::{
@@ -33,11 +33,15 @@ use crate::input_thread::{
 use crate::ipc_server::{EngineMessage, Reply};
 use crate::live_light::WantedLight;
 use crate::mouse::{MousePart, Written};
-use crate::supervisor::Hotplug;
+use crate::supervisor::{Hotplug, LinkHistory};
 
+/// Between two tries with a device that cannot be used.
 const RETRY_PAUSE: Duration = Duration::from_secs(5);
-/// How long the keys may take to appear after the control node.
-const KEYS_TIME: Duration = Duration::from_secs(2);
+/// A device is also looked for without any event, in case one got lost.
+const SEARCH_PAUSE: Duration = Duration::from_secs(60);
+/// So long the buttons may be missing without a message. At a plug, udev may still set up their node, and
+/// at an unplug they are lost first.
+const KEYS_PATIENCE: Duration = Duration::from_secs(1);
 const NOTICE_BUFFER_LENGTH: usize = 64;
 
 struct LinkModel {
@@ -90,6 +94,8 @@ pub enum LinkMessage {
     /// Only for a save of the user.
     Store(Vec<StoredSetting>, Reply),
     Notice(Notice),
+    /// A node of some device has appeared.
+    DevicesChanged,
     KeysGrabbed,
     KeysLost,
     Unplugged,
@@ -115,6 +121,16 @@ pub enum LinkEvent {
     Dock(DockState),
     /// `None` if the dock has no Naga.
     Mouse(Option<MouseReport>),
+    /// No release will come any more for what they hold.
+    ButtonsLost,
+    ButtonsUnusable {
+        reason: String,
+    },
+    ButtonsWork,
+    /// The device is there, but cannot be opened.
+    Unusable {
+        reason: String,
+    },
     Detached,
 }
 
@@ -127,16 +143,34 @@ pub struct MouseReport {
 pub struct LinkParts<Node: ControlNode, Notices> {
     pub control: MouseControl<Node>,
     pub notices: Notices,
-    /// Without them, only the buttons cannot be bound.
-    pub keys: Option<DeviceNode>,
+    /// Finds the keyboard node of the side plate, which can come later than the others.
+    pub find_keys: FindKeys,
     /// [`input::grab`] outside of tests.
     pub grab: fn(&mut DeviceNode) -> Result<()>,
 }
 
+pub type FindKeys = Box<dyn FnMut() -> Result<DeviceNode> + Send>;
+
 /// Keeps a link for everything that is plugged in. Start it only when the virtual keyboard exists, or keys
 /// are lost.
 pub async fn supervise_all(engine_sender: Sender<EngineMessage>) -> Infallible {
-    let [cable, dongle, dock] = MODELS.map(|model| supervise(model, engine_sender.clone()));
+    let [cable, dongle, dock] = MODELS.map(|model| {
+        let mut hotplug = Hotplug::listen();
+        let open = move || {
+            Ok(LinkParts {
+                control: MouseControl::open(model.product, model.control_interface)?,
+                notices: open_notices(model.product)?,
+                find_keys: Box::new(move || input::find_mouse_keys(model.product)),
+                grab: input::grab,
+            })
+        };
+        supervise(
+            model.link,
+            open,
+            async move || hotplug.wait().await,
+            engine_sender.clone(),
+        )
+    });
     tokio::select! {
         never = cable => never,
         never = dongle => never,
@@ -144,75 +178,57 @@ pub async fn supervise_all(engine_sender: Sender<EngineMessage>) -> Infallible {
     }
 }
 
-async fn supervise(model: LinkModel, engine_sender: Sender<EngineMessage>) -> Infallible {
-    let mut hotplug = Hotplug::listen();
+/// `hotplug` waits for a new device node.
+async fn supervise<Node, Notices>(
+    link: MouseLink,
+    mut open: impl FnMut() -> Result<LinkParts<Node, Notices>, HidError>,
+    mut hotplug: impl AsyncFnMut(),
+    engine_sender: Sender<EngineMessage>,
+) -> Infallible
+where
+    Node: ControlNode + Send + 'static,
+    Notices: Read + Send + 'static,
+{
     let mut last_failure = None;
+    let mut history = LinkHistory::default();
     let tell = |event| {
-        let _ = engine_sender.send(EngineMessage::MouseLink(model.link, event));
+        let _ = engine_sender.send(EngineMessage::MouseLink(link, event));
     };
     loop {
-        let control = MouseControl::open(model.product, model.control_interface);
-        let parts = control.and_then(|control| Ok((control, open_notices(model.product)?)));
-        match parts {
-            Ok((control, notices)) => {
+        match open() {
+            Ok(parts) => {
                 last_failure = None;
-                let keys = find_keys(&model, &mut hotplug, &engine_sender).await;
-                let parts = LinkParts {
-                    control,
-                    notices,
-                    keys,
-                    grab: input::grab,
-                };
-                let mut link = MouseLinkThread::spawn(model.link, parts, engine_sender.clone());
-                // An error means that the thread has panicked, which is an end, too.
-                let _ = (&mut link.ended).await;
+                let started_at = Instant::now();
+                let mut thread = MouseLinkThread::spawn(link, parts, engine_sender.clone());
+                loop {
+                    tokio::select! {
+                        // An error means that the thread has panicked, which is an end, too.
+                        _ = &mut thread.ended => break,
+                        () = hotplug() => {
+                            thread.on_devices_changed();
+                        }
+                    }
+                }
                 tell(LinkEvent::Detached);
-                tokio::time::sleep(RETRY_PAUSE).await;
+                history.on_link_end(started_at.elapsed(), false);
+                let _ = tokio::time::timeout(history.pause(), hotplug()).await;
             }
             Err(HidError::DeviceNotFound) => {
+                last_failure = None;
                 tell(LinkEvent::Detached);
-                hotplug.wait().await;
+                let _ = tokio::time::timeout(SEARCH_PAUSE, hotplug()).await;
             }
             Err(error) => {
                 let reason = error.to_string();
                 if last_failure.as_ref() != Some(&reason) {
-                    tracing::warn!(link = ?model.link, "cannot use this device yet: {reason}");
-                    let reason = reason.clone();
-                    let problem = match model.link {
-                        MouseLink::Dock => Problem::DockUnusable { reason },
-                        link => Problem::MouseUnusable { link, reason },
-                    };
-                    let _ = engine_sender.send(EngineMessage::Problem(problem));
+                    tracing::warn!(?link, "cannot use this device yet: {reason}");
+                    tell(LinkEvent::Unusable {
+                        reason: reason.clone(),
+                    });
                 }
                 last_failure = Some(reason);
-                let _ = tokio::time::timeout(RETRY_PAUSE, hotplug.wait()).await;
+                let _ = tokio::time::timeout(RETRY_PAUSE, hotplug()).await;
             }
-        }
-    }
-}
-
-/// udev sets up one node after another, so this one can be missing or closed for a moment.
-async fn find_keys(
-    model: &LinkModel,
-    hotplug: &mut Hotplug,
-    engine_sender: &Sender<EngineMessage>,
-) -> Option<DeviceNode> {
-    let deadline = tokio::time::Instant::now() + KEYS_TIME;
-    loop {
-        let error = match input::find_mouse_keys(model.product) {
-            Ok(node) => return Some(node),
-            Err(error) => error,
-        };
-        if tokio::time::timeout_at(deadline, hotplug.wait())
-            .await
-            .is_err()
-        {
-            let reason = format!("{error:#}");
-            tracing::warn!(link = ?model.link, "the buttons of the mouse cannot be bound: {reason}");
-            let link = model.link;
-            let problem = Problem::MouseUnusable { link, reason };
-            let _ = engine_sender.send(EngineMessage::Problem(problem));
-            return None;
         }
     }
 }
@@ -236,19 +252,17 @@ impl MouseLinkThread {
 
         let (ended_sender, ended) = oneshot::channel();
         let own_sender = message_sender.clone();
-        let (control, keys, grab) = (parts.control, parts.keys, parts.grab);
+        let keys = PlateKeys::new(parts.find_keys, parts.grab);
+        let control = parts.control;
         let thread = thread::Builder::new()
             .name("tartarust-mouse".into())
             .spawn(move || {
-                let keys = keys.map(|node| {
-                    spawn_keys_thread(link, node, grab, &engine_sender, own_sender.clone())
-                });
-                let mut owner = Owner::new(link, control, engine_sender);
-                owner.input = keys.as_ref().map(InputThread::sender);
+                let mut owner = Owner::new(link, control, keys, own_sender.clone(), engine_sender);
                 owner.tell(LinkEvent::Attached(own_sender));
+                owner.look_for_keys();
                 owner.run(&messages);
                 // The buttons are given back now, so the keys may go to the desktop again.
-                drop(keys);
+                drop(owner);
                 let _ = ended_sender.send(());
             })
             .expect("spawning the thread of a mouse link");
@@ -257,6 +271,13 @@ impl MouseLinkThread {
             ended,
             thread: Some(thread),
         }
+    }
+}
+
+impl MouseLinkThread {
+    /// The buttons may be there now.
+    pub fn on_devices_changed(&self) {
+        let _ = self.messages.send(LinkMessage::DevicesChanged);
     }
 }
 
@@ -311,14 +332,44 @@ fn spawn_keys_thread(
     InputThread::spawn(input, channel, engine_sender.clone(), Arc::new(notify))
 }
 
+/// The keys of the side plate, which the special buttons send as well. Another program can hold them.
+/// Without them, everything else of the link goes on.
+struct PlateKeys {
+    find: FindKeys,
+    grab: fn(&mut DeviceNode) -> Result<()>,
+    /// It has the grab.
+    thread: Option<InputThread>,
+    are_grabbed: bool,
+    missing_since: Option<Instant>,
+    /// Whether the log has the reason.
+    is_logged: bool,
+    next_search: Option<Instant>,
+}
+
+impl PlateKeys {
+    fn new(find: FindKeys, grab: fn(&mut DeviceNode) -> Result<()>) -> Self {
+        PlateKeys {
+            find,
+            grab,
+            thread: None,
+            are_grabbed: false,
+            missing_since: None,
+            is_logged: false,
+            next_search: None,
+        }
+    }
+}
+
 /// The only owner of the link's control node.
 struct Owner<Node: ControlNode> {
     link: MouseLink,
     control: MouseControl<Node>,
+    own_sender: Sender<LinkMessage>,
     engine_sender: Sender<EngineMessage>,
+    keys: PlateKeys,
+    /// That of the thread in `keys`.
     input: Option<InputSender>,
     wishes: Wishes,
-    are_keys_grabbed: bool,
     has_started: bool,
     dock: Option<DockPart>,
     mouse: Option<MousePart>,
@@ -330,15 +381,18 @@ impl<Node: ControlNode> Owner<Node> {
     fn new(
         link: MouseLink,
         control: MouseControl<Node>,
+        keys: PlateKeys,
+        own_sender: Sender<LinkMessage>,
         engine_sender: Sender<EngineMessage>,
     ) -> Self {
         Owner {
             link,
             control,
+            own_sender,
             engine_sender,
+            keys,
             input: None,
             wishes: Wishes::default(),
-            are_keys_grabbed: false,
             has_started: false,
             dock: None,
             mouse: None,
@@ -351,6 +405,7 @@ impl<Node: ControlNode> Owner<Node> {
             let deadlines = [
                 self.dock.as_ref().and_then(|dock| dock.deadline),
                 self.mouse.as_ref().and_then(MousePart::deadline),
+                self.keys.next_search,
             ];
             let message = match deadlines.into_iter().flatten().min() {
                 Some(deadline) => {
@@ -439,13 +494,26 @@ impl<Node: ControlNode> Owner<Node> {
             }
             LinkMessage::Store(settings, reply_sender) => self.store(settings, reply_sender),
             LinkMessage::Notice(notice) => self.on_notice(notice),
-            LinkMessage::KeysGrabbed => {
-                self.are_keys_grabbed = true;
-                if let Some(mouse) = &mut self.mouse {
-                    mouse.are_keys_grabbed = true;
+            LinkMessage::DevicesChanged => {
+                if self.keys.thread.is_none() {
+                    self.look_for_keys();
                 }
             }
-            LinkMessage::KeysLost | LinkMessage::Stop => {
+            LinkMessage::KeysGrabbed => {
+                self.keys.missing_since = None;
+                self.keys.is_logged = false;
+                self.set_keys_grabbed(true);
+                self.tell(LinkEvent::ButtonsWork);
+            }
+            LinkMessage::KeysLost => {
+                self.set_keys_grabbed(false);
+                self.input = None;
+                self.tell(LinkEvent::ButtonsLost);
+                let outcome = self.keys.thread.take().map(InputThread::stop);
+                let error = outcome.and_then(Result::err);
+                self.on_keys_failure(&error.unwrap_or_else(|| anyhow!("their thread has ended")));
+            }
+            LinkMessage::Stop => {
                 if let Some(mouse) = &mut self.mouse {
                     mouse.give_back_buttons(&mut self.control);
                 }
@@ -454,6 +522,52 @@ impl<Node: ControlNode> Owner<Node> {
             LinkMessage::Unplugged => return ControlFlow::Break(()),
         }
         ControlFlow::Continue(())
+    }
+
+    fn set_keys_grabbed(&mut self, are_grabbed: bool) {
+        self.keys.are_grabbed = are_grabbed;
+        if let Some(mouse) = &mut self.mouse {
+            mouse.are_keys_grabbed = are_grabbed;
+        }
+    }
+
+    fn look_for_keys(&mut self) {
+        self.keys.next_search = None;
+        let node = match (self.keys.find)() {
+            Ok(node) => node,
+            Err(error) => return self.on_keys_failure(&error),
+        };
+        let messages = self.own_sender.clone();
+        let thread = spawn_keys_thread(
+            self.link,
+            node,
+            self.keys.grab,
+            &self.engine_sender,
+            messages,
+        );
+        let input = thread.sender();
+        let mouse = self.mouse.as_ref();
+        if let Some(side_plate) = mouse.and_then(|mouse| mouse.state.side_plate) {
+            input.send(InputMessage::SidePlate(Some(side_plate)));
+        }
+        self.input = Some(input);
+        self.keys.thread = Some(thread);
+    }
+
+    fn on_keys_failure(&mut self, error: &anyhow::Error) {
+        let now = Instant::now();
+        let missing_since = *self.keys.missing_since.get_or_insert(now);
+        if now < missing_since + KEYS_PATIENCE {
+            self.keys.next_search = Some(missing_since + KEYS_PATIENCE);
+            return;
+        }
+
+        self.keys.next_search = Some(now + RETRY_PAUSE);
+        let reason = format!("{error:#}");
+        if !std::mem::replace(&mut self.keys.is_logged, true) {
+            tracing::warn!(link = ?self.link, "the buttons of the mouse cannot be bound: {reason}");
+        }
+        self.tell(LinkEvent::ButtonsUnusable { reason });
     }
 
     /// With the first wishes, so that nothing is written before they are known.
@@ -503,7 +617,7 @@ impl<Node: ControlNode> Owner<Node> {
             (Some(address), None) => {
                 let naga = &self.wishes.naga;
                 let is_on_dock = self.link == MouseLink::Dock;
-                let mouse = MousePart::new(address, is_on_dock, naga, self.are_keys_grabbed);
+                let mouse = MousePart::new(address, is_on_dock, naga, self.keys.are_grabbed);
                 self.mouse = Some(mouse);
             }
             (Some(_), Some(_)) => {}
@@ -591,6 +705,9 @@ impl<Node: ControlNode> Owner<Node> {
             && is_due(dock.deadline)
         {
             dock.give_up_pairing(&mut self.control);
+        }
+        if is_due(self.keys.next_search) {
+            self.look_for_keys();
         }
         if let Some(mouse) = &mut self.mouse {
             mouse.run_due(now, &mut self.control);
@@ -722,7 +839,9 @@ mod tests {
         fn of(link: MouseLink, fake: &FakeMouseLink) -> Self {
             let (engine_sender, engine) = mpsc::channel();
             let control = MouseControl::over(Transport::over(fake.clone()));
-            let mut owner = Owner::new(link, control, engine_sender);
+            let keys = PlateKeys::new(no_keys(), input::grab);
+            let (own_sender, _) = mpsc::channel();
+            let mut owner = Owner::new(link, control, keys, own_sender, engine_sender);
             let (input_sender, input) = input_channel().unwrap();
             owner.input = Some(input_sender);
             Harness {
@@ -774,6 +893,10 @@ mod tests {
                 .iter()
                 .any(|message| matches!(message, InputMessage::ReleaseAll))
         }
+    }
+
+    fn no_keys() -> FindKeys {
+        Box::new(|| Err(anyhow!("there is no keyboard")))
     }
 
     /// The mouse does not behave the same on each of them.
@@ -1463,6 +1586,97 @@ mod tests {
         assert!(fake.writes().iter().all(|write| write.command_id != 0x42));
     }
 
+    type TestParts = LinkParts<FakeMouseLink, UnixStream>;
+
+    /// Returns the other end of the notices. Dropping it is like an unplug.
+    fn test_parts() -> (TestParts, UnixStream) {
+        let (notices, reader) = UnixStream::pair().unwrap();
+        let parts = LinkParts {
+            control: MouseControl::over(Transport::over(FakeMouseLink::new())),
+            notices: reader,
+            find_keys: no_keys(),
+            grab: input::grab,
+        };
+        (parts, notices)
+    }
+
+    /// Runs the supervisor for an hour of simulated time. Each search ends with the next of `outcomes`,
+    /// and after them the device is gone. No event ever comes. Returns when the searches were, and what
+    /// the engine heard.
+    async fn supervise_without_events(outcomes: Vec<HidError>) -> (Vec<Duration>, Vec<LinkEvent>) {
+        let (engine_sender, engine) = mpsc::channel();
+        let started_at = tokio::time::Instant::now();
+        let mut outcomes = outcomes.into_iter();
+        let mut searches = Vec::new();
+        let open = || -> Result<TestParts, HidError> {
+            searches.push(started_at.elapsed());
+            Err(outcomes.next().unwrap_or(HidError::DeviceNotFound))
+        };
+        let no_event = async || std::future::pending().await;
+        let supervisor = supervise(MouseLink::Dock, open, no_event, engine_sender);
+        let hour = Duration::from_secs(3600);
+        assert!(tokio::time::timeout(hour, supervisor).await.is_err());
+        let events = engine.try_iter().map(|message| match message {
+            EngineMessage::MouseLink(_, event) => event,
+            _ => panic!("only events of the link"),
+        });
+        let events = events.collect();
+        (searches, events)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_device_is_looked_for_without_any_event() {
+        let (searches, _) = supervise_without_events(Vec::new()).await;
+        assert_eq!(searches[1], SEARCH_PAUSE);
+        assert_eq!(searches[2], 2 * SEARCH_PAUSE, "again and again");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failure_is_told_once_until_the_device_was_gone() {
+        let in_use = || HidError::Ioctl {
+            operation: "a test",
+            source: nix::errno::Errno::EACCES,
+        };
+        let outcomes = vec![in_use(), in_use(), HidError::DeviceNotFound, in_use()];
+        let (searches, events) = supervise_without_events(outcomes).await;
+        assert_eq!(searches[1], RETRY_PAUSE);
+        let failures = events.iter();
+        let failures = failures.filter(|event| matches!(event, LinkEvent::Unusable { .. }));
+        assert_eq!(failures.count(), 2);
+    }
+
+    #[test]
+    fn a_device_that_is_plugged_in_again_does_not_wait() {
+        let (engine_sender, engine) = mpsc::channel();
+        let (opened_sender, opened) = mpsc::channel();
+        let hotplug = Arc::new(tokio::sync::Notify::new());
+        let events = hotplug.clone();
+        thread::spawn(move || {
+            let open = move || {
+                let (parts, notices) = test_parts();
+                opened_sender.send(notices).unwrap();
+                Ok(parts)
+            };
+            let next_event = async move || events.notified().await;
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(supervise(MouseLink::Dock, open, next_event, engine_sender));
+        });
+        let time_limit = Duration::from_secs(5);
+        drop(opened.recv_timeout(time_limit).expect("the first link"));
+        while !matches!(
+            engine
+                .recv_timeout(time_limit)
+                .expect("the end of the link"),
+            EngineMessage::MouseLink(_, LinkEvent::Detached)
+        ) {}
+        hotplug.notify_one();
+        let shortest_pause = Duration::from_millis(900);
+        opened.recv_timeout(shortest_pause).expect("the next link");
+    }
+
     #[test]
     fn a_link_ends_with_its_device() {
         let fake = FakeMouseLink::new();
@@ -1471,7 +1685,7 @@ mod tests {
         let parts = LinkParts {
             control: MouseControl::over(Transport::over(fake.clone())),
             notices: reader,
-            keys: None,
+            find_keys: no_keys(),
             grab: input::grab,
         };
         let mut link = MouseLinkThread::spawn(MouseLink::Dongle, parts, engine_sender);

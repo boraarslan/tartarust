@@ -292,12 +292,13 @@ fn side_plate_and_special_buttons_of_the_mouse_are_remapped() {
     }
     let mut loopback = Loopback::start(config);
     let mut side_plate = build_keyboard("tartarust-test-plate");
+    let plate_path = node_path(&mut side_plate);
     let mouse = FakeMouseLink::new();
     let (mut notices, reader) = UnixStream::pair().unwrap();
     let parts = LinkParts {
         control: MouseControl::over(Transport::over(mouse.clone())),
         notices: reader,
-        keys: Some(source_node(&node_path(&mut side_plate), None)),
+        find_keys: Box::new(move || Ok(source_node(&plate_path, None))),
         grab: input::grab_unchecked,
     };
     let link = MouseLinkThread::spawn(MouseLink::Dock, parts, loopback.engine_sender.clone());

@@ -43,7 +43,7 @@ pub use tartarust_protocol::stored::{ScrollMode, StoredSetting};
 pub const BUILD_VERSION: &str = env!("TARTARUST_BUILD_VERSION");
 
 /// Raise it with every change to a message. `samples/` has the messages of this number.
-pub const PROTOCOL_VERSION: u32 = 12;
+pub const PROTOCOL_VERSION: u32 = 13;
 
 /// Daemons from this number on keep unsaved edits over a restart.
 const KEEPS_EDITS_SINCE: u32 = 10;
@@ -305,6 +305,10 @@ pub enum Problem {
         link: MouseLink,
         reason: String,
     },
+    /// Its light and its settings work, but no key of the side plate and no special button.
+    MouseButtonsUnusable {
+        reason: String,
+    },
     /// Analog mode is on, but the keypad does not stay in the mode it needs.
     NoPressure,
     ProgramNotFound {
@@ -338,6 +342,9 @@ impl std::fmt::Display for Problem {
                     MouseLink::Dock => "dock",
                 };
                 write!(formatter, "cannot use the mouse over its {link}: {reason}")
+            }
+            Problem::MouseButtonsUnusable { reason } => {
+                write!(formatter, "cannot bind the buttons of the mouse: {reason}")
             }
             Problem::NoPressure => formatter.write_str(
                 "the keypad does not stay in analog mode, so its grid works without pressure",
@@ -806,6 +813,9 @@ mod tests {
                         reason: detail.clone(),
                     },
                     Problem::KeypadUnusable {
+                        reason: detail.clone(),
+                    },
+                    Problem::MouseButtonsUnusable {
                         reason: detail.clone(),
                     },
                     Problem::NoPressure,
