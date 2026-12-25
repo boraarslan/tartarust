@@ -286,6 +286,23 @@ Checked on 2026-12-23 through the dock with `~/.cache/tartarust/naga-buttons.py`
 - A real change of a button, the DPI or the polling rate leaves the live light alone.
 - A sleeping mouse answers a command only after about 0.5 s, so the driver usually sees no answer at all.
 
+## What the code of Synapse says
+
+Read on 2026-12-25 from the pages of Synapse 4 for the mouse and the dock, as the VM had them in its cache.
+No device was attached. Together with the captures from above:
+
+- A stage is picked with `04/06` and store `01`, so Synapse changes the stored start stage with every pick.
+  No capture has a `04/06` with store `00`.
+- For a DPI that is only live it sends `04/05` with store `00` and reads that back, as this driver does.
+- Polling rates: 125, 500 and 1000 Hz for the mouse alone, and also 2000, 4000 and 8000 Hz through the dock.
+  It never offers 250 Hz. With a second device paired to the dock it limits the mouse to 1000 or 2000 Hz,
+  which depends on the firmware.
+- While it runs, it draws every effect itself, frame by frame (`0f/02` with effect `08`, then `0f/03`). It has
+  no call that sends Breathing with a speed to these two devices, so it cannot tell whether they follow one.
+- Its library has a setting for the light during a charge: `03/90` reads it, `03/10` writes one byte. The pages
+  of the mouse and the dock do not use it. The dock passes the question on to the mouse, which was asleep.
+- It keeps the mouse in driver mode, so what the buttons do by themselves cannot be seen there.
+
 ## Not known yet
 
 The driver assumes what stands in the second column.
@@ -297,6 +314,7 @@ The driver assumes what stands in the second column.
 | Does a press of them change the stored start stage? | Nothing. The driver reads the table again |
 | Does the DPI report of a wake always come before the driver has asked everything? | Yes. A later one counts as a press |
 | Does the mouse show a colour while it charges on its cable with a battery that is not full? | No |
+| Does the mouse know `03/90`, and what is it set to? | Nothing. The driver does not ask |
 | Does the scroll mode button always go up and back down? | Yes, from four presses |
 
 ## Speed of the effects
