@@ -314,13 +314,17 @@ Calibration page of Synapse. The first argument is the store, the second the sen
 | Asymmetric Cut-off on, or one of its distances | `0b/03 [00 04 01]`, `0b/0b [00 04 04 00]`, then `0b/05 [00 04 <lift-off> <landing> 00 00 00 00 00 00]` |
 | Asymmetric Cut-off off | `0b/03 [00 04 01]`, `0b/0b [00 04 01 01]` |
 
-- `0b/03` turns the feature on, `0b/0b` sets mode and height, `0b/05` the two distances. Each distance is the
+- `0b/03` opens the setting, `0b/0b` sets mode and height, `0b/05` the two distances. Each distance is the
   number on the page less one: 13 and 12 are sent as `0c 0b`. The highest lift-off is 26, the lowest 2.
 - They are read with `0b/83`, `0b/8b` and `0b/85` and the arguments `[<store> 04]`.
 - Synapse only writes the store `00`, but the store `01` reads the same afterwards. So there seems to be a
-  single value, as for the scroll mode. Whether it outlives a sleep or a switch off was not tested.
-- Before the test, the feature was off (`0b/83` = `00`) with height `01` and the distances `0c 0b`. Synapse has no
-  switch for that. `0b/03 [00 04 00]` turns it off, but also sets the height to `02`.
+  single value, as for the scroll mode. The mouse also takes the store `01`.
+- `0b/03` is only the key to it. After a restart of the mouse `0b/83` reads `00`, but mode and distances are still
+  there and count. Without it, `0b/05` fails. `0b/03 [00 04 00]` also sets mode `01` with height `02`, so there is
+  no reason to send it.
+- Before the test, the mouse had `0b/83` = `00`, mode `01` with height `01`, and the distances `0c 0b`. That is medium.
+- Measured with a bank card under each side of the mouse: lift-off 26 and landing 25 gave 988 reports a second, 2
+  and 1 gave none, also after the mouse was switched off and on. A normal sleep was not tried.
 - The mouse sends no report of its own about it. Opening the page sends nothing either.
 - Synapse sent no sensor command when it connected.
 
