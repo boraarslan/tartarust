@@ -5,8 +5,8 @@ use std::collections::HashMap;
 use zbus::Connection;
 use zbus::zvariant::Value;
 
-/// In percent. The user hears once of each one that the battery falls to.
-const LEVELS: [u8; 3] = [25, 10, 5];
+use tartarust_ipc::LOW_BATTERY_LEVELS as LEVELS;
+
 /// More than this above the last level can only come from a charge.
 const RISE: u8 = 10;
 

@@ -250,6 +250,10 @@ impl NagaPresence {
     }
 }
 
+/// In percent. The desktop tells the user once of each one that the battery of the mouse falls to. The
+/// mouse has a level of its own for its light.
+pub const LOW_BATTERY_LEVELS: [u8; 3] = [25, 10, 5];
+
 /// Through what the computer reaches the mouse. The first one is used if there are several.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

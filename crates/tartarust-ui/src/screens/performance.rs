@@ -7,15 +7,16 @@ use gpui::{AnyElement, Context, Div, Entity, SharedString, Window, div};
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::slider::{SliderEvent, SliderState};
 use tartarust_ipc::{
-    DPI_RANGE, LOW_BATTERY_PERCENT, MAX_DPI_STAGES, MouseLink, NagaPresence, Request,
-    SLEEP_SECONDS, ScrollMode, StoreFailure, StoredSetting,
+    DPI_RANGE, LOW_BATTERY_LEVELS, LOW_BATTERY_PERCENT, MAX_DPI_STAGES, MouseLink, NagaPresence,
+    Request, SLEEP_SECONDS, ScrollMode, StoreFailure, StoredSetting,
 };
 
 use super::PageView;
 use crate::drawing::{DevicePicture, Drawing, Plate};
 use crate::elements::{
     InstrumentStyle, SegmentedControl, SliderRow, ViewCallback, bench, card, column, empty_panel,
-    field_label, page, redraw_next_frame, remove_button, row, stage, status_led, switch_row,
+    field_label, page, redraw_next_frame, remove_button, row, spacer, stage, status_led,
+    switch_row,
 };
 use crate::model::AppState;
 use crate::store;
@@ -416,9 +417,17 @@ impl Performance {
         });
         let low_battery = shown.low_battery_percent.map(|percent| {
             let control = SliderRow::with_text(&self.low_battery, format!("{percent}%"));
-            self.labeled(state, "Low battery warning", control, |setting| {
+            self.labeled(state, "Low battery, on the mouse", control, |setting| {
                 matches!(setting, StoredSetting::LowBattery { .. })
             })
+        });
+        let desktop_warnings = low_battery.is_some().then(|| {
+            let levels = LOW_BATTERY_LEVELS.map(|percent| format!("{percent}%"));
+            row()
+                .child(field_label("Low battery, on the desktop"))
+                .child(spacer())
+                .child(div().monospace().child(levels.join("  ")))
+                .into_any_element()
         });
 
         let containers = [
@@ -426,7 +435,7 @@ impl Performance {
             vec![polling_rate],
             vec![mode, smart_reel, acceleration],
             vec![sleep],
-            vec![low_battery],
+            vec![low_battery, desktop_warnings],
         ];
         let containers = containers
             .into_iter()
