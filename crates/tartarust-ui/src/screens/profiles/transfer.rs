@@ -6,8 +6,8 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use gpui::{AsyncApp, Entity};
-use tartarust_ipc::bundle::{self, Bundle};
-use tartarust_ipc::{Edit, ProfileName};
+use tartarust_ipc::bundle::{self, Bundle, Import};
+use tartarust_ipc::{Edit, MacroName, ProfileName};
 
 use crate::model::AppState;
 use crate::store;
@@ -48,12 +48,7 @@ pub async fn export_profile(
     ))
 }
 
-pub async fn import_profiles(
-    store: &Entity<AppState>,
-    file_path: &str,
-    options: ImportOptions,
-    context: &mut AsyncApp,
-) -> Result<String, String> {
+pub async fn read_import(file_path: &str, context: &mut AsyncApp) -> Result<Import, String> {
     let path = parse_path(file_path).ok_or("enter a file path")?;
     let source = path.clone();
     let contents = run_file_operation("reading the file", context, move || {
@@ -62,17 +57,46 @@ pub async fn import_profiles(
     .await?
     .map_err(|error| format!("reading {}: {error}", path.display()))?;
 
-    let mut bundles = bundle::parse(&contents)?;
+    bundle::parse(&contents)
+}
+
+pub async fn import_profiles(
+    store: &Entity<AppState>,
+    mut import: Import,
+    options: ImportOptions,
+    context: &mut AsyncApp,
+) -> Result<String, String> {
     if let Some(new_name) = options.rename {
-        let [bundle] = &mut bundles[..] else {
+        let [bundle] = &mut import.bundles[..] else {
             return Err("another name needs a file with a single profile".into());
         };
         bundle.name = new_name;
     }
-    let imported = send_imports(store, bundles, options.overwrite, context).await?;
-    Ok(format!(
-        "Imported {imported} profile(s) — press Save to keep"
-    ))
+    let additions = additions(&import);
+    let imported = send_imports(store, import.bundles, options.overwrite, context).await?;
+    let mut note = format!("Imported {imported} profile(s) — press Save to keep");
+    for addition in additions {
+        note = format!("{note}. {addition}");
+    }
+    Ok(note)
+}
+
+/// What else the user should know about a file.
+pub fn additions(import: &Import) -> Vec<String> {
+    let macro_names: Vec<_> = import
+        .macro_names()
+        .into_iter()
+        .map(MacroName::as_str)
+        .collect();
+    let left_out: Vec<_> = import.left_out.iter().map(ProfileName::as_str).collect();
+    let additions = [
+        ("Macros that type keys", macro_names),
+        ("Left out, because they are for the Naga", left_out),
+    ];
+    let additions = additions.into_iter().filter(|(_, names)| !names.is_empty());
+    additions
+        .map(|(label, names)| format!("{label}: {}", names.join(", ")))
+        .collect()
 }
 
 /// A refused profile does not stop the ones after it. Returns how many were imported.

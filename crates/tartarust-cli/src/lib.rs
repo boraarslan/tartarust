@@ -1,6 +1,7 @@
 mod service;
 
 use std::ffi::OsString;
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
 
@@ -9,7 +10,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 use serde_json::json;
 
-use tartarust_ipc::bundle::{self, Bundle};
+use tartarust_ipc::bundle::{self, Bundle, Import};
 use tartarust_ipc::client::Client;
 use tartarust_ipc::{
     BindAction, Config, ControlId, DaemonState, Edit, Effect, EffectSpeed, Layer, LiveLightTarget,
@@ -145,7 +146,8 @@ enum ProfileOperation {
     },
     /// Commit the daemon's pending session edits to its config file.
     Save,
-    /// Import an exported profile, or every profile of a config file, and save.
+    /// Import an exported profile, or every keypad profile of a config file, and save. Asks first if keys
+    /// of it start programs.
     Import {
         /// A file from `tartarust profile export` or a config.toml. `-` reads stdin.
         file: PathBuf,
@@ -158,6 +160,9 @@ enum ProfileOperation {
         /// Apply for this session only; skip the daemon's save-to-disk step.
         #[arg(long)]
         no_save: bool,
+        /// Do not ask about programs that keys of the file start.
+        #[arg(long)]
+        yes: bool,
     },
 }
 
@@ -709,7 +714,8 @@ fn profile_command(operation: ProfileOperation) -> Result<()> {
             rename,
             force,
             no_save,
-        } => import_profiles(&file, rename, force, no_save),
+            yes,
+        } => import_profiles(&file, rename, force, no_save, yes),
     }
 }
 
@@ -732,34 +738,100 @@ fn export_profile(name: &ProfileName, output: Option<PathBuf>) -> Result<()> {
     Ok(())
 }
 
+/// Whether the user agrees with the programs that keys of an imported file start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Approval {
+    Given,
+    Asked,
+    Missing,
+}
+
+impl Approval {
+    fn of(has_commands: bool, is_given: bool, can_ask: bool) -> Self {
+        match (has_commands && !is_given, can_ask) {
+            (false, _) => Approval::Given,
+            (true, true) => Approval::Asked,
+            (true, false) => Approval::Missing,
+        }
+    }
+}
+
+/// Tells what the file brings along, and fails if the user does not want it.
+fn check_import(import: &Import, is_given: bool, can_ask: bool) -> Result<()> {
+    // Quoted, because a name with a control sequence could wipe the commands from the terminal.
+    let macro_names = import.macro_names().into_iter();
+    let macro_names: Vec<_> = macro_names
+        .map(|name| format!("{:?}", name.as_str()))
+        .collect();
+    if !macro_names.is_empty() {
+        println!("macros of this file type keys: {}", join(&macro_names));
+    }
+    let left_out = import.left_out.iter();
+    let left_out: Vec<_> = left_out
+        .map(|name| format!("{:?}", name.as_str()))
+        .collect();
+    if !left_out.is_empty() {
+        println!(
+            "left out, because they are for the Naga: {}",
+            join(&left_out)
+        );
+    }
+    let commands = import.commands();
+    if !commands.is_empty() {
+        println!("keys of this file start programs:");
+        for command in &commands {
+            println!("  {command}");
+        }
+    }
+
+    match Approval::of(!commands.is_empty(), is_given, can_ask) {
+        Approval::Given => Ok(()),
+        Approval::Missing => bail!("nothing was imported: add --yes if these programs are fine"),
+        Approval::Asked => {
+            print!("Import it? [y/N] ");
+            std::io::stdout().flush()?;
+            let mut answer = String::new();
+            std::io::stdin().read_line(&mut answer)?;
+            if !["y", "yes"].contains(&answer.trim().to_lowercase().as_str()) {
+                bail!("nothing was imported");
+            }
+            Ok(())
+        }
+    }
+}
+
 fn import_profiles(
     file: &Path,
     rename: Option<ProfileName>,
     force: bool,
     no_save: bool,
+    is_approved: bool,
 ) -> Result<()> {
-    let text = if file == Path::new("-") {
+    let is_from_stdin = file == Path::new("-");
+    let text = if is_from_stdin {
         std::io::read_to_string(std::io::stdin()).context("reading stdin")?
     } else {
         std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?
     };
 
-    let mut bundles = bundle::parse(&text).map_err(anyhow::Error::msg)?;
+    let mut import = bundle::parse(&text).map_err(anyhow::Error::msg)?;
     if let Some(new_name) = rename {
-        let [bundle] = &mut bundles[..] else {
+        let [bundle] = &mut import.bundles[..] else {
             bail!("--rename needs a file with a single profile");
         };
         bundle.name = new_name;
     }
+    let can_ask = !is_from_stdin && std::io::stdin().is_terminal();
+    check_import(&import, is_approved, can_ask)?;
 
     // A save writes the whole live config, including edits that the user has not saved.
     let mut daemon = Daemon::connect()?;
     let had_unsaved = !daemon.state()?.unsaved.is_empty();
 
     // One refused profile does not keep the others out.
-    let total = bundles.len();
+    let total = import.bundles.len();
     let mut failures = Vec::new();
-    for bundle in bundles {
+    for bundle in import.bundles {
         let name = bundle.name.clone();
         let macro_count = bundle.macros.len();
         let import = Request::Edit(Edit::ImportProfile {
@@ -909,6 +981,16 @@ mod tests {
         assert!(parse_color("gg0000").is_err());
         assert!(parse_color("12345").is_err());
         assert!(parse_color("1234567").is_err());
+    }
+
+    #[test]
+    fn only_a_file_with_commands_needs_an_approval() {
+        for (is_given, can_ask) in [(false, false), (false, true), (true, false), (true, true)] {
+            assert_eq!(Approval::of(false, is_given, can_ask), Approval::Given);
+        }
+        assert_eq!(Approval::of(true, true, false), Approval::Given);
+        assert_eq!(Approval::of(true, false, true), Approval::Asked);
+        assert_eq!(Approval::of(true, false, false), Approval::Missing);
     }
 
     #[test]

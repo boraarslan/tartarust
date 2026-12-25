@@ -175,7 +175,8 @@ tartarust dock unpair
 # Move profiles between machines / installs (bundles include referenced macros)
 tartarust profile export "MMO Grind" -o grind.toml
 tartarust profile import grind.toml            # add --force to overwrite
-tartarust profile import other-config.toml     # every profile of a config file
+tartarust profile import other-config.toml     # every keypad profile of a config file
+# An import lists the programs that its keys start and asks. Without a terminal, add --yes.
 ```
 
 See [`docs/examples/config.toml`](docs/examples/config.toml) for the config

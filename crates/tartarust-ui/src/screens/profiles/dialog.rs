@@ -1,11 +1,14 @@
 use gpui::prelude::*;
-use gpui::{Context, Entity, EventEmitter, FontWeight, Window, div};
-use gpui_component::input::{Input, InputState};
+use gpui::{AsyncApp, Context, Entity, EventEmitter, FontWeight, Window, div};
+use gpui_component::input::{Input, InputEvent, InputState};
 
 use tartarust_ipc::ProfileName;
+use tartarust_ipc::bundle::Import;
 
 use super::transfer::{self, ImportOptions};
-use crate::elements::{Button, InstrumentStyle, ViewCallback, card, dismiss_layer, switch_row};
+use crate::elements::{
+    Button, InstrumentStyle, ViewCallback, card, column, dismiss_layer, field_label, switch_row,
+};
 use crate::model::AppState;
 use crate::theme::{palette, scaled};
 
@@ -27,6 +30,14 @@ pub struct TransferDialog {
     overwrite: bool,
     running: bool,
     error: Option<String>,
+    /// A file whose keys start programs. The next click imports it.
+    reviewed: Option<Import>,
+}
+
+/// What a click has led to.
+enum Outcome {
+    Finished { note: String },
+    NeedsReview(Import),
 }
 
 impl EventEmitter<TransferDialogEvent> for TransferDialog {}
@@ -78,6 +89,14 @@ impl TransferDialog {
         context: &mut Context<Self>,
     ) -> Self {
         file_path.update(context, |input, context| input.focus(window, context));
+        context
+            .subscribe(&file_path, |dialog, _, event, context| {
+                if matches!(event, InputEvent::Change) {
+                    dialog.reviewed = None;
+                    context.notify();
+                }
+            })
+            .detach();
         Self {
             store,
             transfer,
@@ -85,6 +104,7 @@ impl TransferDialog {
             overwrite: false,
             running: false,
             error: None,
+            reviewed: None,
         }
     }
 
@@ -106,32 +126,35 @@ impl TransferDialog {
         let store = self.store.clone();
         let overwrite = self.overwrite;
         let transfer = self.transfer.clone();
+        let reviewed = self.reviewed.clone();
         let file_path = self.file_path.read(context).value().to_string();
         context
             .spawn(async move |dialog, context| {
                 let outcome = match transfer {
-                    Transfer::Export { profile_name } => {
-                        transfer::export_profile(
-                            &store,
-                            profile_name,
-                            &file_path,
-                            overwrite,
-                            context,
-                        )
-                        .await
-                    }
+                    Transfer::Export { profile_name } => transfer::export_profile(
+                        &store,
+                        profile_name,
+                        &file_path,
+                        overwrite,
+                        context,
+                    )
+                    .await
+                    .map(|note| Outcome::Finished { note }),
                     Transfer::Import { rename } => {
                         let rename =
                             rename.read_with(context, |input, _| input.value().trim().to_string());
                         let rename = (!rename.is_empty()).then(|| ProfileName::from(rename));
                         let options = ImportOptions { rename, overwrite };
-                        transfer::import_profiles(&store, &file_path, options, context).await
+                        run_import(&store, &file_path, reviewed, options, context).await
                     }
                 };
                 let _ = dialog.update(context, |dialog, context| {
                     dialog.running = false;
                     match outcome {
-                        Ok(note) => context.emit(TransferDialogEvent::Finished { note }),
+                        Ok(Outcome::Finished { note }) => {
+                            context.emit(TransferDialogEvent::Finished { note });
+                        }
+                        Ok(Outcome::NeedsReview(import)) => dialog.reviewed = Some(import),
                         Err(error) => dialog.error = Some(error),
                     }
                     context.notify();
@@ -141,13 +164,57 @@ impl TransferDialog {
     }
 }
 
+/// Imports what the user has seen, even if the file has changed since.
+async fn run_import(
+    store: &Entity<AppState>,
+    file_path: &str,
+    reviewed: Option<Import>,
+    options: ImportOptions,
+    context: &mut AsyncApp,
+) -> Result<Outcome, String> {
+    let import = match reviewed {
+        Some(import) => import,
+        None => {
+            let import = transfer::read_import(file_path, context).await?;
+            if !import.commands().is_empty() {
+                return Ok(Outcome::NeedsReview(import));
+            }
+            import
+        }
+    };
+    let note = transfer::import_profiles(store, import, options, context).await?;
+    Ok(Outcome::Finished { note })
+}
+
+fn review(import: &Import) -> impl IntoElement {
+    let commands = import.commands().into_iter();
+    let commands = commands.map(|command| div().monospace().text_scaled(11.).child(command));
+    let additions = transfer::additions(import).into_iter();
+    column()
+        .id("transfer-review")
+        .max_h(scaled(240.))
+        .overflow_y_scroll()
+        .gap(scaled(6.))
+        .child(
+            div()
+                .text_color(palette::amber())
+                .child("Keys of this file start programs:"),
+        )
+        .children(commands)
+        .children(additions.map(field_label))
+}
+
 impl Render for TransferDialog {
     fn render(&mut self, _window: &mut Window, context: &mut Context<Self>) -> impl IntoElement {
         let (title, action, progress, rename) = match &self.transfer {
             Transfer::Export { .. } => ("EXPORT", "Export", "Exporting…", None),
             Transfer::Import { rename } => ("IMPORT", "Import", "Importing…", Some(rename)),
         };
-        let action = if self.running { progress } else { action };
+        let action = match (self.running, &self.reviewed) {
+            (true, _) => progress,
+            (false, Some(_)) => "Import anyway",
+            (false, None) => action,
+        };
 
         let body = card()
             .w(scaled(480.))
@@ -174,6 +241,7 @@ impl Render for TransferDialog {
                     context.notify();
                 }),
             ))
+            .children(self.reviewed.as_ref().map(review))
             .children(
                 self.error
                     .clone()
