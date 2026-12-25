@@ -45,8 +45,23 @@ pub fn control_name(control: ControlId) -> String {
     }
 }
 
+/// As soon as one layer has a bind, the button only sends a key to the driver. The mouse has no command
+/// for what these do by themselves, so without a bind they do nothing then.
+fn is_dead_beside_a_bind(control: ControlId) -> bool {
+    matches!(
+        control,
+        ControlId::Naga(
+            NagaControl::AiPrompt
+                | NagaControl::RingFinger
+                | NagaControl::ProfileButton
+                | NagaControl::TiltLeft
+                | NagaControl::TiltRight
+        )
+    )
+}
+
 /// What the control does while nothing is bound to it, where that is one key of the keyboard.
-pub fn factory_legend(control: ControlId) -> String {
+fn factory_legend(control: ControlId) -> String {
     match control {
         ControlId::Thumb(direction) => arrow(direction).into(),
         ControlId::Grid(_) | ControlId::ThumbButton => {
@@ -85,6 +100,10 @@ impl AppState {
             Layer::Hypershift => self.bind_of(control, Layer::Base),
         };
         let action = own.or(below);
+        let is_dead = action.is_none()
+            && is_dead_beside_a_bind(control)
+            && self.bind_of(control, Layer::Hypershift).is_some();
+        let action = action.or(is_dead.then_some(&BindAction::Disable));
         Legend {
             text: match action {
                 Some(action) => bind_label(action),
@@ -120,6 +139,27 @@ mod tests {
             let unique: BTreeSet<&String> = names.iter().collect();
             assert_eq!(names.len(), unique.len(), "{names:?}");
         }
+    }
+
+    #[test]
+    fn five_buttons_are_off_beside_a_bind_for_hypershift() {
+        let mut state = AppState::sample();
+        let profile = state.view(RemappedDevice::Naga).opened_profile.clone();
+        let profile = state.config.naga.profiles.get_mut(&profile).unwrap();
+        profile.base.clear();
+        profile.hypershift.clear();
+        for control in ["tilt-left", "dpi-up"] {
+            let control = control.parse().unwrap();
+            profile.hypershift.insert(control, BindAction::Hypershift);
+        }
+        let tone = |control: &str| state.legend(control.parse().unwrap(), Layer::Base).tone;
+        assert_eq!(tone("tilt-left"), LegendTone::Off);
+        assert_eq!(tone("tilt-right"), LegendTone::Default);
+        assert_eq!(
+            tone("dpi-up"),
+            LegendTone::Default,
+            "the daemon does its work"
+        );
     }
 
     #[test]

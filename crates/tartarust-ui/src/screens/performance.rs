@@ -3,7 +3,7 @@
 use std::ops::RangeInclusive;
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, Div, Entity, SharedString, Window, div};
+use gpui::{AnyElement, Context, Div, Entity, SharedString, Window, div, transparent_black};
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::slider::{SliderEvent, SliderState};
 use tartarust_ipc::{
@@ -225,12 +225,12 @@ impl Performance {
     }
 
     fn stages(&self, state: &AppState, active: u8, stages: &[u16], context: &Context<Self>) -> Div {
-        // Until the save, the mouse does not know the new stages.
-        let is_stored = !state
-            .naga
-            .waiting
-            .iter()
-            .any(|waiting| matches!(waiting.setting, StoredSetting::DpiStages { .. }));
+        // Until the save, the mouse does not know new stages. Another start leaves them as they are.
+        let mouse = state.naga.mouse.as_ref();
+        let mut stored = mouse.into_iter().flat_map(|mouse| &mouse.stored);
+        let is_stored = stored.any(|setting| {
+            matches!(setting, StoredSetting::DpiStages { stages: known, .. } if known == stages)
+        });
         let in_use = state.naga.mouse.as_ref().and_then(|mouse| mouse.dpi);
         let in_use = in_use.and_then(|dpi| stages.iter().position(|stage| *stage == dpi));
         let has_choice = stages.len() > 1;
@@ -250,6 +250,29 @@ impl Performance {
                         },
                     ))
                 });
+            let is_start = usize::from(active) == index + 1;
+            let group = SharedString::from(format!("dpi-stage-{index}"));
+            let start = div()
+                .id(("dpi-start", index))
+                .monospace()
+                .text_scaled(9.)
+                .child("START");
+            let start = match is_start {
+                true => start.text_color(palette::ink()),
+                false => {
+                    let other_start = StoredSetting::DpiStages {
+                        active: index as u8 + 1,
+                        stages: stages.to_vec(),
+                    };
+                    start
+                        .text_color(transparent_black())
+                        .group_hover(group.clone(), |style| style.text_color(palette::mute()))
+                        .cursor_pointer()
+                        .on_click(context.callback(move |performance: &mut Self, _, context| {
+                            performance.store_setting(other_start.clone(), context);
+                        }))
+                }
+            };
             let remaining = without_stage(active, stages, index);
             let remove = remove_button(("dpi-remove", index), "×", 16.).on_click(context.callback(
                 move |performance: &mut Self, _, context| {
@@ -257,6 +280,7 @@ impl Performance {
                 },
             ));
             row()
+                .group(group)
                 .h(scaled(30.))
                 .px(scaled(6.))
                 .gap(scaled(2.))
@@ -271,7 +295,7 @@ impl Performance {
                 })
                 .when(has_choice, |pill| pill.child(lamp))
                 .child(
-                    div().w(scaled(56.)).monospace().child(
+                    div().w(scaled(52.)).monospace().child(
                         Input::new(&self.stage_fields[index])
                             .appearance(false)
                             .text_scaled(12.)
@@ -279,7 +303,7 @@ impl Performance {
                             .px(scaled(4.)),
                     ),
                 )
-                .when(has_choice, |pill| pill.child(remove))
+                .when(has_choice, |pill| pill.child(start).child(remove))
         });
         let added = {
             let next = stages

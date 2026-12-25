@@ -18,7 +18,7 @@ use tartarust_ipc::{
     ServerMessage, StoredSetting, UnsavedPart, WindowClass,
 };
 
-pub use controls::{Legend, LegendTone, control_name, factory_legend};
+pub use controls::{Legend, LegendTone, control_name};
 pub use key_catalog::{KeyCategory, SearchEntry, key_label, search_index};
 pub use naming::unique_name;
 use sample::sample_state;

@@ -2,7 +2,7 @@ use gpui::prelude::*;
 use gpui::{Anchor, AnyElement, Context, Div, FontWeight, SharedString, Stateful, div};
 use gpui_component::input::Input;
 
-use tartarust_ipc::{ControlId, DeviceAction, OutputKey};
+use tartarust_ipc::{ControlId, DeviceAction, OutputKey, StoredSetting};
 
 use super::bind_kind::{DPI_ACTIONS, WHEEL_ACTIONS};
 use super::{BindKind, Customize, EditTarget, OpenPopup, launch_command};
@@ -13,8 +13,7 @@ use crate::elements::{
 };
 use crate::key_picker::{anchored_key_picker, key_trigger, picker_trigger};
 use crate::model::{
-    AppState, BindAction, Layer, LegendTone, bind_label, control_name, device_action_label,
-    factory_legend, key_label,
+    AppState, BindAction, Layer, LegendTone, control_name, device_action_label, key_label,
 };
 use crate::theme::{palette, scaled};
 
@@ -77,9 +76,8 @@ impl Customize {
             Layer::Hypershift => (Layer::Base, palette::rust()),
         };
         let label = match (state.bind_of(target.control, layer), layer) {
-            (Some(action), _) => bind_label(action),
             (None, Layer::Hypershift) => "Same as Base".into(),
-            (None, Layer::Base) => usual_work(target.control),
+            _ => shown_work(state, target.control, layer),
         };
         row()
             .id("other-layer")
@@ -140,10 +138,18 @@ impl Customize {
                         .child(field_label(label))
                         .child(grid)
                 };
+                let mouse = self.store.read(context).naga.mouse.as_ref();
+                let mut stored = mouse.into_iter().flat_map(|mouse| &mouse.stored);
+                let has_single_stage = stored.any(|setting| {
+                    matches!(setting, StoredSetting::DpiStages { stages, .. } if stages.len() == 1)
+                });
+                let dpi = group("DPI", "device-dpi", &DPI_ACTIONS);
                 column()
                     .gap(scaled(12.))
                     .child(group("Wheel", "device-wheel", &WHEEL_ACTIONS))
-                    .child(group("DPI", "device-dpi", &DPI_ACTIONS))
+                    .child(dpi.when(has_single_stage, |dpi| {
+                        dpi.child(hint("The mouse has a single DPI stage."))
+                    }))
                     .into_any_element()
             }
             BindKind::Macro => {
@@ -314,11 +320,11 @@ fn hint(text: &'static str) -> Div {
     div().text_color(palette::dim()).child(text)
 }
 
-/// What a control does without any bind.
-fn usual_work(control: ControlId) -> String {
-    match factory_legend(control) {
-        legend if legend.is_empty() => "Default".into(),
-        legend => legend,
+/// Also names usual work that has no name.
+fn shown_work(state: &AppState, control: ControlId, layer: Layer) -> String {
+    match state.legend(control, layer).text {
+        text if text.is_empty() => "Default".into(),
+        text => text,
     }
 }
 
@@ -329,10 +335,7 @@ fn summary(state: &AppState, target: &EditTarget) -> Div {
         (_, Layer::Base) => (palette::rust(), FontWeight::SEMIBOLD),
         (_, Layer::Hypershift) => (palette::amber(), FontWeight::SEMIBOLD),
     };
-    let text = match legend.text.is_empty() {
-        true => usual_work(target.control),
-        false => legend.text,
-    };
+    let text = shown_work(state, target.control, target.layer);
     row()
         .gap(scaled(10.))
         .min_h(scaled(32.))
