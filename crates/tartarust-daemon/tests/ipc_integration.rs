@@ -28,7 +28,7 @@ use tartarust_protocol::{RazerReport, device, lighting};
 
 use support::{
     TestDaemon, ask, build_keyboard, has_keypad, node_path, press, release, source_node, state,
-    uinput_available, wait_until,
+    tap, uinput_available, wait_until,
 };
 
 fn start(test_name: &str) -> TestDaemon {
@@ -496,6 +496,51 @@ fn a_mouse_without_its_buttons_keeps_everything_else() {
     assert_eq!(daemon.next_key(), (evdev::KeyCode::KEY_1, 1));
     release(&mut side_plate, evdev::KeyCode::KEY_1);
     assert_eq!(daemon.next_key(), (evdev::KeyCode::KEY_1, 0));
+}
+
+/// The engine drops a key for the mouse while it does not know that the mouse is awake.
+#[test]
+fn a_bound_button_works_from_the_moment_it_is_written() {
+    if !uinput_available() {
+        return;
+    }
+    let daemon = start("wake-order");
+    let bind = Edit::SetBind {
+        profile: "default".into(),
+        layer: Layer::Base,
+        control: ControlId::Naga(NagaControl::DpiUp),
+        action: Some(BindAction::Device(DeviceAction::NextScrollMode)),
+    };
+    ask(&daemon.socket, &Request::Edit(bind)).unwrap();
+    let mut side_plate = build_keyboard("tartarust-test-wake-plate");
+    let plate_path = node_path(&mut side_plate);
+    let fake = FakeMouseLink::new();
+    let (mut notices, reader) = UnixStream::pair().unwrap();
+    let parts = LinkParts {
+        control: MouseControl::over(Transport::over(fake.clone())),
+        notices: reader,
+        find_keys: Box::new(move || Ok(source_node(&plate_path, None))),
+        grab: input::grab_unchecked,
+    };
+    let _link = MouseLinkThread::spawn(MouseLink::Dock, parts, daemon.engine_sender.clone());
+    let count_modes = || {
+        let writes = fake.writes();
+        let modes = writes.iter();
+        let modes = modes.filter(|write| (write.command_class, write.command_id) == SCROLL_MODE);
+        modes.count()
+    };
+    for round in 1..=10 {
+        wait_until("the bound button", || !fake.changed_buttons().is_empty());
+        tap(&mut side_plate, evdev::KeyCode::KEY_F13);
+        wait_until("another mode", || count_modes() == round);
+        fake.fall_asleep();
+        notices.write_all(&[5, 9, 2, 1]).unwrap();
+        wait_until("sleep", || {
+            state(&daemon.socket).naga.presence == NagaPresence::Asleep
+        });
+        fake.wake();
+        notices.write_all(&[5, 9, 3, 1]).unwrap();
+    }
 }
 
 /// Save writes the config file even then.

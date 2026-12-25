@@ -1,7 +1,7 @@
 //! The Naga V3 Pro behind one link. Asleep it answers nothing, and after that all its live settings are
 //! gone.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -21,6 +21,10 @@ use crate::mouse_link::NagaWishes;
 /// A mouse that has just woken takes up to a second to answer.
 const RETRY_PAUSE: Duration = Duration::from_millis(100);
 const WAKE_TIME: Duration = Duration::from_secs(3);
+/// After that, for a mouse that has to be there.
+const LONG_RETRY_PAUSE: Duration = Duration::from_secs(10);
+/// So many buttons may fail before the end of the link stops giving them back.
+const MOST_FAILURES: usize = 3;
 /// The mouse confirms a new scroll mode about 25 ms before it can be read.
 const SETTLE_TIME: Duration = Duration::from_millis(300);
 const SETTLE_PAUSE: Duration = Duration::from_millis(10);
@@ -28,9 +32,24 @@ const SETTLE_PAUSE: Duration = Duration::from_millis(10);
 /// so that asking cannot keep it awake.
 const BATTERY_PAUSE: Duration = Duration::from_secs(20 * 60);
 
+/// What can wait until the buttons and the light are written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Question {
+    Dpi,
+    Stored(StoredKind),
+    StoredLight,
+    Firmware,
+    /// An earlier daemon may have been killed.
+    LeftoverButton(SpecialButton),
+    LeftoverLight,
+}
+
 pub struct MousePart {
     address: Address,
     is_on_dock: bool,
+    /// Its cable is plugged in, or the dock says that it is linked. Such a mouse has to answer, while any
+    /// other one may sleep, and must not be woken by questions.
+    pub is_near: bool,
     pub is_online: bool,
     pub state: MouseState,
     light: LightWriter,
@@ -40,7 +59,8 @@ pub struct MousePart {
     /// Before that, a key of a special button would reach the focused window.
     pub are_keys_grabbed: bool,
     has_been_online: bool,
-    /// When to ask again, and until when.
+    questions: VecDeque<Question>,
+    /// When to ask again, and until when that is often.
     waking: Option<(Instant, Instant)>,
     next_battery_read: Option<Instant>,
 }
@@ -57,6 +77,7 @@ impl MousePart {
         MousePart {
             address,
             is_on_dock,
+            is_near: false,
             is_online: false,
             state: MouseState::default(),
             light,
@@ -64,6 +85,7 @@ impl MousePart {
             written_buttons: BTreeSet::new(),
             are_keys_grabbed,
             has_been_online: false,
+            questions: VecDeque::new(),
             waking: None,
             next_battery_read: None,
         }
@@ -83,7 +105,7 @@ impl MousePart {
 
     pub fn run_due<Node: ControlNode>(&mut self, now: Instant, control: &mut MouseControl<Node>) {
         if self.waking.is_some_and(|(next_try, _)| next_try <= now) {
-            self.ask(control);
+            self.make_contact(control);
         } else if self.next_battery_read.is_some_and(|due| due <= now) {
             self.read_battery(control);
         }
@@ -100,26 +122,35 @@ impl MousePart {
         self.written_buttons.clear();
         self.light.on_live_light_lost();
         self.waking = Some((Instant::now(), Instant::now() + WAKE_TIME));
-        self.ask(control);
+        self.make_contact(control);
+    }
+
+    /// As if the first seconds after a wake were over.
+    #[cfg(test)]
+    pub fn end_wake_time(&mut self) {
+        self.waking = self.waking.map(|(next_try, _)| (next_try, Instant::now()));
     }
 
     pub fn on_link_down(&mut self) {
         self.is_online = false;
+        self.questions.clear();
         self.waking = None;
         self.next_battery_read = None;
     }
 
-    /// Asks for everything that the mouse has to tell. It is online if it answers.
-    pub fn ask<Node: ControlNode>(&mut self, control: &mut MouseControl<Node>) {
+    /// It is online if it answers. Asks only for what the buttons and the light need, so that both are
+    /// written soon.
+    fn make_contact<Node: ControlNode>(&mut self, control: &mut MouseControl<Node>) {
         let side_plate = match control.command(naga::get_side_plate(self.address)) {
             Ok(answer) => naga::parse_side_plate(&answer),
             Err(error) => {
                 tracing::debug!(%error, "the mouse does not answer");
                 let now = Instant::now();
-                self.waking = self
-                    .waking
-                    .filter(|(_, until)| now < *until)
-                    .map(|(_, until)| (now + RETRY_PAUSE, until));
+                self.waking = match self.waking {
+                    Some((_, until)) if now < until => Some((now + RETRY_PAUSE, until)),
+                    _ if self.is_near => Some((now + LONG_RETRY_PAUSE, now)),
+                    _ => None,
+                };
                 return;
             }
         };
@@ -127,23 +158,85 @@ impl MousePart {
         self.is_online = true;
         self.state.side_plate = side_plate;
         self.read_battery(control);
-        let firmware = control.command(mouse_link::get_firmware_version(self.address));
-        self.state.firmware = firmware
-            .ok()
-            .map(|answer| device::parse_firmware_version(&answer).to_string());
 
-        if let Ok(answer) = control.command(stored::get_dpi(self.address)) {
-            self.state.dpi = Some(stored::parse_dpi(&answer));
+        let stored = StoredKind::ALL.into_iter().map(Question::Stored);
+        self.questions = [Question::Dpi].into_iter().chain(stored).collect();
+        self.questions.push_back(Question::StoredLight);
+        if std::mem::replace(&mut self.has_been_online, true) {
+            return;
         }
-        self.state.stored = StoredKind::ALL
-            .into_iter()
-            .filter_map(|kind| self.read_stored(kind, control))
-            .collect();
-        self.state.stored_light = self.light.read_stored(control);
 
-        if !std::mem::replace(&mut self.has_been_online, true) {
-            self.look_for_leftovers(control);
+        // A key that is bound to the next mode or stage has to know the present one.
+        let urgent = [
+            Question::Dpi,
+            Question::Stored(StoredKind::DpiStages),
+            Question::Stored(StoredKind::ScrollMode),
+        ];
+        self.questions.retain(|question| !urgent.contains(question));
+        for question in urgent {
+            if let Err(error) = self.ask(question, control) {
+                tracing::debug!(%error, ?question, "the mouse does not answer");
+                self.questions.push_front(question);
+            }
         }
+        self.questions.push_back(Question::Firmware);
+        let buttons = SpecialButton::all().map(Question::LeftoverButton);
+        self.questions.extend(buttons);
+        self.questions.push_back(Question::LeftoverLight);
+    }
+
+    fn ask<Node: ControlNode>(
+        &mut self,
+        question: Question,
+        control: &mut MouseControl<Node>,
+    ) -> Result<(), HidError> {
+        match question {
+            Question::Dpi => {
+                let answer = control.command(stored::get_dpi(self.address))?;
+                self.state.dpi = Some(stored::parse_dpi(&answer));
+            }
+            Question::Stored(kind) => {
+                let outcome = control.command(kind.get(self.address));
+                self.state.stored.retain(|known| known.kind() != kind);
+                self.state.stored.extend(kind.parse(&outcome?));
+            }
+            Question::StoredLight => self.state.stored_light = self.light.read_stored(control),
+            Question::Firmware => {
+                let answer = control.command(mouse_link::get_firmware_version(self.address))?;
+                self.state.firmware = Some(device::parse_firmware_version(&answer).to_string());
+            }
+            Question::LeftoverButton(button) => {
+                if self.wanted_buttons.contains(&button) || self.written_buttons.contains(&button) {
+                    return Ok(());
+                }
+                let live = control.command(button.get_function(self.address, Store::Live))?;
+                let stored = control.command(button.get_function(self.address, Store::Stored))?;
+                if !SpecialButton::is_same_function(&live, &stored) {
+                    self.written_buttons.insert(button);
+                }
+            }
+            // The charge has replaced them already.
+            Question::LeftoverLight if self.shows_charge() => {}
+            Question::LeftoverLight => self.light.look_for_leftovers(control),
+        }
+        Ok(())
+    }
+
+    /// Asks one question. `None` if there is none.
+    pub fn ask_next<Node: ControlNode>(
+        &mut self,
+        control: &mut MouseControl<Node>,
+    ) -> Option<Result<(), HidError>> {
+        if !self.is_online {
+            return None;
+        }
+        let question = self.questions.pop_front()?;
+        let outcome = self.ask(question, control);
+        // Over its cable, the mouse refuses to tell its polling rate.
+        if outcome.as_ref().is_err_and(|error| !error.is_rejection()) {
+            self.questions.push_front(question);
+        }
+        Some(outcome)
     }
 
     fn read_stored<Node: ControlNode>(
@@ -292,26 +385,35 @@ impl MousePart {
         self.light.on_live_light_lost();
     }
 
-    /// An earlier daemon may have been killed.
-    fn look_for_leftovers<Node: ControlNode>(&mut self, control: &mut MouseControl<Node>) {
-        for button in SpecialButton::all() {
-            let mut read = |store| control.command(button.get_function(self.address, store));
-            if let (Ok(live), Ok(stored)) = (read(Store::Live), read(Store::Stored))
-                && !SpecialButton::is_same_function(&live, &stored)
-            {
-                self.written_buttons.insert(button);
-            }
+    /// Lets every button do again what it does by itself, for the end of the link.
+    pub fn give_back_buttons<Node: ControlNode>(&mut self, control: &mut MouseControl<Node>) {
+        if !self.is_online {
+            return;
         }
-        // The charge has replaced them already.
-        if !self.shows_charge() {
-            self.light.look_for_leftovers(control);
+        let mut failures = 0;
+        for button in self.written_buttons.clone() {
+            if let Err(error) = self.give_back_button(button, control) {
+                tracing::warn!(%error, ?button, "cannot give a button back to the mouse");
+                failures += 1;
+                if failures == MOST_FAILURES {
+                    return;
+                }
+            }
         }
     }
 
-    /// Lets every button do again what it does by itself.
-    pub fn give_back_buttons<Node: ControlNode>(&mut self, control: &mut MouseControl<Node>) {
-        self.are_keys_grabbed = false;
-        while let Some(Ok(_)) = self.write_next_button(control) {}
+    fn give_back_button<Node: ControlNode>(
+        &mut self,
+        button: SpecialButton,
+        control: &mut MouseControl<Node>,
+    ) -> Result<(), HidError> {
+        let stored = control.command(button.get_function(self.address, Store::Stored));
+        let outcome =
+            stored.and_then(|stored| control.command(button.set_function(self.address, &stored)));
+        if is_settled(&outcome) {
+            self.written_buttons.remove(&button);
+        }
+        outcome.map(drop)
     }
 
     /// Writes one setting. `None` if there is nothing to write.
@@ -352,13 +454,8 @@ impl MousePart {
         }
 
         let button = *self.written_buttons.difference(sending).next()?;
-        let stored = control.command(button.get_function(self.address, Store::Stored));
-        let outcome =
-            stored.and_then(|stored| control.command(button.set_function(self.address, &stored)));
-        if is_settled(&outcome) {
-            self.written_buttons.remove(&button);
-        }
-        Some(outcome.map(|_| Written::ButtonGivenBack(special_key(button))))
+        let outcome = self.give_back_button(button, control);
+        Some(outcome.map(|()| Written::ButtonGivenBack(special_key(button))))
     }
 }
 

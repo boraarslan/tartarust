@@ -235,6 +235,8 @@ struct FakeMouseState {
     refused: HashSet<(u8, u8)>,
     ignored: HashSet<(u8, u8)>,
     writes: Vec<RazerReport>,
+    /// Class and number of every command.
+    commands: Vec<(u8, u8)>,
     answer: RazerReport,
 }
 
@@ -329,6 +331,7 @@ impl FakeMouseLink {
             refused: HashSet::new(),
             ignored: HashSet::new(),
             writes: Vec::new(),
+            commands: Vec::new(),
             answer: RazerReport::new(),
         })))
     }
@@ -499,6 +502,11 @@ impl FakeMouseLink {
         self.state().writes.clone()
     }
 
+    /// The class and the number of every command since the last call, oldest first.
+    pub fn take_commands(&self) -> Vec<(u8, u8)> {
+        std::mem::take(&mut self.state().commands)
+    }
+
     fn state(&self) -> MutexGuard<'_, FakeMouseState> {
         self.0.lock().expect("another test thread panicked")
     }
@@ -626,6 +634,8 @@ impl ControlNode for FakeMouseLink {
             state.lost_answers -= 1;
             return Ok(());
         }
+        let command = (report.command_class, report.command_id);
+        state.commands.push(command);
         if report.command_id & READ_BIT == 0 {
             state.writes.push(report.clone());
         }

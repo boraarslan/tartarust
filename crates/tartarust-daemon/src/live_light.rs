@@ -67,9 +67,14 @@ impl LightWriter {
         self.has_to_write_brightness = self.wanted.light.brightness.is_some();
     }
 
-    /// An earlier daemon may have left a light behind that nobody wants any more.
+    /// An earlier daemon may have left a light behind that nobody wants any more. What somebody wants is
+    /// written anyway.
     pub fn look_for_leftovers<Node: ControlNode>(&mut self, control: &mut MouseControl<Node>) {
         let zones = self.zones.clone();
+        let is_wanted = (
+            self.wanted.light.effect.is_some(),
+            self.wanted.light.brightness.is_some(),
+        );
         let mut is_other_light = |setting| {
             zones.iter().any(|zone| {
                 let mut read =
@@ -80,8 +85,8 @@ impl LightWriter {
                 }
             })
         };
-        self.has_to_write_effect |= is_other_light(LightSetting::Effect);
-        self.has_to_write_brightness |= is_other_light(LightSetting::Brightness);
+        self.has_to_write_effect |= !is_wanted.0 && is_other_light(LightSetting::Effect);
+        self.has_to_write_brightness |= !is_wanted.1 && is_other_light(LightSetting::Brightness);
     }
 
     /// Writes one setting. `None` if there is nothing to write. After an error it is still to be written,

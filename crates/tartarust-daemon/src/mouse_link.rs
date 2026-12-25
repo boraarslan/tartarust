@@ -42,6 +42,9 @@ const SEARCH_PAUSE: Duration = Duration::from_secs(60);
 /// So long the buttons may be missing without a message. At a plug, udev may still set up their node, and
 /// at an unplug they are lost first.
 const KEYS_PATIENCE: Duration = Duration::from_secs(1);
+/// After a command without an answer. The pause doubles with each one in a row.
+const FIRST_RETRY_PAUSE: Duration = Duration::from_secs(1);
+const LONGEST_RETRY_PAUSE: Duration = Duration::from_secs(30);
 const NOTICE_BUFFER_LENGTH: usize = 64;
 
 struct LinkModel {
@@ -372,6 +375,10 @@ struct Owner<Node: ControlNode> {
     wishes: Wishes,
     has_started: bool,
     dock: Option<DockPart>,
+    /// The dock still has to be asked for what is not urgent.
+    is_dock_new: bool,
+    /// When to try the work again that got no answer, and the pause before that.
+    retry: Option<(Instant, Duration)>,
     mouse: Option<MousePart>,
     /// What the engine was told last.
     told: (Option<DockState>, Option<MouseReport>),
@@ -395,6 +402,8 @@ impl<Node: ControlNode> Owner<Node> {
             wishes: Wishes::default(),
             has_started: false,
             dock: None,
+            is_dock_new: false,
+            retry: None,
             mouse: None,
             told: (None, None),
         }
@@ -406,6 +415,7 @@ impl<Node: ControlNode> Owner<Node> {
                 self.dock.as_ref().and_then(|dock| dock.deadline),
                 self.mouse.as_ref().and_then(MousePart::deadline),
                 self.keys.next_search,
+                self.retry.map(|(due, _)| due),
             ];
             let message = match deadlines.into_iter().flatten().min() {
                 Some(deadline) => {
@@ -432,7 +442,7 @@ impl<Node: ControlNode> Owner<Node> {
                     }
                 }
                 self.report();
-                if !self.write_next() {
+                if !self.work() {
                     break;
                 }
             }
@@ -577,16 +587,11 @@ impl<Node: ControlNode> Owner<Node> {
             let mut dock = DockPart::new(&mut self.control);
             dock.light.want(self.wishes.dock.clone());
             self.dock = Some(dock);
+            self.is_dock_new = true;
         }
         self.look_for_mouse();
         if let Some(mouse) = &mut self.mouse {
-            mouse.ask(&mut self.control);
-        }
-
-        if !self.shows_charge()
-            && let Some(dock) = &mut self.dock
-        {
-            dock.light.look_for_leftovers(&mut self.control);
+            mouse.on_link_up(&mut self.control);
         }
     }
 
@@ -596,6 +601,7 @@ impl<Node: ControlNode> Owner<Node> {
 
     /// On its cable and dongle the mouse is always the first one. On the dock it is where it was paired.
     fn look_for_mouse(&mut self) {
+        let mut is_near = self.link == MouseLink::Cable;
         let address = match &self.dock {
             None => Some(Address::FirstMouse),
             Some(dock) => {
@@ -605,7 +611,10 @@ impl<Node: ControlNode> Owner<Node> {
                         mouse.product == MouseProduct::NAGA_V3_PRO
                     })
                 };
-                match slots.position(is_naga) {
+                let position = slots.position(is_naga);
+                let slot = position.and_then(|position| dock.state.slots[position]);
+                is_near = slot.is_some_and(|mouse| mouse.is_linked);
+                match position {
                     Some(0) => Some(Address::FirstMouse),
                     Some(1) => Some(Address::SecondMouse),
                     _ => None,
@@ -621,6 +630,9 @@ impl<Node: ControlNode> Owner<Node> {
                 self.mouse = Some(mouse);
             }
             (Some(_), Some(_)) => {}
+        }
+        if let Some(mouse) = &mut self.mouse {
+            mouse.is_near = is_near;
         }
     }
 
@@ -714,11 +726,48 @@ impl<Node: ControlNode> Owner<Node> {
         }
     }
 
-    /// Writes one setting and returns false if there is none to write.
-    fn write_next(&mut self) -> bool {
+    /// Does the most urgent thing that is left, and returns false if there is none or if it has to wait.
+    /// Between two of them the thread reads its messages.
+    fn work(&mut self) -> bool {
         if !self.has_started {
             return false;
         }
+        let outcome = self.write_next().or_else(|| {
+            let mouse = self.mouse.as_mut()?;
+            mouse.ask_next(&mut self.control)
+        });
+        let shows_charge = self.shows_charge();
+        let Some(outcome) = outcome else {
+            self.retry = None;
+            if std::mem::take(&mut self.is_dock_new)
+                && let Some(dock) = &mut self.dock
+            {
+                dock.ask_rest(shows_charge, &mut self.control);
+                return true;
+            }
+            return false;
+        };
+
+        match outcome {
+            Ok(()) => self.retry = None,
+            Err(error) if error.is_asleep() => self.on_mouse_lost(),
+            Err(error) if error.is_rejection() => {
+                tracing::debug!(link = ?self.link, %error, "the device refuses a command");
+            }
+            Err(error) => {
+                let pause = self.retry.map_or(FIRST_RETRY_PAUSE, |(_, pause)| {
+                    (pause * 2).min(LONGEST_RETRY_PAUSE)
+                });
+                tracing::warn!(link = ?self.link, %error, "a command waits for the next try");
+                self.retry = Some((Instant::now() + pause, pause));
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Writes one setting. `None` if there is nothing to write.
+    fn write_next(&mut self) -> Option<Result<(), HidError>> {
         let shows_charge = self.shows_charge();
         let from_dock = self
             .dock
@@ -726,25 +775,18 @@ impl<Node: ControlNode> Owner<Node> {
             .filter(|_| !shows_charge)
             .and_then(|dock| dock.light.write_next(&mut self.control))
             .map(|outcome| outcome.map(|()| Written::Light));
-        let written = from_dock.or_else(|| self.mouse.as_mut()?.write_next(&mut self.control));
-        match written {
-            None => return false,
-            Some(Ok(Written::ButtonGivenBack(code))) => {
-                if let Some(input) = &self.input {
-                    input.send(InputMessage::Release(code));
-                }
-            }
-            Some(Ok(Written::Light | Written::Button)) => {}
-            Some(Err(error)) if error.is_asleep() => self.on_mouse_lost(),
-            Some(Err(error)) if error.is_rejection() => {
-                tracing::warn!(link = ?self.link, %error, "the device refuses a setting");
-            }
-            Some(Err(error)) => {
-                tracing::warn!(link = ?self.link, %error, "a setting waits for the next message");
-                return false;
-            }
+        let written = from_dock.or_else(|| self.mouse.as_mut()?.write_next(&mut self.control))?;
+        if let Ok(Written::ButtonGivenBack(code)) = written
+            && let Some(input) = &self.input
+        {
+            input.send(InputMessage::Release(code));
         }
-        true
+        if let Err(error) = &written
+            && error.is_rejection()
+        {
+            tracing::warn!(link = ?self.link, %error, "the device refuses a setting");
+        }
+        Some(written.map(drop))
     }
 
     fn store(&mut self, settings: Vec<StoredSetting>, reply_sender: Reply) {
@@ -824,6 +866,8 @@ mod tests {
     const STATIC: u8 = 1;
     const DPI_UP: u8 = 0x0B;
     const TILT_LEFT: u8 = 0x34;
+    /// So often a command is repeated before it counts as failed.
+    const LOST_BY_ONE_COMMAND: u32 = 4;
 
     struct Harness {
         owner: Owner<FakeMouseLink>,
@@ -855,7 +899,7 @@ mod tests {
         fn send(&mut self, message: LinkMessage) {
             assert!(self.owner.handle(message).is_continue());
             self.owner.report();
-            while self.owner.write_next() {}
+            while self.owner.work() {}
             self.owner.report();
         }
 
@@ -878,13 +922,15 @@ mod tests {
             events.collect()
         }
 
-        /// Whether the mouse was online, for each report about it.
+        /// Whether the mouse was online, as often as that has changed.
         fn reported_online(&self) -> Vec<bool> {
             let reports = self.events().into_iter().filter_map(|event| match event {
                 LinkEvent::Mouse(report) => report.map(|report| report.is_online),
                 _ => None,
             });
-            reports.collect()
+            let mut reports: Vec<bool> = reports.collect();
+            reports.dedup();
+            reports
         }
 
         fn has_released_all(&self) -> bool {
@@ -1141,10 +1187,30 @@ mod tests {
             fake.changed_buttons().is_empty(),
             "it does not try for ever"
         );
+        let (due, _) = harness.owner.retry.expect("another try");
+        assert!(due <= Instant::now() + FIRST_RETRY_PAUSE);
+        assert!(!harness.owner.work());
+        let (later, _) = harness.owner.retry.unwrap();
+        assert!(later > due + FIRST_RETRY_PAUSE / 2, "with a longer pause");
+
         fake.lose_answers(0);
-        harness.notice(Notice::Battery);
+        while harness.owner.work() {}
         assert_eq!(fake.mouse_light(), (STATIC, 9));
         assert_eq!(fake.changed_buttons(), [DPI_UP]);
+        assert_eq!(harness.owner.retry, None);
+    }
+
+    #[test]
+    fn one_button_that_fails_does_not_keep_the_others() {
+        let fake = FakeMouseLink::new();
+        let mut harness = Harness::new(&fake);
+        harness.send(LinkMessage::KeysGrabbed);
+        let buttons = [NagaControl::DpiUp, NagaControl::TiltLeft];
+        harness.send(mouse_wishes(WantedLight::default(), &buttons));
+        assert_eq!(fake.changed_buttons().len(), 2);
+        fake.lose_answers(LOST_BY_ONE_COMMAND);
+        assert!(harness.owner.handle(LinkMessage::Stop).is_break());
+        assert_eq!(fake.changed_buttons().len(), 1);
     }
 
     #[test]
@@ -1174,6 +1240,64 @@ mod tests {
             assert_eq!(fake.mouse_light(), (STATIC, 9), "it had lost it");
             assert_eq!(fake.changed_buttons(), [DPI_UP]);
             assert!(fake.has_stored_settings());
+        });
+    }
+
+    #[test]
+    fn buttons_and_light_come_before_what_can_wait() {
+        const READ_SLOTS: (u8, u8) = (0x00, 0xBF);
+        const CONTACT: [(u8, u8); 3] = [(0x00, 0xB9), (0x07, 0x80), (0x07, 0x84)];
+        // For the keys that are bound to the next stage or mode.
+        const PRESENT_VALUES: [(u8, u8); 3] = [(0x04, 0x85), (0x04, 0x86), (0x02, 0xB0)];
+        const WISHES: [(u8, u8); 3] = [(0x02, 0x0C), (0x0F, 0x02), (0x0F, 0x04)];
+
+        let fake = FakeMouseLink::new();
+        let mut harness = Harness::new(&fake);
+        harness.send(LinkMessage::KeysGrabbed);
+        harness.send(mouse_wishes(green(Some(9)), &[NagaControl::DpiUp]));
+        let expected = [&[READ_SLOTS][..], &CONTACT, &PRESENT_VALUES, &WISHES].concat();
+        assert_eq!(fake.take_commands()[..expected.len()], expected);
+        let mouse = harness.owner.mouse.as_ref().unwrap();
+        assert_eq!(mouse.state.stored.len(), 7, "the rest follows");
+        assert!(mouse.state.firmware.is_some());
+
+        fake.fall_asleep();
+        fake.wake();
+        harness.notice(Notice::LinkUp);
+        let expected = [&[READ_SLOTS][..], &CONTACT, &WISHES].concat();
+        assert_eq!(fake.take_commands()[..expected.len()], expected);
+    }
+
+    #[test]
+    fn a_mouse_that_misses_the_first_question_is_asked_again() {
+        on_every_link(|link, fake, mut harness| {
+            fake.fall_asleep();
+            harness.send(nothing());
+            fake.wake();
+            let mouse = |harness: &Harness| {
+                let mouse = harness.owner.mouse.as_ref().unwrap();
+                (mouse.is_online, mouse.deadline())
+            };
+            let (is_online, next_try) = mouse(&harness);
+            assert!(!is_online);
+            harness.owner.run_due(next_try.expect("another try"));
+            assert!(mouse(&harness).0, "{link:?}");
+        });
+    }
+
+    /// Any other mouse may sleep, and a question would wake it.
+    #[test]
+    fn only_a_mouse_that_has_to_be_there_is_asked_for_ever() {
+        on_every_link(|link, fake, mut harness| {
+            fake.fall_asleep();
+            harness.send(nothing());
+            let mouse = harness.owner.mouse.as_mut().unwrap();
+            mouse.end_wake_time();
+            harness
+                .owner
+                .run_due(Instant::now() + Duration::from_secs(1));
+            let deadline = harness.owner.mouse.as_ref().unwrap().deadline();
+            assert_eq!(deadline.is_some(), link == MouseLink::Cable, "{link:?}");
         });
     }
 

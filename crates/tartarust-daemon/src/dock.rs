@@ -22,21 +22,31 @@ pub struct DockPart {
 }
 
 impl DockPart {
+    /// Asks only which mice it has. The rest can wait for [`DockPart::ask_rest`].
     pub fn new<Node: ControlNode>(control: &mut MouseControl<Node>) -> Self {
-        let firmware = control.command(mouse_link::get_firmware_version(Address::Dock));
         let mut dock = DockPart {
-            state: DockState {
-                firmware: firmware
-                    .ok()
-                    .map(|answer| device::parse_firmware_version(&answer).to_string()),
-                ..DockState::default()
-            },
+            state: DockState::default(),
             light: LightWriter::new(Address::Dock, &DOCK_ZONES),
             deadline: None,
         };
-        dock.state.stored_light = dock.light.read_stored(control);
         dock.read_slots(control);
         dock
+    }
+
+    pub fn ask_rest<Node: ControlNode>(
+        &mut self,
+        shows_charge: bool,
+        control: &mut MouseControl<Node>,
+    ) {
+        let firmware = control.command(mouse_link::get_firmware_version(Address::Dock));
+        self.state.firmware = firmware
+            .ok()
+            .map(|answer| device::parse_firmware_version(&answer).to_string());
+        self.state.stored_light = self.light.read_stored(control);
+        // The charge has replaced them already.
+        if !shows_charge {
+            self.light.look_for_leftovers(control);
+        }
     }
 
     pub fn read_slots<Node: ControlNode>(&mut self, control: &mut MouseControl<Node>) {
