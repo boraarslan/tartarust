@@ -269,6 +269,9 @@ pub const SCROLL_ACCELERATION: (u8, u8) = (0x02, 0x16);
 pub const SMART_REEL: (u8, u8) = (0x02, 0x17);
 pub const SLEEP_AFTER: (u8, u8) = (0x07, 0x03);
 pub const LOW_BATTERY: (u8, u8) = (0x07, 0x01);
+const LIFT_UNLOCK: (u8, u8) = (0x0B, 0x03);
+pub const LIFT_DISTANCES: (u8, u8) = (0x0B, 0x05);
+pub const LIFT_MODE: (u8, u8) = (0x0B, 0x0B);
 const SPECTRUM: [u8; 10] = [3, 1, 0x28, 1, 9, 9, 9, 9, 9, 9];
 const CHARGE_COLOR: [u8; 10] = [1, 1, 0x28, 1, 0, 0xFF, 0, 0, 0xFF, 0];
 const EMPTY_SLOT: [u8; 3] = [0, 0xFF, 0xFF];
@@ -324,6 +327,9 @@ impl FakeMouseLink {
                 (SMART_REEL, vec![0]),
                 (SLEEP_AFTER, vec![0x01, 0x2C]),
                 (LOW_BATTERY, vec![0x0D]),
+                (LIFT_UNLOCK, vec![4, 0]),
+                (LIFT_MODE, vec![4, 1, 1]),
+                (LIFT_DISTANCES, vec![4, 1, 0x0C, 0x0B, 0, 0, 0, 0, 0]),
             ]
             .map(|(command, value)| (command, [value.clone(), value]))
             .into(),
@@ -392,6 +398,7 @@ impl FakeMouseLink {
         for [live, stored] in state.memory.values_mut() {
             live.clone_from(stored);
         }
+        state.memory.insert(LIFT_UNLOCK, [vec![4, 0], vec![4, 0]]);
     }
 
     /// On the dock, both show the charge as a colour.
@@ -541,13 +548,23 @@ impl FakeMouseState {
         let has_store = ![SLEEP_AFTER, LOW_BATTERY].contains(&command);
         let is_stored = !has_store || report.arguments[0] == 1;
         let start = usize::from(has_store);
-        let value = &report.arguments[start..usize::from(report.data_size)];
+        let mut value = report.arguments[start..usize::from(report.data_size)].to_vec();
+        if is_write && command == LIFT_DISTANCES {
+            // Read back behind the height, which this does not change.
+            value.insert(1, self.memory[&LIFT_DISTANCES][1][1]);
+            value.pop();
+        }
+        if is_write && command == LIFT_UNLOCK && value[1] == 0 {
+            self.memory
+                .insert(LIFT_MODE, [vec![4, 1, 2], vec![4, 1, 2]]);
+        }
         let [live, stored] = self.memory.get_mut(&command).expect("looked up before");
         if is_write {
-            // It has no live value of its own for the scroll mode.
+            // It has no live value of its own for the scroll mode and the sensor.
+            let is_single = command == SCROLL_MODE || command.0 == LIFT_MODE.0;
             for (is_meant, place) in [(!is_stored, live), (is_stored, stored)] {
-                if is_meant || !has_store || command == SCROLL_MODE {
-                    *place = value.to_vec();
+                if is_meant || !has_store || is_single {
+                    place.clone_from(&value);
                 }
             }
             return;
@@ -657,10 +674,13 @@ impl ControlNode for FakeMouseLink {
             );
         let command = (report.command_class, report.command_id);
         let is_unknown_here = state.is_on_cable && command == READ_POLLING_RATE;
+        let is_locked = command == LIFT_DISTANCES && state.memory[&LIFT_UNLOCK][0][1] == 0;
         let status = if state.is_refusing || is_unknown_here || state.refused.contains(&command) {
             Status::NotSupported
         } else if is_for_mouse && state.is_mouse_asleep {
             Status::Timeout
+        } else if is_locked {
+            Status::Failure
         } else if state.ignored.contains(&command) {
             Status::Successful
         } else {

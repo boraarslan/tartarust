@@ -38,15 +38,15 @@ pub use tartarust_protocol::control::{
 pub use tartarust_protocol::dock::{MouseProduct, PairedMouse};
 pub use tartarust_protocol::naga::SidePlate;
 pub use tartarust_protocol::stored::{
-    DPI_RANGE, LOW_BATTERY_PERCENT, MAX_DPI_STAGES, POLLING_RATES, SLEEP_SECONDS, ScrollMode,
-    StoredSetting,
+    DPI_RANGE, LANDING_STEPS, LIFT_STEPS, LOW_BATTERY_PERCENT, LiftOff, MAX_DPI_STAGES,
+    POLLING_RATES, SLEEP_SECONDS, ScrollMode, StoredSetting,
 };
 
 /// The version and the commit it was built from.
 pub const BUILD_VERSION: &str = env!("TARTARUST_BUILD_VERSION");
 
 /// Raise it with every change to a message. `samples/` has the messages of this number.
-pub const PROTOCOL_VERSION: u32 = 13;
+pub const PROTOCOL_VERSION: u32 = 14;
 
 /// Daemons from this number on keep unsaved edits over a restart.
 const KEEPS_EDITS_SINCE: u32 = 10;
@@ -709,6 +709,7 @@ mod tests {
 
     fn stored_settings() -> Vec<StoredSetting> {
         let mode = |mode| StoredSetting::ScrollMode { mode };
+        let lift_off = |distance| StoredSetting::LiftOff { distance };
         vec![
             StoredSetting::DpiStages {
                 active: 1,
@@ -722,6 +723,10 @@ mod tests {
             StoredSetting::SmartReel { enabled: true },
             StoredSetting::SleepAfter { seconds: 300 },
             StoredSetting::LowBattery { percent: 5 },
+            lift_off(LiftOff::Low),
+            lift_off(LiftOff::Medium),
+            lift_off(LiftOff::High),
+            lift_off(LiftOff::SEPARATE),
         ]
     }
 
@@ -983,6 +988,7 @@ mod tests {
             missing_variants::<Effect>(Some("effect"), &rendered),
             missing_variants::<MacroStep>(Some("step"), &rendered),
             missing_variants::<StoredSetting>(Some("setting"), &rendered),
+            missing_variants::<LiftOff>(Some("mode"), &rendered),
             missing_variants::<Settings>(Some("status"), &rendered),
             missing_variants::<FocusState>(Some("status"), &rendered),
             missing_variants::<NagaPresence>(Some("status"), &rendered),

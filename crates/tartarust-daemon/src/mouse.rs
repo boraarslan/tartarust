@@ -225,9 +225,9 @@ impl MousePart {
                 self.state.dpi = Some(stored::parse_dpi(&answer));
             }
             Question::Stored(kind) => {
-                let outcome = control.command(kind.get(self.address));
+                let outcome = self.read_stored(kind, control);
                 self.state.stored.retain(|known| known.kind() != kind);
-                self.state.stored.extend(kind.parse(&outcome?));
+                self.state.stored.extend(outcome?);
             }
             Question::StoredLight => self.state.stored_light = self.light.read_stored(control),
             Question::Firmware => {
@@ -275,8 +275,12 @@ impl MousePart {
         &self,
         kind: StoredKind,
         control: &mut MouseControl<Node>,
-    ) -> Option<StoredSetting> {
-        kind.parse(&control.command(kind.get(self.address)).ok()?)
+    ) -> Result<Option<StoredSetting>, HidError> {
+        let questions = kind.get(self.address).into_iter();
+        let answers: Result<Vec<_>, _> = questions
+            .map(|question| control.command(question))
+            .collect();
+        Ok(kind.parse(&answers?))
     }
 
     /// Writes it into the mouse and reads it back.
@@ -299,11 +303,11 @@ impl MousePart {
         }
 
         let kind = setting.kind();
-        let mut stored = self.read_stored(kind, control);
+        let mut stored = self.read_stored(kind, control).ok().flatten();
         let give_up = Instant::now() + SETTLE_TIME;
         while stored.as_ref() != Some(setting) && Instant::now() < give_up {
             thread::sleep(SETTLE_PAUSE);
-            stored = self.read_stored(kind, control);
+            stored = self.read_stored(kind, control).ok().flatten();
         }
 
         self.state.stored.retain(|known| known.kind() != kind);

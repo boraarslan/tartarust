@@ -13,9 +13,10 @@ use serde_json::json;
 use tartarust_ipc::bundle::{self, Bundle, Import};
 use tartarust_ipc::client::Client;
 use tartarust_ipc::{
-    BindAction, Config, ControlId, DaemonState, Edit, Effect, EffectSpeed, Layer, LiveLightTarget,
-    MacroName, MouseProduct, OutputKey, Pairing, Problem, ProfileChange, ProfileName, Refusal,
-    RemappedDevice, Request, Rgb, ScrollMode, ServerMessage, Settings, StoredSetting, WindowClass,
+    BindAction, Config, ControlId, DaemonState, Edit, Effect, EffectSpeed, Layer, LiftOff,
+    LiveLightTarget, MacroName, MouseProduct, OutputKey, Pairing, Problem, ProfileChange,
+    ProfileName, Refusal, RemappedDevice, Request, Rgb, ScrollMode, ServerMessage, Settings,
+    StoredSetting, WindowClass,
 };
 
 use crate::service::ServiceCommand;
@@ -283,6 +284,25 @@ enum MouseOperation {
     SleepAfter { seconds: u16 },
     /// The charge below which the mouse counts its battery as low, from 5 to 25 percent.
     LowBattery { percent: u8 },
+    /// How high the mouse is lifted when it stops tracking.
+    LiftOff {
+        #[arg(value_enum)]
+        distance: LiftOffName,
+        /// Only for `custom`: stop tracking here, from 2 to 26.
+        #[arg(long)]
+        lift: Option<u8>,
+        /// Only for `custom`: track again here, from 1 to 25 and below --lift.
+        #[arg(long)]
+        landing: Option<u8>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum LiftOffName {
+    Low,
+    Medium,
+    High,
+    Custom,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -571,6 +591,21 @@ fn mouse_command(operation: MouseOperation) -> Result<()> {
         },
         MouseOperation::SleepAfter { seconds } => StoredSetting::SleepAfter { seconds },
         MouseOperation::LowBattery { percent } => StoredSetting::LowBattery { percent },
+        MouseOperation::LiftOff {
+            distance,
+            lift,
+            landing,
+        } => StoredSetting::LiftOff {
+            distance: match (distance, lift, landing) {
+                (LiftOffName::Low, None, None) => LiftOff::Low,
+                (LiftOffName::Medium, None, None) => LiftOff::Medium,
+                (LiftOffName::High, None, None) => LiftOff::High,
+                (LiftOffName::Custom, Some(lift), Some(landing)) => {
+                    LiftOff::Separate { lift, landing }
+                }
+                _ => bail!("`custom` needs --lift and --landing, and the others take neither"),
+            },
+        },
     };
     daemon.request(&Request::SetStored(setting))?;
     if !daemon.state()?.naga.waiting.is_empty() {

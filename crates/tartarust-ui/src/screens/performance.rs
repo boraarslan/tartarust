@@ -7,8 +7,9 @@ use gpui::{AnyElement, Context, Div, Entity, SharedString, Window, div, transpar
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::slider::{SliderEvent, SliderState};
 use tartarust_ipc::{
-    DPI_RANGE, LOW_BATTERY_LEVELS, LOW_BATTERY_PERCENT, MAX_DPI_STAGES, MouseLink, NagaPresence,
-    Request, SLEEP_SECONDS, ScrollMode, StoreFailure, StoredSetting,
+    DPI_RANGE, LANDING_STEPS, LIFT_STEPS, LOW_BATTERY_LEVELS, LOW_BATTERY_PERCENT, LiftOff,
+    MAX_DPI_STAGES, MouseLink, NagaPresence, Request, SLEEP_SECONDS, ScrollMode, StoreFailure,
+    StoredSetting,
 };
 
 use super::PageView;
@@ -29,6 +30,22 @@ const SCROLL_MODES: [(ScrollMode, &str); 3] = [
     (ScrollMode::PrecisionTactile, "Precision"),
 ];
 
+/// What the segments stand for. The two distances of the last one have a slider each.
+#[derive(Clone, Copy, PartialEq)]
+enum LiftOffChoice {
+    Low,
+    Medium,
+    High,
+    Custom,
+}
+
+const LIFT_OFF_CHOICES: [(LiftOffChoice, &str); 4] = [
+    (LiftOffChoice::Low, "Low"),
+    (LiftOffChoice::Medium, "Medium"),
+    (LiftOffChoice::High, "High"),
+    (LiftOffChoice::Custom, "Custom"),
+];
+
 /// The settings as the page shows them. `None` for what the mouse has not told.
 #[derive(Clone, Default, PartialEq)]
 struct Shown {
@@ -40,6 +57,7 @@ struct Shown {
     smart_reel: Option<bool>,
     sleep_seconds: Option<u16>,
     low_battery_percent: Option<u8>,
+    lift_off: Option<LiftOff>,
 }
 
 impl Shown {
@@ -56,9 +74,18 @@ impl Shown {
                 StoredSetting::SmartReel { enabled } => shown.smart_reel = Some(enabled),
                 StoredSetting::SleepAfter { seconds } => shown.sleep_seconds = Some(seconds),
                 StoredSetting::LowBattery { percent } => shown.low_battery_percent = Some(percent),
+                StoredSetting::LiftOff { distance } => shown.lift_off = Some(distance),
             }
         }
         shown
+    }
+
+    /// The two distances that show, or those to start with.
+    fn separate_lift_off(&self) -> LiftOff {
+        match self.lift_off {
+            Some(separate @ LiftOff::Separate { .. }) => separate,
+            _ => LiftOff::SEPARATE,
+        }
     }
 }
 
@@ -68,6 +95,8 @@ pub struct Performance {
     stage_fields: [Entity<InputState>; MAX_DPI_STAGES],
     sleep_minutes: Entity<SliderState>,
     low_battery: Entity<SliderState>,
+    lift: Entity<SliderState>,
+    landing: Entity<SliderState>,
 }
 
 /// The nearest value that the page offers.
@@ -130,13 +159,16 @@ impl Performance {
             field
         });
 
-        let mut slider = |range: RangeInclusive<f32>, to_setting: fn(f32) -> StoredSetting| {
+        // The setting can depend on the one that shows, because the two distances move each other.
+        let mut slider = |range: RangeInclusive<f32>,
+                          to_setting: fn(f32, Shown) -> StoredSetting| {
             let slider = SliderState::new().min(*range.start()).max(*range.end());
             let slider = context.new(|_| slider.step(1.));
             context
                 .subscribe(&slider, move |performance: &mut Self, _, event, context| {
                     if let SliderEvent::Change(value) = event {
-                        performance.store_setting(to_setting(value.start()), context);
+                        let shown = Shown::new(performance.store.read(context));
+                        performance.store_setting(to_setting(value.start(), shown), context);
                     }
                 })
                 .detach();
@@ -144,13 +176,22 @@ impl Performance {
         };
         let [shortest, longest] =
             [SLEEP_SECONDS.start(), SLEEP_SECONDS.end()].map(|seconds| f32::from(seconds / 60));
-        let sleep_minutes = slider(shortest..=longest, |minutes| StoredSetting::SleepAfter {
+        let sleep_minutes = slider(shortest..=longest, |minutes, _| StoredSetting::SleepAfter {
             seconds: minutes as u16 * 60,
         });
         let [lowest, highest] = [LOW_BATTERY_PERCENT.start(), LOW_BATTERY_PERCENT.end()]
             .map(|percent| f32::from(*percent));
-        let low_battery = slider(lowest..=highest, |percent| StoredSetting::LowBattery {
+        let low_battery = slider(lowest..=highest, |percent, _| StoredSetting::LowBattery {
             percent: percent as u8,
+        });
+        let steps = |range: RangeInclusive<u8>| f32::from(*range.start())..=f32::from(*range.end());
+        let lift = slider(steps(LIFT_STEPS), |lift, shown| StoredSetting::LiftOff {
+            distance: shown.separate_lift_off().with_lift(lift as u8),
+        });
+        let landing = slider(steps(LANDING_STEPS), |landing, shown| {
+            StoredSetting::LiftOff {
+                distance: shown.separate_lift_off().with_landing(landing as u8),
+            }
         });
 
         context
@@ -164,6 +205,8 @@ impl Performance {
             stage_fields,
             sleep_minutes,
             low_battery,
+            lift,
+            landing,
         };
         performance.follow_settings(window, context);
         redraw_next_frame(context);
@@ -196,9 +239,15 @@ impl Performance {
 
         let sleep_minutes = shown.sleep_seconds.map(|seconds| f32::from(seconds) / 60.);
         let low_battery = shown.low_battery_percent.map(f32::from);
+        let (lift, landing) = match shown.lift_off {
+            Some(LiftOff::Separate { lift, landing }) => (Some(lift), Some(landing)),
+            _ => (None, None),
+        };
         for (slider, value) in [
             (&self.sleep_minutes, sleep_minutes),
             (&self.low_battery, low_battery),
+            (&self.lift, lift.map(f32::from)),
+            (&self.landing, landing.map(f32::from)),
         ] {
             if let Some(value) = value
                 && slider.read(context).value().start() != value
@@ -408,6 +457,46 @@ impl Performance {
             }
         });
 
+        let lift_off = shown.lift_off.map(|distance| {
+            let choice = match distance {
+                LiftOff::Low => LiftOffChoice::Low,
+                LiftOff::Medium => LiftOffChoice::Medium,
+                LiftOff::High => LiftOffChoice::High,
+                LiftOff::Separate { .. } => LiftOffChoice::Custom,
+            };
+            let choices = SegmentedControl::new(
+                "lift-off",
+                LIFT_OFF_CHOICES,
+                choice,
+                context.listener(|performance, choice: &LiftOffChoice, _, context| {
+                    let shown = Shown::new(performance.store.read(context));
+                    let distance = match choice {
+                        LiftOffChoice::Low => LiftOff::Low,
+                        LiftOffChoice::Medium => LiftOff::Medium,
+                        LiftOffChoice::High => LiftOff::High,
+                        LiftOffChoice::Custom => shown.separate_lift_off(),
+                    };
+                    performance.store_setting(StoredSetting::LiftOff { distance }, context);
+                }),
+            );
+            let mut control = column().gap(scaled(10.)).child(choices);
+            if let LiftOff::Separate { lift, landing } = distance {
+                let rows = [
+                    ("Lift-off", &self.lift, lift),
+                    ("Landing", &self.landing, landing),
+                ];
+                control = control.children(rows.map(|(label, slider, step)| {
+                    column()
+                        .gap(scaled(4.))
+                        .child(field_label(label))
+                        .child(SliderRow::with_text(slider, step.to_string()))
+                }));
+            }
+            self.labeled(state, "Lift-off distance", control, |setting| {
+                matches!(setting, StoredSetting::LiftOff { .. })
+            })
+        });
+
         let mode = shown.scroll_mode.map(|mode| {
             let control = SegmentedControl::new(
                 "scroll-mode",
@@ -457,6 +546,7 @@ impl Performance {
         let containers = [
             vec![dpi],
             vec![polling_rate],
+            vec![lift_off],
             vec![mode, smart_reel, acceleration],
             vec![sleep],
             vec![low_battery, desktop_warnings],

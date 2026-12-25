@@ -852,9 +852,10 @@ mod tests {
     use std::os::unix::net::UnixStream;
     use tartarust_hid::Transport;
     use tartarust_hid::fake::{
-        DPI, DPI_STAGES, FakeMouseLink, LOW_BATTERY, SCROLL_MODE, SLEEP_AFTER, SMART_REEL,
+        DPI, DPI_STAGES, FakeMouseLink, LIFT_DISTANCES, LIFT_MODE, LOW_BATTERY, SCROLL_MODE,
+        SLEEP_AFTER, SMART_REEL,
     };
-    use tartarust_ipc::{Effect, LiveLight, NagaControl, Pairing, Rgb, ScrollMode};
+    use tartarust_ipc::{Effect, LiftOff, LiveLight, NagaControl, Pairing, Rgb, ScrollMode};
     use tartarust_protocol::naga::SidePlate;
 
     const SPECTRUM: u8 = 3;
@@ -1254,7 +1255,7 @@ mod tests {
         let expected = [&[READ_SLOTS][..], &CONTACT, &PRESENT_VALUES, &WISHES].concat();
         assert_eq!(fake.take_commands()[..expected.len()], expected);
         let mouse = harness.owner.mouse.as_ref().unwrap();
-        assert_eq!(mouse.state.stored.len(), 7, "the rest follows");
+        assert_eq!(mouse.state.stored.len(), 8, "the rest follows");
         assert!(mouse.state.firmware.is_some());
 
         harness.send(with_dpi(&harness, Some(800)));
@@ -1404,8 +1405,8 @@ mod tests {
             harness.send(nothing());
             let known_settings = match link {
                 // Without the polling rate.
-                MouseLink::Cable => 6,
-                MouseLink::Dongle | MouseLink::Dock => 7,
+                MouseLink::Cable => 7,
+                MouseLink::Dongle | MouseLink::Dock => 8,
             };
             let mouse = |harness: &Harness| harness.owner.mouse.as_ref().unwrap().state.clone();
             let one_stage = StoredSetting::DpiStages {
@@ -1456,6 +1457,36 @@ mod tests {
                 [(one_stage, Err(StoreFailure::NotOnline))]
             );
             assert_eq!(fake.writes().len(), writes);
+        });
+    }
+
+    #[test]
+    fn a_lift_off_is_stored_and_outlives_a_restart_of_the_mouse() {
+        on_every_link(|_, fake, mut harness| {
+            harness.send(nothing());
+            let separate = LiftOff::Separate {
+                lift: 20,
+                landing: 5,
+            };
+            for distance in [LiftOff::Low, separate, LiftOff::High, separate] {
+                let setting = StoredSetting::LiftOff { distance };
+                assert_eq!(
+                    store(&mut harness, std::slice::from_ref(&setting)),
+                    [(setting, Ok(()))]
+                );
+            }
+            assert_eq!(fake.stored(LIFT_MODE), [4, 4, 0]);
+            assert_eq!(fake.stored(LIFT_DISTANCES)[2..4], [0x13, 0x04]);
+
+            fake.fall_asleep();
+            fake.wake();
+            assert_eq!(
+                harness.writes_after(fake, LinkMessage::Notice(Notice::LinkUp)),
+                0
+            );
+            let state = &harness.owner.mouse.as_ref().unwrap().state;
+            let setting = StoredSetting::LiftOff { distance: separate };
+            assert!(state.stored.contains(&setting));
         });
     }
 

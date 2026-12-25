@@ -1,9 +1,9 @@
 use std::collections::BTreeSet;
 
 use tartarust_ipc::{
-    Config, DaemonState, DockState, Effect, FocusState, KeypadPresence, KeypadState, LiveLight,
-    MouseLink, MouseProduct, MouseState, NagaPresence, NagaState, PairedMouse, Pairing, ScrollMode,
-    Settings, SidePlate, StoredSetting,
+    Config, DaemonState, DockState, Effect, FocusState, KeypadPresence, KeypadState, LiftOff,
+    LiveLight, MouseLink, MouseProduct, MouseState, NagaPresence, NagaState, PairedMouse, Pairing,
+    ScrollMode, Settings, SidePlate, StoredSetting,
 };
 
 /// For the screenshot harness.
@@ -28,6 +28,9 @@ pub fn sample_state() -> DaemonState {
             StoredSetting::SmartReel { enabled: false },
             StoredSetting::SleepAfter { seconds: 300 },
             StoredSetting::LowBattery { percent: 5 },
+            StoredSetting::LiftOff {
+                distance: LiftOff::Medium,
+            },
         ],
         stored_light: LiveLight {
             effect: Some(Effect::default()),

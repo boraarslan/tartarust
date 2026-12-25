@@ -660,10 +660,10 @@ mod tests {
         assert_eq!(sent(&mut state), Some(Request::SetStored(sleep(780))));
 
         let mut state = AppState::sample();
-        assert_eq!(state.stored_settings().len(), 7);
+        assert_eq!(state.stored_settings().len(), 8);
         state.submit(Request::SetStored(sleep(600)), None);
         let shown = state.stored_settings();
-        assert_eq!(shown.len(), 7);
+        assert_eq!(shown.len(), 8);
         assert!(shown.contains(&sleep(600)) && !shown.contains(&sleep(300)));
     }
 }

@@ -76,11 +76,13 @@ pressure are not in the files, because the app draws them.
 - A colour of your own is typed as a hex code.
 - The low battery level of the mouse goes from 5 to 25 %, which is what it accepts. The levels of the
   desktop notification stand below it.
-- The Naga's Performance page has a container each for DPI, polling rate, wheel, sleep and low
-  battery. It offers the polling rates that the connection takes: all through the dock, up to 1000 Hz
+- The Naga's Performance page has a container each for DPI, polling rate, lift-off distance, wheel, sleep
+  and low battery. It offers the polling rates that the connection takes: all through the dock, up to 1000 Hz
   through the dongle, none on the cable.
 - The DPI stage that the mouse starts with has the word START. Under the pointer, another stage shows
   it, too, and a click moves the start there.
+- The lift-off distance is Low, Medium, High or Custom. Custom has a slider for lift-off and one for
+  landing, and each moves the other one along, because landing is always below lift-off.
 - A special button without a bind on Base is "Off" if Hypershift has one and the driver cannot do what
   the button usually does.
 - While the mouse charges on the dock, the Lighting pages of both say so and draw that colour.

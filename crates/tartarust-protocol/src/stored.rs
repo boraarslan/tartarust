@@ -3,8 +3,7 @@
 //! has a single value for it, so a key that is bound to it changes the stored one, as the button of the
 //! mouse does.
 //!
-//! The bytes are those that Synapse writes, except the polling rate and the time until sleep, which are
-//! from OpenRazer.
+//! The bytes are those that Synapse writes, except the time until sleep, which is from OpenRazer.
 
 use std::ops::RangeInclusive;
 
@@ -56,6 +55,53 @@ impl ScrollMode {
     }
 }
 
+/// In the steps of Synapse. Landing is always below lift-off.
+pub const LIFT_STEPS: RangeInclusive<u8> = 2..=26;
+pub const LANDING_STEPS: RangeInclusive<u8> = 1..=25;
+
+/// How high the mouse is lifted when it stops tracking, and how low it is when it goes on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum LiftOff {
+    Low,
+    Medium,
+    High,
+    Separate { lift: u8, landing: u8 },
+}
+
+impl LiftOff {
+    /// What Synapse starts with.
+    pub const SEPARATE: LiftOff = LiftOff::Separate {
+        lift: 13,
+        landing: 12,
+    };
+
+    /// Pushes the landing down if it has to.
+    pub fn with_lift(self, lift: u8) -> Self {
+        let (_, landing) = self.steps();
+        LiftOff::Separate {
+            lift,
+            landing: landing.min(lift - 1),
+        }
+    }
+
+    /// Pushes the lift-off up if it has to.
+    pub fn with_landing(self, landing: u8) -> Self {
+        let (lift, _) = self.steps();
+        LiftOff::Separate {
+            lift: lift.max(landing + 1),
+            landing,
+        }
+    }
+
+    fn steps(self) -> (u8, u8) {
+        match self {
+            LiftOff::Separate { lift, landing } => (lift, landing),
+            LiftOff::Low | LiftOff::Medium | LiftOff::High => LiftOff::SEPARATE.steps(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "setting", rename_all = "snake_case", deny_unknown_fields)]
 pub enum StoredSetting {
@@ -85,6 +131,9 @@ pub enum StoredSetting {
     LowBattery {
         percent: u8,
     },
+    LiftOff {
+        distance: LiftOff,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,10 +145,22 @@ pub enum StoredKind {
     SmartReel,
     SleepAfter,
     LowBattery,
+    LiftOff,
 }
 
+/// The commands of the sensor. It has a single value for all of this, whichever store is written.
+const SENSOR_CLASS: u8 = 0x0B;
+const SENSOR: u8 = 0x04;
+/// The mouse takes the distances only after this. It is gone with the next start of the mouse, but the
+/// distances go on counting. Taking it back would set them to high.
+const LIFT_UNLOCK: u8 = 0x03;
+const LIFT_DISTANCES: u8 = 0x05;
+const LIFT_MODE: u8 = 0x0B;
+const ONE_DISTANCE: u8 = 0x01;
+const TWO_DISTANCES: u8 = 0x04;
+
 impl StoredKind {
-    pub const ALL: [StoredKind; 7] = [
+    pub const ALL: [StoredKind; 8] = [
         StoredKind::DpiStages,
         StoredKind::PollingRate,
         StoredKind::ScrollMode,
@@ -107,6 +168,7 @@ impl StoredKind {
         StoredKind::SmartReel,
         StoredKind::SleepAfter,
         StoredKind::LowBattery,
+        StoredKind::LiftOff,
     ];
 
     /// The class and the number of the write command. The read command has another bit set.
@@ -119,26 +181,33 @@ impl StoredKind {
             StoredKind::SmartReel => (0x02, 0x17),
             StoredKind::SleepAfter => (0x07, 0x03),
             StoredKind::LowBattery => (0x07, 0x01),
+            StoredKind::LiftOff => (SENSOR_CLASS, LIFT_MODE),
         }
     }
 
-    pub fn get(self, address: Address) -> RazerReport {
+    pub fn get(self, address: Address) -> Vec<RazerReport> {
         let (class, id) = self.command();
         let (size, arguments) = match self {
             StoredKind::DpiStages => (0x26, &[Store::Stored as u8][..]),
             StoredKind::SleepAfter => (0x02, &[][..]),
             StoredKind::LowBattery => (0x01, &[][..]),
+            StoredKind::LiftOff => {
+                let arguments = [Store::Stored as u8, SENSOR];
+                return [(LIFT_MODE, 0x04), (LIFT_DISTANCES, 0x0A)]
+                    .map(|(id, size)| command(address, class, READ | id, size, &arguments))
+                    .to_vec();
+            }
             StoredKind::PollingRate
             | StoredKind::ScrollMode
             | StoredKind::ScrollAcceleration
             | StoredKind::SmartReel => (0x02, &[Store::Stored as u8][..]),
         };
-        command(address, class, READ | id, size, arguments)
+        vec![command(address, class, READ | id, size, arguments)]
     }
 
-    /// Reads the answer to [`StoredKind::get`].
-    pub fn parse(self, answer: &RazerReport) -> Option<StoredSetting> {
-        let arguments = &answer.arguments;
+    /// Reads the answers to [`StoredKind::get`].
+    pub fn parse(self, answers: &[RazerReport]) -> Option<StoredSetting> {
+        let arguments = &answers.first()?.arguments;
         Some(match self {
             StoredKind::DpiStages => {
                 let count = usize::from(arguments[2]).min(MAX_DPI_STAGES);
@@ -174,6 +243,22 @@ impl StoredKind {
                     percent: ((level * 100 + 127) / 255) as u8,
                 }
             }
+            StoredKind::LiftOff => {
+                // The third one is the height of the other mode.
+                let steps = &answers.get(1)?.arguments[3..5];
+                let distance = match (arguments[2], arguments[3]) {
+                    (ONE_DISTANCE, 0) => LiftOff::Low,
+                    (ONE_DISTANCE, 1) => LiftOff::Medium,
+                    (ONE_DISTANCE, 2) => LiftOff::High,
+                    (TWO_DISTANCES, _) => LiftOff::Separate {
+                        lift: steps[0].checked_add(1)?,
+                        landing: steps[1].checked_add(1)?,
+                    },
+                    // The calibrations of Synapse for a mouse mat have more modes.
+                    _ => return None,
+                };
+                StoredSetting::LiftOff { distance }
+            }
         })
     }
 }
@@ -188,6 +273,7 @@ impl StoredSetting {
             StoredSetting::SmartReel { .. } => StoredKind::SmartReel,
             StoredSetting::SleepAfter { .. } => StoredKind::SleepAfter,
             StoredSetting::LowBattery { .. } => StoredKind::LowBattery,
+            StoredSetting::LiftOff { .. } => StoredKind::LiftOff,
         }
     }
 
@@ -205,6 +291,10 @@ impl StoredSetting {
             | StoredSetting::SmartReel { .. } => true,
             StoredSetting::SleepAfter { seconds } => SLEEP_SECONDS.contains(seconds),
             StoredSetting::LowBattery { percent } => LOW_BATTERY_PERCENT.contains(percent),
+            StoredSetting::LiftOff {
+                distance: LiftOff::Separate { lift, landing },
+            } => LIFT_STEPS.contains(lift) && LANDING_STEPS.contains(landing) && landing < lift,
+            StoredSetting::LiftOff { .. } => true,
         }
     }
 
@@ -242,6 +332,24 @@ impl StoredSetting {
                 let level = (u16::from(*percent) * 255 + 50) / 100;
                 vec![command(address, class, id, 0x01, &[level as u8])]
             }
+            StoredSetting::LiftOff { distance } => {
+                let write = |id, size, value: [u8; 2]| {
+                    let arguments = [Store::Stored as u8, SENSOR, value[0], value[1]];
+                    command(address, class, id, size, &arguments)
+                };
+                let one_distance = |height| write(LIFT_MODE, 0x04, [ONE_DISTANCE, height]);
+                let mut reports = vec![write(LIFT_UNLOCK, 0x03, [1, 0])];
+                match distance {
+                    LiftOff::Low => reports.push(one_distance(0)),
+                    LiftOff::Medium => reports.push(one_distance(1)),
+                    LiftOff::High => reports.push(one_distance(2)),
+                    LiftOff::Separate { lift, landing } => reports.extend([
+                        write(LIFT_MODE, 0x04, [TWO_DISTANCES, 0]),
+                        write(LIFT_DISTANCES, 0x0A, [lift - 1, landing - 1]),
+                    ]),
+                }
+                reports
+            }
         }
     }
 }
@@ -277,13 +385,13 @@ mod tests {
 
     const MOUSE: Address = Address::FirstMouse;
 
-    fn answer(kind: StoredKind, arguments: &[u8]) -> RazerReport {
-        let mut answer = kind.get(MOUSE);
+    fn answer(kind: StoredKind, arguments: &[u8]) -> [RazerReport; 1] {
+        let mut answer = kind.get(MOUSE).remove(0);
         answer.arguments[..arguments.len()].copy_from_slice(arguments);
-        answer
+        [answer]
     }
 
-    fn examples() -> [StoredSetting; 7] {
+    fn examples() -> [StoredSetting; 8] {
         [
             StoredSetting::DpiStages {
                 active: 3,
@@ -297,6 +405,9 @@ mod tests {
             StoredSetting::SmartReel { enabled: true },
             StoredSetting::SleepAfter { seconds: 300 },
             StoredSetting::LowBattery { percent: 5 },
+            StoredSetting::LiftOff {
+                distance: LiftOff::SEPARATE,
+            },
         ]
     }
 
@@ -347,7 +458,7 @@ mod tests {
     /// The first two are the bytes in the capture of Synapse.
     #[test]
     fn settings_are_written_like_synapse_does() {
-        let [stages, _, _, _, _, sleep, battery] = examples();
+        let [stages, _, _, _, _, sleep, battery, _] = examples();
         let written = &stages.store(MOUSE)[0];
         assert_eq!((written.command_class, written.command_id), (0x04, 0x06));
         assert_eq!(written.data_size, 0x26);
@@ -385,11 +496,72 @@ mod tests {
         for (setting, kind) in examples().iter().zip(StoredKind::ALL) {
             assert_eq!(setting.kind(), kind);
             assert!(setting.is_valid());
-            let read = kind.get(MOUSE);
-            let written = &setting.store(MOUSE)[0];
-            assert_eq!(read.command_class, written.command_class);
-            assert_eq!(read.command_id, READ | written.command_id);
+            let commands = |reports: Vec<RazerReport>| -> Vec<(u8, u8)> {
+                let reports = reports.iter();
+                reports
+                    .map(|report| (report.command_class, READ | report.command_id))
+                    .collect()
+            };
+            let written = commands(setting.store(MOUSE));
+            for read in commands(kind.get(MOUSE)) {
+                assert!(written.contains(&read), "{kind:?}");
+            }
         }
+    }
+
+    /// The bytes of the recording, but in the store `01`. The mouse took them there as well.
+    #[test]
+    fn the_lift_off_is_written_like_synapse_does() {
+        let written = |distance| {
+            let reports = StoredSetting::LiftOff { distance }.store(MOUSE);
+            let bytes = |report: &RazerReport| {
+                assert_eq!(report.command_class, 0x0B);
+                let size = usize::from(report.data_size);
+                (report.command_id, report.arguments[1..size].to_vec())
+            };
+            reports.iter().map(bytes).collect::<Vec<_>>()
+        };
+        let unlock = (0x03, vec![4, 1]);
+        for (height, distance) in (0..).zip([LiftOff::Low, LiftOff::Medium, LiftOff::High]) {
+            let mode = (0x0B, vec![4, 1, height]);
+            assert_eq!(written(distance), [unlock.clone(), mode]);
+        }
+        let mode = (0x0B, vec![4, 4, 0]);
+        let distances = (0x05, vec![4, 0x0C, 0x0B, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(written(LiftOff::SEPARATE), [unlock, mode, distances]);
+    }
+
+    /// The answers of the user's mouse, before and after the test values.
+    #[test]
+    fn the_lift_off_is_read() {
+        let read = |mode: [u8; 4], distances: [u8; 5]| {
+            let mut answers = StoredKind::LiftOff.get(MOUSE);
+            answers[0].arguments[..4].copy_from_slice(&mode);
+            answers[1].arguments[..5].copy_from_slice(&distances);
+            match StoredKind::LiftOff.parse(&answers) {
+                Some(StoredSetting::LiftOff { distance }) => Some(distance),
+                _ => None,
+            }
+        };
+        let usual = [1, 4, 1, 0x0C, 0x0B];
+        assert_eq!(read([1, 4, 1, 1], usual), Some(LiftOff::Medium));
+        assert_eq!(read([1, 4, 1, 2], usual), Some(LiftOff::High));
+        let separate = LiftOff::Separate {
+            lift: 20,
+            landing: 5,
+        };
+        assert_eq!(read([1, 4, 4, 0], [1, 4, 1, 0x13, 4]), Some(separate));
+        assert_eq!(read([1, 4, 3, 5], usual), None, "calibrated for a mat");
+    }
+
+    #[test]
+    fn landing_stays_below_lift_off() {
+        let separate = |lift, landing| LiftOff::Separate { lift, landing };
+        assert_eq!(LiftOff::Medium.with_lift(20), separate(20, 12));
+        assert_eq!(separate(13, 12).with_lift(5), separate(5, 4));
+        assert_eq!(separate(13, 5).with_landing(8), separate(13, 8));
+        assert_eq!(separate(13, 5).with_landing(25), separate(26, 25));
+        assert_eq!(separate(13, 5).with_lift(2), separate(2, 1));
     }
 
     #[test]
@@ -408,6 +580,18 @@ mod tests {
             StoredSetting::PollingRate { hertz: 3000 },
             StoredSetting::SleepAfter { seconds: 10 },
             StoredSetting::LowBattery { percent: 50 },
+            StoredSetting::LiftOff {
+                distance: LiftOff::Separate {
+                    lift: 12,
+                    landing: 12,
+                },
+            },
+            StoredSetting::LiftOff {
+                distance: LiftOff::Separate {
+                    lift: 27,
+                    landing: 1,
+                },
+            },
         ];
         for setting in invalid {
             assert!(!setting.is_valid(), "{setting:?}");

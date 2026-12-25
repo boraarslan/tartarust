@@ -33,7 +33,8 @@ socket.
   Pointer, wheel and the main buttons stay with the desktop.
 - **Mouse Dock Pro** — its light, and pairing a mouse to it.
   The driver changes what the mouse and the dock do now, not what they have stored.
-  DPI stages, polling rate and the like are stored in the mouse, and only by a save.
+  DPI stages, polling rate, lift-off distance and the like are stored in the mouse, and only
+  by a save.
   The scroll mode is the exception: the mouse has a single value for it, so a key that is
   bound to it changes that one, as the mouse's own button does.
 - **Analog actuation** — per-key actuation points / dual-step, working out of
