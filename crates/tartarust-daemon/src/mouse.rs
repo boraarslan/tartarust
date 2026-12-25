@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use evdev::KeyCode;
 
 use tartarust_hid::{ControlNode, HidError, MouseControl};
-use tartarust_ipc::{DeviceAction, MouseState, Refusal, StoreFailure};
+use tartarust_ipc::{MouseState, StoreFailure};
 use tartarust_protocol::mouse_link::{self, Address, Store};
 use tartarust_protocol::naga::{self, SpecialButton};
 use tartarust_protocol::stored::{self, ScrollMode, StoredKind, StoredSetting};
@@ -31,6 +31,15 @@ const SETTLE_PAUSE: Duration = Duration::from_millis(10);
 /// The mouse may not tell when its battery falls. This is longer than the longest time until it sleeps,
 /// so that asking cannot keep it awake.
 const BATTERY_PAUSE: Duration = Duration::from_secs(20 * 60);
+
+/// What a key does to the scroll mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WheelChange {
+    To(ScrollMode),
+    Next,
+    /// In the order of the button of the mouse.
+    LikeButton,
+}
 
 /// What can wait until the buttons and the light are written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,6 +68,13 @@ pub struct MousePart {
     /// Before that, a key of a special button would reach the focused window.
     pub are_keys_grabbed: bool,
     has_been_online: bool,
+    /// The mouse has everything that is wanted and has told all that it was asked since it woke.
+    is_set_up: bool,
+    /// The one that the user has picked for now, on any link.
+    wanted_dpi: Option<u16>,
+    has_to_write_dpi: bool,
+    /// Before the present one.
+    previous_scroll_mode: ScrollMode,
     questions: VecDeque<Question>,
     /// When to ask again, and until when that is often.
     waking: Option<(Instant, Instant)>,
@@ -85,6 +101,10 @@ impl MousePart {
             written_buttons: BTreeSet::new(),
             are_keys_grabbed,
             has_been_online: false,
+            is_set_up: false,
+            wanted_dpi: wishes.dpi,
+            has_to_write_dpi: wishes.dpi.is_some(),
+            previous_scroll_mode: ScrollMode::Tactile,
             questions: VecDeque::new(),
             waking: None,
             next_battery_read: None,
@@ -114,13 +134,21 @@ impl MousePart {
     pub fn want(&mut self, wishes: &NagaWishes) {
         self.light.want(wishes.light.clone());
         self.wanted_buttons = wishes.buttons.clone();
+        if wishes.dpi != self.wanted_dpi {
+            self.wanted_dpi = wishes.dpi;
+            // The button of the mouse may have set it already.
+            let is_in_use = self.is_set_up && wishes.dpi == self.state.dpi;
+            self.has_to_write_dpi = wishes.dpi.is_some() && !is_in_use;
+        }
     }
 
     /// Its live settings are the stored ones again.
     pub fn on_link_up<Node: ControlNode>(&mut self, control: &mut MouseControl<Node>) {
         self.is_online = false;
+        self.is_set_up = false;
         self.written_buttons.clear();
         self.light.on_live_light_lost();
+        self.has_to_write_dpi = self.wanted_dpi.is_some();
         self.waking = Some((Instant::now(), Instant::now() + WAKE_TIME));
         self.make_contact(control);
     }
@@ -133,6 +161,7 @@ impl MousePart {
 
     pub fn on_link_down(&mut self) {
         self.is_online = false;
+        self.is_set_up = false;
         self.questions.clear();
         self.waking = None;
         self.next_battery_read = None;
@@ -230,7 +259,10 @@ impl MousePart {
         if !self.is_online {
             return None;
         }
-        let question = self.questions.pop_front()?;
+        let Some(question) = self.questions.pop_front() else {
+            self.is_set_up = true;
+            return None;
+        };
         let outcome = self.ask(question, control);
         // Over its cable, the mouse refuses to tell its polling rate.
         if outcome.as_ref().is_err_and(|error| !error.is_rejection()) {
@@ -278,6 +310,8 @@ impl MousePart {
         self.state.stored.extend(stored.clone());
         if let StoredSetting::DpiStages { active, stages } = setting {
             self.state.dpi = stages.get(usize::from(*active) - 1).copied();
+            self.wanted_dpi = self.wanted_dpi.filter(|dpi| stages.contains(dpi));
+            self.has_to_write_dpi = self.wanted_dpi.is_some() && self.wanted_dpi != self.state.dpi;
         }
         if stored.as_ref() == Some(setting) {
             return Ok(());
@@ -286,85 +320,66 @@ impl MousePart {
         Err(StoreFailure::Refused)
     }
 
-    /// Does what a key of the user is bound to.
-    pub fn change<Node: ControlNode>(
+    /// Does what the user has pressed a key for.
+    pub fn change_wheel<Node: ControlNode>(
         &mut self,
-        action: DeviceAction,
+        change: WheelChange,
         control: &mut MouseControl<Node>,
-    ) -> Result<(), Refusal> {
-        let mode = match action {
-            DeviceAction::SetScrollMode { mode } => mode,
-            DeviceAction::NextScrollMode => {
-                let mut stored = self.state.stored.iter();
-                let current = stored.find_map(|setting| match setting {
-                    StoredSetting::ScrollMode { mode } => Some(*mode),
-                    _ => None,
-                });
-                current.map_or(ScrollMode::Tactile, ScrollMode::next)
-            }
-            DeviceAction::NextDpiStage | DeviceAction::DpiStageUp | DeviceAction::DpiStageDown => {
-                let stages = self.dpi_stages();
-                let in_use = stages.iter().position(|dpi| Some(*dpi) == self.state.dpi);
-                let index = in_use.unwrap_or(0);
-                let last = stages.len().saturating_sub(1);
-                let index = match action {
-                    DeviceAction::DpiStageDown => index.saturating_sub(1),
-                    DeviceAction::NextDpiStage if index == last => 0,
-                    _ => (index + 1).min(last),
-                };
-                return self.select_dpi_stage(index as u8 + 1, control);
+    ) {
+        if !self.is_online {
+            return;
+        }
+        let mode = match (change, self.scroll_mode()) {
+            (WheelChange::To(mode), _) => mode,
+            (_, None) => ScrollMode::Tactile,
+            (WheelChange::Next, Some(current)) => current.next(),
+            (WheelChange::LikeButton, Some(current)) => {
+                current.after_button(self.previous_scroll_mode)
             }
         };
-
-        if !self.is_online {
-            return Err(Refusal::MouseNotOnline);
-        }
         for report in (StoredSetting::ScrollMode { mode }).store(self.address) {
             if let Err(error) = control.command(report) {
                 tracing::warn!(%error, ?mode, "the mouse did not take a scroll mode");
-                return Err(Refusal::MouseNotOnline);
+                return;
             }
         }
         // The next press may come before the mouse tells it.
         self.on_scroll_mode(mode);
-        Ok(())
     }
 
-    fn dpi_stages(&self) -> Vec<u16> {
+    fn scroll_mode(&self) -> Option<ScrollMode> {
         let mut stored = self.state.stored.iter();
-        let stages = stored.find_map(|setting| match setting {
-            StoredSetting::DpiStages { stages, .. } => Some(stages.clone()),
+        stored.find_map(|setting| match setting {
+            StoredSetting::ScrollMode { mode } => Some(*mode),
             _ => None,
-        });
-        stages.unwrap_or_default()
+        })
     }
 
-    /// Until the mouse sleeps.
-    pub fn select_dpi_stage<Node: ControlNode>(
-        &mut self,
-        stage: u8,
-        control: &mut MouseControl<Node>,
-    ) -> Result<(), Refusal> {
-        if !self.is_online {
-            return Err(Refusal::MouseNotOnline);
+    /// Returns whether the user has picked this DPI with a button of the mouse. The mouse also tells its
+    /// DPI after each wake, before it is set up.
+    pub fn on_dpi(&mut self, dpi: u16) -> bool {
+        self.state.dpi = Some(dpi);
+        let is_stage = self.state.stored.iter().any(|setting| {
+            matches!(setting, StoredSetting::DpiStages { stages, .. } if stages.contains(&dpi))
+        });
+        if !self.is_set_up || !is_stage {
+            return false;
         }
-        let stages = self.dpi_stages();
-        if !(1..=stages.len()).contains(&usize::from(stage)) {
-            return Err(Refusal::NoSuchDpiStage);
-        }
-
-        for report in stored::select_dpi_stage(self.address, stage, &stages) {
-            if let Err(error) = control.command(report) {
-                tracing::warn!(%error, stage, "the mouse did not take a DPI stage");
-                return Err(Refusal::MouseNotOnline);
-            }
-        }
-        self.state.dpi = Some(stages[usize::from(stage) - 1]);
-        Ok(())
+        self.wanted_dpi = Some(dpi);
+        // It is not known whether the button also changes the stage that the mouse starts with.
+        let question = Question::Stored(StoredKind::DpiStages);
+        self.questions.push_back(question);
+        true
     }
 
     /// The user has pressed a button for it, and the mouse has stored the mode.
     pub fn on_scroll_mode(&mut self, mode: ScrollMode) {
+        // The mouse also tells a mode that the driver has set.
+        if let Some(known) = self.scroll_mode()
+            && known != mode
+        {
+            self.previous_scroll_mode = known;
+        }
         let stored = &mut self.state.stored;
         stored.retain(|known| known.kind() != StoredKind::ScrollMode);
         stored.push(StoredSetting::ScrollMode { mode });
@@ -424,13 +439,22 @@ impl MousePart {
         if !self.is_online {
             return None;
         }
-        self.write_next_button(control).or_else(|| {
-            if self.shows_charge() {
-                return None;
-            }
-            let written = self.light.write_next(control)?;
-            Some(written.map(|()| Written::Light))
-        })
+        if let Some(outcome) = self.write_next_button(control) {
+            return Some(outcome);
+        }
+        if !self.shows_charge()
+            && let Some(outcome) = self.light.write_next(control)
+        {
+            return Some(outcome.map(|()| Written::Light));
+        }
+
+        let dpi = self.wanted_dpi.filter(|_| self.has_to_write_dpi)?;
+        let outcome = control.command(stored::set_dpi(self.address, dpi));
+        self.has_to_write_dpi = !is_settled(&outcome);
+        if outcome.is_ok() {
+            self.state.dpi = Some(dpi);
+        }
+        Some(outcome.map(|_| Written::Dpi))
     }
 
     fn write_next_button<Node: ControlNode>(
@@ -470,6 +494,7 @@ fn is_settled(outcome: &Result<RazerReport, HidError>) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Written {
     Light,
+    Dpi,
     Button,
     /// If it was held, the mouse does not tell its release any more.
     ButtonGivenBack(KeyCode),

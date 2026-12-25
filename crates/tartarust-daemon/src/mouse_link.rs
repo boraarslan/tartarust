@@ -16,8 +16,7 @@ use tokio::sync::oneshot;
 
 use tartarust_hid::{ControlNode, HidError, MouseControl, open_notices};
 use tartarust_ipc::{
-    DeviceAction, DockState, MouseLink, MouseProduct, MouseState, Refusal, StoreFailure,
-    StoredSetting,
+    DockState, MouseLink, MouseProduct, MouseState, Refusal, StoreFailure, StoredSetting,
 };
 use tartarust_protocol::mouse_link::{
     Address, DOCK_PRODUCT_ID, NAGA_CABLE_PRODUCT_ID, NAGA_DONGLE_PRODUCT_ID, Notice,
@@ -32,7 +31,7 @@ use crate::input_thread::{
 };
 use crate::ipc_server::{EngineMessage, Reply};
 use crate::live_light::WantedLight;
-use crate::mouse::{MousePart, Written};
+use crate::mouse::{MousePart, WheelChange, Written};
 use crate::supervisor::{Hotplug, LinkHistory};
 
 /// Between two tries with a device that cannot be used.
@@ -83,6 +82,8 @@ pub struct NagaWishes {
     pub light: WantedLight,
     /// Those with a bind. The others do what they do by themselves.
     pub buttons: BTreeSet<SpecialButton>,
+    /// That of the stage that the user has picked. The mouse forgets it with every sleep.
+    pub dpi: Option<u16>,
 }
 
 pub enum LinkMessage {
@@ -91,9 +92,8 @@ pub enum LinkMessage {
     Resumed,
     Pair(Reply),
     Unpair(MouseProduct, Reply),
-    SelectDpiStage(u8, Reply),
-    /// The user has pressed a key that is bound to it.
-    Change(DeviceAction),
+    /// The user has pressed a key for it.
+    ChangeWheel(WheelChange),
     /// Only for a save of the user.
     Store(Vec<StoredSetting>, Reply),
     Notice(Notice),
@@ -111,7 +111,6 @@ impl LinkMessage {
     pub fn refuse(self, refusal: Refusal) {
         if let LinkMessage::Pair(reply_sender)
         | LinkMessage::Unpair(_, reply_sender)
-        | LinkMessage::SelectDpiStage(_, reply_sender)
         | LinkMessage::Store(_, reply_sender) = self
         {
             let _ = reply_sender.send(Err(refusal));
@@ -124,6 +123,8 @@ pub enum LinkEvent {
     Dock(DockState),
     /// `None` if the dock has no Naga.
     Mouse(Option<MouseReport>),
+    /// With a button of the mouse. It is one of the stages.
+    DpiPicked(u16),
     /// No release will come any more for what they hold.
     ButtonsLost,
     ButtonsUnusable {
@@ -488,18 +489,9 @@ impl<Node: ControlNode> Owner<Node> {
                 self.look_for_mouse();
                 self.answer(outcome, reply_sender);
             }
-            LinkMessage::SelectDpiStage(stage, reply_sender) => {
-                let outcome = match &mut self.mouse {
-                    Some(mouse) => mouse.select_dpi_stage(stage, &mut self.control),
-                    None => Err(Refusal::MouseNotOnline),
-                };
-                self.answer(outcome, reply_sender);
-            }
-            LinkMessage::Change(action) => {
-                if let Some(mouse) = &mut self.mouse
-                    && let Err(refusal) = mouse.change(action, &mut self.control)
-                {
-                    tracing::debug!(?action, %refusal, "a key could not change the mouse");
+            LinkMessage::ChangeWheel(change) => {
+                if let Some(mouse) = &mut self.mouse {
+                    mouse.change_wheel(change, &mut self.control);
                 }
             }
             LinkMessage::Store(settings, reply_sender) => self.store(settings, reply_sender),
@@ -678,8 +670,9 @@ impl<Node: ControlNode> Owner<Node> {
                 }
             }
             Notice::Dpi(dpi) => {
-                if let Some(mouse) = &mut self.mouse {
-                    mouse.state.dpi = Some(dpi);
+                let mouse = self.mouse.as_mut();
+                if mouse.is_some_and(|mouse| mouse.on_dpi(dpi)) {
+                    self.tell(LinkEvent::DpiPicked(dpi));
                 }
             }
             Notice::ScrollMode(mode) => {
@@ -987,6 +980,7 @@ mod tests {
             naga: NagaWishes {
                 light,
                 buttons: SpecialButton::all().filter(is_wanted).collect(),
+                dpi: None,
             },
             ..Wishes::default()
         })
@@ -1263,10 +1257,12 @@ mod tests {
         assert_eq!(mouse.state.stored.len(), 7, "the rest follows");
         assert!(mouse.state.firmware.is_some());
 
+        harness.send(with_dpi(&harness, Some(800)));
+        fake.take_commands();
         fake.fall_asleep();
         fake.wake();
         harness.notice(Notice::LinkUp);
-        let expected = [&[READ_SLOTS][..], &CONTACT, &WISHES].concat();
+        let expected = [&[READ_SLOTS][..], &CONTACT, &WISHES, &[DPI]].concat();
         assert_eq!(fake.take_commands()[..expected.len()], expected);
     }
 
@@ -1484,33 +1480,84 @@ mod tests {
         }
     }
 
+    fn with_dpi(harness: &Harness, dpi: Option<u16>) -> LinkMessage {
+        let mut wishes = harness.owner.wishes.clone();
+        wishes.naga.dpi = dpi;
+        LinkMessage::Wishes(wishes)
+    }
+
+    fn dpi_stages(active: u8, stages: &[u16]) -> StoredSetting {
+        StoredSetting::DpiStages {
+            active,
+            stages: stages.to_vec(),
+        }
+    }
+
     #[test]
-    fn a_selected_dpi_stage_is_not_stored() {
+    fn a_picked_dpi_comes_back_after_a_sleep() {
+        on_every_link(|link, fake, mut harness| {
+            harness.send(nothing());
+            store(&mut harness, &[dpi_stages(1, &[800, 1600])]);
+            let stored = fake.stored(DPI_STAGES);
+            fake.take_commands();
+            let _ = harness.events();
+
+            let live = |fake: &FakeMouseLink| {
+                let live = fake.live(DPI);
+                u16::from_be_bytes([live[0], live[1]])
+            };
+            harness.send(with_dpi(&harness, Some(1600)));
+            assert_eq!(live(fake), 1600);
+            fake.fall_asleep();
+            fake.wake();
+            assert_eq!(live(fake), 800);
+            // Recorded: the mouse tells its DPI right after it is back.
+            let link_up = LinkMessage::Notice(Notice::LinkUp);
+            assert!(harness.owner.handle(link_up).is_continue());
+            harness.notice(Notice::Dpi(800));
+            assert_eq!(live(fake), 1600, "{link:?}");
+            let state = &harness.owner.mouse.as_ref().unwrap().state;
+            assert_eq!(state.dpi, Some(1600));
+            assert!(!fake.take_commands().contains(&DPI_STAGES));
+            assert_eq!(fake.stored(DPI_STAGES), stored);
+
+            let picks = |harness: &Harness| -> Vec<u16> {
+                let events = harness.events().into_iter();
+                let picks = events.filter_map(|event| match event {
+                    LinkEvent::DpiPicked(dpi) => Some(dpi),
+                    _ => None,
+                });
+                picks.collect()
+            };
+            assert!(picks(&harness).is_empty(), "nobody has pressed a button");
+            assert_eq!(
+                harness.writes_after(fake, LinkMessage::Notice(Notice::Dpi(800))),
+                0
+            );
+            assert_eq!(picks(&harness), [800]);
+            assert_eq!(harness.writes_after(fake, with_dpi(&harness, Some(800))), 0);
+            // The table is read again, in case the button has changed the start.
+            let read_stages = (0x04, 0x86);
+            assert!(fake.take_commands().contains(&read_stages));
+            fake.fall_asleep();
+            fake.wake();
+            harness.notice(Notice::LinkUp);
+            assert_eq!(live(fake), 800);
+        });
+    }
+
+    #[test]
+    fn a_picked_dpi_outlives_a_save_that_keeps_its_stage() {
         let fake = FakeMouseLink::new();
         let mut harness = Harness::new(&fake);
         harness.send(nothing());
-        let stages = StoredSetting::DpiStages {
-            active: 1,
-            stages: vec![800, 1600],
-        };
-        store(&mut harness, &[stages]);
-        let stored = fake.stored(DPI_STAGES);
-
-        let select = |harness: &mut Harness, stage| {
-            let (reply_sender, _reply) = oneshot::channel();
-            harness.send(LinkMessage::SelectDpiStage(stage, reply_sender));
-            let answer = harness.engine.try_iter().find_map(|message| match message {
-                EngineMessage::LinkAnswer { outcome, .. } => Some(outcome),
-                _ => None,
-            });
-            answer.expect("an answer")
-        };
-        assert_eq!(select(&mut harness, 2), Ok(()));
+        store(&mut harness, &[dpi_stages(1, &[800, 1600])]);
+        harness.send(with_dpi(&harness, Some(1600)));
+        store(&mut harness, &[dpi_stages(1, &[400, 800, 1600])]);
         assert_eq!(fake.live(DPI)[..2], [0x06, 0x40]);
-        assert_eq!(fake.stored(DPI_STAGES), stored);
-        for stage in [0, 3] {
-            assert_eq!(select(&mut harness, stage), Err(Refusal::NoSuchDpiStage));
-        }
+        store(&mut harness, &[dpi_stages(1, &[400, 800])]);
+        assert_eq!(fake.live(DPI)[..2], [0x01, 0x90]);
+        assert_eq!(harness.writes_after(&fake, with_dpi(&harness, None)), 0);
     }
 
     #[test]
@@ -1540,81 +1587,59 @@ mod tests {
         assert_eq!(battery(&harness).1, None);
     }
 
+    /// A bound key reaches a link as one of these.
     #[test]
     fn a_key_stores_nothing_but_the_scroll_mode() {
-        let actions = [
-            DeviceAction::NextScrollMode,
-            DeviceAction::SetScrollMode {
-                mode: ScrollMode::PrecisionTactile,
-            },
-            DeviceAction::NextDpiStage,
-            DeviceAction::DpiStageUp,
-            DeviceAction::DpiStageDown,
+        let changes = [
+            WheelChange::Next,
+            WheelChange::LikeButton,
+            WheelChange::To(ScrollMode::PrecisionTactile),
         ];
-        for action in actions {
-            // A new action also has to go into the list above.
-            let stored: &[(u8, u8)] = match action {
-                DeviceAction::NextScrollMode | DeviceAction::SetScrollMode { .. } => &[SCROLL_MODE],
-                DeviceAction::NextDpiStage
-                | DeviceAction::DpiStageUp
-                | DeviceAction::DpiStageDown => &[],
-            };
+        let changes = changes.map(|change| (LinkMessage::ChangeWheel(change), &[SCROLL_MODE][..]));
+        let pick = LinkMessage::Wishes(Wishes {
+            naga: NagaWishes {
+                dpi: Some(1600),
+                ..NagaWishes::default()
+            },
+            ..Wishes::default()
+        });
+        for (message, stored) in changes.into_iter().chain([(pick, &[][..])]) {
             let fake = FakeMouseLink::new();
             let mut harness = Harness::new(&fake);
             harness.send(nothing());
-            harness.send(LinkMessage::Change(action));
-            assert!(!fake.writes().is_empty(), "{action:?} does something");
+            assert_ne!(harness.writes_after(&fake, message), 0);
             // The mouse needs a read before the mode counts.
             harness.notice(Notice::LinkUp);
-            assert_eq!(fake.changed_stored(), stored, "{action:?}");
+            assert_eq!(fake.changed_stored(), stored);
         }
     }
 
     #[test]
-    fn a_key_changes_the_wheel_and_the_dpi() {
+    fn a_key_changes_the_wheel() {
         on_every_link(|_, fake, mut harness| {
             harness.send(nothing());
-            let stages = StoredSetting::DpiStages {
-                active: 1,
-                stages: vec![400, 800, 1600],
-            };
-            store(&mut harness, &[stages]);
-            let stored_stages = fake.stored(DPI_STAGES);
-
-            let press = |harness: &mut Harness, action| {
-                harness.send(LinkMessage::Change(action));
+            let mut next = |change| {
+                harness.send(LinkMessage::ChangeWheel(change));
                 let state = &harness.owner.mouse.as_ref().unwrap().state;
                 let mut stored = state.stored.iter();
                 let mode = stored.find_map(|setting| match setting {
                     StoredSetting::ScrollMode { mode } => Some(*mode),
                     _ => None,
                 });
-                (mode.unwrap(), state.dpi.unwrap())
+                // The mouse tells every new mode.
+                harness.notice(Notice::ScrollMode(mode.unwrap()));
+                mode.unwrap() as u8
             };
-            let next_modes =
-                [(); 4].map(|()| press(&mut harness, DeviceAction::NextScrollMode).0 as u8);
-            assert_eq!(next_modes, [1, 2, 0, 1]);
-            let mode = ScrollMode::PrecisionTactile;
-            press(&mut harness, DeviceAction::SetScrollMode { mode });
+            assert_eq!([(); 3].map(|()| next(WheelChange::Next)), [1, 2, 0]);
+            let presses = [(); 5].map(|()| next(WheelChange::LikeButton));
+            assert_eq!(presses, [1, 2, 1, 0, 1], "as recorded");
+            assert_eq!(next(WheelChange::To(ScrollMode::PrecisionTactile)), 2);
             assert_eq!(fake.writes().last().unwrap().arguments[..2], [1, 2]);
-
-            let mut dpi = |action| press(&mut harness, action).1;
-            assert_eq!(dpi(DeviceAction::DpiStageDown), 400, "it is the lowest");
-            assert_eq!(dpi(DeviceAction::DpiStageUp), 800);
-            assert_eq!(dpi(DeviceAction::DpiStageUp), 1600);
-            assert_eq!(dpi(DeviceAction::DpiStageUp), 1600, "it is the highest");
-            assert_eq!(dpi(DeviceAction::DpiStageDown), 800);
-            assert_eq!(dpi(DeviceAction::NextDpiStage), 1600);
-            assert_eq!(dpi(DeviceAction::NextDpiStage), 400);
-            assert_eq!(fake.live(DPI)[..2], [0x01, 0x90]);
-            assert_eq!(fake.stored(DPI_STAGES), stored_stages);
 
             fake.fall_asleep();
             harness.notice(Notice::LinkDown);
-            let writes = fake.writes().len();
-            press(&mut harness, DeviceAction::NextScrollMode);
-            press(&mut harness, DeviceAction::NextDpiStage);
-            assert_eq!(fake.writes().len(), writes);
+            let change = LinkMessage::ChangeWheel(WheelChange::Next);
+            assert_eq!(harness.writes_after(fake, change), 0);
         });
     }
 

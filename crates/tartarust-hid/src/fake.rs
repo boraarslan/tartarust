@@ -344,6 +344,14 @@ impl FakeMouseLink {
         link
     }
 
+    /// The same mouse on its cable, with what it has stored until now.
+    pub fn moved_to_cable(&self) -> Self {
+        let link = Self::on_cable();
+        link.state().memory = self.state().memory.clone();
+        link.wake();
+        link
+    }
+
     /// A dock that no mouse is paired to.
     pub fn without_mouse() -> Self {
         let link = Self::new();

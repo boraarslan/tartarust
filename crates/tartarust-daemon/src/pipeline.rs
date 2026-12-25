@@ -172,11 +172,9 @@ pub fn spawn_engine(
                         let _ = reply_sender.send(outcome);
                     }
                     EngineMessage::SelectDpiStage(stage, reply_sender) => {
-                        let message = LinkMessage::SelectDpiStage(stage, reply_sender);
-                        let link = engine.online_link();
-                        if let Some(message) = outputs.send_to_link(link, message) {
-                            message.refuse(Refusal::MouseNotOnline);
-                        }
+                        let outcome = engine.select_dpi_stage(stage);
+                        outputs.publish(&engine);
+                        let _ = reply_sender.send(outcome);
                     }
                     EngineMessage::PairMouse(reply_sender) => {
                         let message = LinkMessage::Pair(reply_sender);
@@ -203,6 +201,7 @@ pub fn spawn_engine(
                             }
                             LinkEvent::Dock(_)
                             | LinkEvent::Mouse(_)
+                            | LinkEvent::DpiPicked(_)
                             | LinkEvent::ButtonsLost
                             | LinkEvent::ButtonsUnusable { .. }
                             | LinkEvent::ButtonsWork
@@ -339,10 +338,10 @@ impl EngineOutputs {
                         .services
                         .send(ServiceRequest::LaunchProgram(command_line));
                 }
-                Command::ChangeMouse(action) => {
-                    let message = LinkMessage::Change(action);
+                Command::ChangeWheel(change) => {
+                    let message = LinkMessage::ChangeWheel(change);
                     if self.send_to_link(engine.online_link(), message).is_some() {
-                        tracing::debug!(?action, "no mouse is awake for this key");
+                        tracing::debug!(?change, "no mouse is awake for this key");
                     }
                 }
             }

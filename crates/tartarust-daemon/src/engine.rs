@@ -24,6 +24,7 @@ use crate::key_delay::KeyDelayHistogram;
 use crate::key_machine::{Frame, KeyCommand, KeyMachine, KeyOutcome, Keymap};
 use crate::link::AnalogLink;
 use crate::live_light::WantedLight;
+use crate::mouse::WheelChange;
 use crate::mouse_link::{LinkEvent, MouseReport, NagaWishes, Wishes};
 use crate::selection::ProfileSelection;
 use crate::settings::SettingsStore;
@@ -33,14 +34,14 @@ use crate::state::UnsavedEdits;
 pub enum Command {
     DeviceCommand(DeviceCommand),
     LaunchProgram(Vec<String>),
-    ChangeMouse(DeviceAction),
+    ChangeWheel(WheelChange),
 }
 
 #[derive(Debug, Default, PartialEq)]
 pub struct Outcome {
     pub frames: Vec<Frame>,
     pub commands: Vec<Command>,
-    /// Another profile may be active.
+    /// Another profile or DPI stage may be active.
     pub has_new_state: bool,
 }
 
@@ -76,6 +77,13 @@ impl ActiveProfile {
     }
 }
 
+/// A stage that the user has picked for now. By its number, because two can have the same DPI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PickedStage {
+    index: usize,
+    dpi: u16,
+}
+
 /// What is wrong with a link to the mouse, as long as it is.
 enum LinkTrouble {
     Unusable(String),
@@ -98,6 +106,8 @@ pub struct Engine {
     battery: BatteryWatch,
     /// For the next save.
     waiting: Vec<WaitingSetting>,
+    /// Kept here and not by a link, so that it stays when the mouse goes from one to another.
+    picked_stage: Option<PickedStage>,
     /// See [`WantedLight::picks`].
     dock_light_picks: u32,
     naga_light_picks: u32,
@@ -120,6 +130,7 @@ impl Engine {
             last_mouse: None,
             battery: BatteryWatch::default(),
             waiting: Vec::new(),
+            picked_stage: None,
             dock_light_picks: 0,
             naga_light_picks: 0,
             problems: Vec::new(),
@@ -193,11 +204,21 @@ impl Engine {
                 if report.is_online {
                     self.follow_scroll_mode(&report.state);
                     self.last_mouse = Some(report.state.clone());
+                    self.follow_dpi_stages();
                 }
                 self.mice.insert(link, report);
             }
             LinkEvent::Mouse(None) => {
                 self.mice.remove(&link);
+            }
+            LinkEvent::DpiPicked(dpi) => {
+                let (_, stages) = self.dpi_stages();
+                let index = stages.iter().position(|stage| *stage == dpi);
+                if let Some(index) = index
+                    && self.picked_stage.is_none_or(|picked| picked.dpi != dpi)
+                {
+                    self.picked_stage = Some(PickedStage { index, dpi });
+                }
             }
             LinkEvent::Detached => {
                 self.link_troubles.remove(&link);
@@ -222,6 +243,62 @@ impl Engine {
             self.waiting
                 .retain(|waiting| waiting.setting.kind() != StoredKind::ScrollMode);
         }
+    }
+
+    /// The index of the one that the mouse starts with, and all of them.
+    fn dpi_stages(&self) -> (usize, &[u16]) {
+        let mouse = self.last_mouse.as_ref();
+        let mut stored = mouse.into_iter().flat_map(|mouse| &mouse.stored);
+        let stages = stored.find_map(|setting| match setting {
+            StoredSetting::DpiStages { active, stages } => {
+                Some((usize::from(*active).saturating_sub(1), &stages[..]))
+            }
+            _ => None,
+        });
+        stages.unwrap_or_default()
+    }
+
+    /// After a change of the stages, the picked one is the one that has its DPI.
+    fn follow_dpi_stages(&mut self) {
+        let (_, stages) = self.dpi_stages();
+        let Some(picked) = self.picked_stage else {
+            return;
+        };
+        if stages.is_empty() || stages.get(picked.index) == Some(&picked.dpi) {
+            return;
+        }
+        let index = stages.iter().position(|stage| *stage == picked.dpi);
+        self.picked_stage = index.map(|index| PickedStage { index, ..picked });
+    }
+
+    /// `stage` counts from 1.
+    pub fn select_dpi_stage(&mut self, stage: u8) -> Result<(), Refusal> {
+        if self.online_link().is_none() {
+            return Err(Refusal::MouseNotOnline);
+        }
+        let index = usize::from(stage).checked_sub(1);
+        let (_, stages) = self.dpi_stages();
+        let picked = index.and_then(|index| {
+            let dpi = *stages.get(index)?;
+            Some(PickedStage { index, dpi })
+        });
+        self.picked_stage = Some(picked.ok_or(Refusal::NoSuchDpiStage)?);
+        Ok(())
+    }
+
+    /// Its index, and that of the last one.
+    fn stage_in_use(&self) -> (usize, usize) {
+        let (start, stages) = self.dpi_stages();
+        let in_use = self.last_mouse.as_ref().and_then(|mouse| mouse.dpi);
+        // Without a picked one, the mouse may still use one that an earlier daemon has set.
+        let current = match self.picked_stage {
+            Some(picked) => picked.index,
+            None => {
+                let in_use = stages.iter().position(|stage| Some(*stage) == in_use);
+                in_use.unwrap_or(start)
+            }
+        };
+        (current, stages.len().saturating_sub(1))
     }
 
     pub fn online_link(&self) -> Option<MouseLink> {
@@ -289,6 +366,7 @@ impl Engine {
                         mouse.stored.retain(|known| known.kind() != setting.kind());
                         mouse.stored.push(setting);
                     }
+                    self.follow_dpi_stages();
                 }
                 Err(failure) => {
                     outcome = Err(Refusal::SettingsWait);
@@ -341,6 +419,7 @@ impl Engine {
                     picks: self.naga_light_picks,
                 },
                 buttons: SpecialButton::all().filter(is_bound).collect(),
+                dpi: self.picked_stage.map(|picked| picked.dpi),
             },
         }
     }
@@ -422,7 +501,31 @@ impl Engine {
                 KeyCommand::LaunchProgram(command_line) => {
                     commands.push(Command::LaunchProgram(command_line));
                 }
-                KeyCommand::ChangeMouse(action) => commands.push(Command::ChangeMouse(action)),
+                KeyCommand::ChangeMouse(action) => {
+                    let (current, last) = self.stage_in_use();
+                    let index = match action {
+                        DeviceAction::NextScrollMode => {
+                            commands.push(Command::ChangeWheel(WheelChange::Next));
+                            continue;
+                        }
+                        DeviceAction::SetScrollMode { mode } => {
+                            commands.push(Command::ChangeWheel(WheelChange::To(mode)));
+                            continue;
+                        }
+                        DeviceAction::DpiStageDown => current.saturating_sub(1),
+                        DeviceAction::NextDpiStage if current >= last => 0,
+                        DeviceAction::NextDpiStage | DeviceAction::DpiStageUp => {
+                            (current + 1).min(last)
+                        }
+                    };
+                    if let Err(refusal) = self.select_dpi_stage(index as u8 + 1) {
+                        tracing::debug!(?action, %refusal, "a key could not change the DPI");
+                    }
+                    has_new_state = true;
+                }
+                KeyCommand::ChangeScrollModeLikeButton => {
+                    commands.push(Command::ChangeWheel(WheelChange::LikeButton));
+                }
             }
         }
         Outcome {
@@ -1181,9 +1284,119 @@ mod tests {
         let bind = BindAction::Device(action);
         let mut engine = Engine::new(layered_config(vec![("KEY_A", bind)], vec![]));
         let down = engine.key(KeyCode::KEY_A, 1);
-        assert_eq!(down.commands, [Command::ChangeMouse(action)]);
+        assert_eq!(down.commands, [Command::ChangeWheel(WheelChange::Next)]);
         assert!(down.frames.is_empty(), "it types nothing");
         assert_eq!(engine.key(KeyCode::KEY_A, 0), Outcome::default());
+    }
+
+    fn online_with_stages(engine: &mut Engine, stages: &[u16]) {
+        let state = MouseState {
+            dpi: Some(stages[0]),
+            stored: vec![StoredSetting::DpiStages {
+                active: 1,
+                stages: stages.to_vec(),
+            }],
+            ..MouseState::default()
+        };
+        let report = MouseReport {
+            is_online: true,
+            state,
+        };
+        engine.on_mouse_link(MouseLink::Dock, LinkEvent::Mouse(Some(report)));
+    }
+
+    #[test]
+    fn a_key_picks_the_stage_beside_the_one_in_use() {
+        let binds = vec![
+            ("KEY_A", BindAction::Device(DeviceAction::DpiStageDown)),
+            ("KEY_S", BindAction::Device(DeviceAction::DpiStageUp)),
+            ("KEY_D", BindAction::Device(DeviceAction::NextDpiStage)),
+        ];
+        let mut engine = Engine::new(layered_config(binds, vec![]));
+        let press = |engine: &mut Engine, code| {
+            let outcome = engine.key(code, 1);
+            assert!(outcome.has_new_state && outcome.commands.is_empty());
+            engine.key(code, 0);
+            let picked = engine.picked_stage;
+            assert_eq!(engine.wishes().naga.dpi, picked.map(|picked| picked.dpi));
+            picked.map(|picked| (picked.index, picked.dpi))
+        };
+        let [down, up, next] = [KeyCode::KEY_A, KeyCode::KEY_S, KeyCode::KEY_D];
+        assert_eq!(press(&mut engine, up), None, "no mouse is there");
+        online_with_stages(&mut engine, &[400, 800, 1600]);
+        assert_eq!(press(&mut engine, down), Some((0, 400)), "the lowest");
+        assert_eq!(press(&mut engine, up), Some((1, 800)));
+        assert_eq!(press(&mut engine, up), Some((2, 1600)));
+        assert_eq!(press(&mut engine, up), Some((2, 1600)), "the highest");
+        assert_eq!(press(&mut engine, down), Some((1, 800)));
+        assert_eq!(press(&mut engine, next), Some((2, 1600)));
+        assert_eq!(press(&mut engine, next), Some((0, 400)));
+
+        let mut engine = Engine::new(engine.settings.live().clone());
+        online_with_stages(&mut engine, &[800, 1600, 1600]);
+        let round = [(); 4].map(|()| press(&mut engine, next).unwrap().0);
+        assert_eq!(round, [1, 2, 0, 1], "two stages may have the same DPI");
+    }
+
+    #[test]
+    fn the_picked_stage_follows_its_dpi() {
+        let mut engine = single_profile_engine();
+        assert_eq!(engine.select_dpi_stage(1), Err(Refusal::MouseNotOnline));
+        online_with_stages(&mut engine, &[800, 1600]);
+        for stage in [0, 3] {
+            assert_eq!(engine.select_dpi_stage(stage), Err(Refusal::NoSuchDpiStage));
+        }
+        engine.select_dpi_stage(2).unwrap();
+        let mut save = |stages: &[u16]| {
+            let setting = StoredSetting::DpiStages {
+                active: 1,
+                stages: stages.to_vec(),
+            };
+            engine.on_stored(vec![(setting, Ok(()))]).unwrap();
+            engine.picked_stage.map(|picked| (picked.index, picked.dpi))
+        };
+        assert_eq!(save(&[400, 800, 1600]), Some((2, 1600)));
+        assert_eq!(save(&[400, 800]), None);
+
+        // With a button of the mouse.
+        for dpi in [3200, 800] {
+            engine.on_mouse_link(MouseLink::Dock, LinkEvent::DpiPicked(dpi));
+        }
+        assert_eq!(engine.wishes().naga.dpi, Some(800));
+        engine.on_mouse_link(MouseLink::Dock, LinkEvent::Detached);
+        assert_eq!(engine.wishes().naga.dpi, Some(800), "for the next link");
+    }
+
+    /// A bind in the other layer makes the button send a key, so the driver has to do its work.
+    #[test]
+    fn three_buttons_keep_their_usual_work_beside_a_bind_for_hypershift() {
+        let mut engine = single_profile_engine();
+        let controls = ["scroll-mode", "dpi-up", "dpi-down", "tilt-left"];
+        for control in controls {
+            let bind = Edit::SetBind {
+                profile: "default".into(),
+                layer: Layer::Hypershift,
+                control: control.parse().unwrap(),
+                action: Some(key_action(&["KEY_B"])),
+            };
+            engine.edit(bind).unwrap();
+        }
+        online_with_stages(&mut engine, &[800, 1600]);
+        let mut press = |control: &str| {
+            let key = HoldKey {
+                link: LinkKind::Mouse(MouseLink::Dock),
+                control: control.parse().unwrap(),
+                stage: Stage::First,
+            };
+            let down = engine.on_control(ControlEvent { key, is_down: true }, Instant::now());
+            assert!(down.frames.is_empty(), "{control} types nothing");
+            (down.commands, engine.wishes().naga.dpi)
+        };
+        let like_button = Command::ChangeWheel(WheelChange::LikeButton);
+        assert_eq!(press("scroll-mode"), (vec![like_button], None));
+        assert_eq!(press("dpi-up"), (vec![], Some(1600)));
+        assert_eq!(press("dpi-down"), (vec![], Some(800)));
+        assert_eq!(press("tilt-left"), (vec![], Some(800)));
     }
 
     #[test]

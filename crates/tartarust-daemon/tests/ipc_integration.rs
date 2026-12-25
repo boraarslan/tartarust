@@ -15,7 +15,7 @@ use tartarust_daemon::ipc_server::EngineMessage;
 use tartarust_daemon::mouse_link::{LinkEvent, LinkParts, MouseLinkThread};
 use tartarust_daemon::state::ConfigFile;
 use tartarust_hid::fake::{
-    Condition, FakeKeypad, FakeMouseLink, POLLING_RATE, SCROLL_MODE, SLEEP_AFTER,
+    Condition, DPI, FakeKeypad, FakeMouseLink, POLLING_RATE, SCROLL_MODE, SLEEP_AFTER,
 };
 use tartarust_hid::{MouseControl, Transport};
 use tartarust_ipc::client::Client;
@@ -545,27 +545,78 @@ fn a_bound_button_works_from_the_moment_it_is_written() {
     }
 }
 
+/// Returns the link and the other end of its notices, as soon as the mouse is online there.
+fn plug_mouse(
+    daemon: &TestDaemon,
+    link: MouseLink,
+    fake: &FakeMouseLink,
+) -> (MouseLinkThread, UnixStream) {
+    let (notices, reader) = UnixStream::pair().unwrap();
+    let parts = LinkParts {
+        control: MouseControl::over(Transport::over(fake.clone())),
+        notices: reader,
+        find_keys: Box::new(|| anyhow::bail!("there is no keyboard")),
+        grab: input::grab,
+    };
+    let thread = MouseLinkThread::spawn(link, parts, daemon.engine_sender.clone());
+    wait_until("the mouse", || is_online(daemon, link));
+    (thread, notices)
+}
+
+fn is_online(daemon: &TestDaemon, link: MouseLink) -> bool {
+    state(&daemon.socket).naga.presence == NagaPresence::Online { link }
+}
+
+/// Ends the link as the supervisor does it.
+fn unplug_mouse(daemon: &TestDaemon, link: MouseLink, thread: MouseLinkThread) {
+    drop(thread);
+    let gone = EngineMessage::MouseLink(link, LinkEvent::Detached);
+    daemon.engine_sender.send(gone).unwrap();
+}
+
+#[test]
+fn a_picked_dpi_goes_along_to_another_link() {
+    let daemon = start("dpi-links");
+    let send = |request: &Request| ask(&daemon.socket, request).unwrap();
+    let live = |fake: &FakeMouseLink| {
+        let live = fake.live(DPI);
+        u16::from_be_bytes([live[0], live[1]])
+    };
+    let on_dock = FakeMouseLink::new();
+    let (_dock, mut notices) = plug_mouse(&daemon, MouseLink::Dock, &on_dock);
+    let stages = StoredSetting::DpiStages {
+        active: 1,
+        stages: vec![800, 1600],
+    };
+    send(&Request::SetStored(stages));
+    send(&Request::Save);
+    send(&Request::SelectDpiStage { stage: 2 });
+    wait_until("the picked stage", || live(&on_dock) == 1600);
+
+    on_dock.fall_asleep();
+    notices.write_all(&[5, 9, 2, 1]).unwrap();
+    let on_cable = on_dock.moved_to_cable();
+    let (cable, _notices) = plug_mouse(&daemon, MouseLink::Cable, &on_cable);
+    wait_until("the same on the cable", || live(&on_cable) == 1600);
+    send(&Request::SelectDpiStage { stage: 1 });
+    wait_until("the other stage", || live(&on_cable) == 800);
+
+    unplug_mouse(&daemon, MouseLink::Cable, cable);
+    on_dock.wake();
+    notices.write_all(&[5, 9, 3, 1]).unwrap();
+    wait_until("the dock again", || is_online(&daemon, MouseLink::Dock));
+    wait_until("the last pick", || live(&on_dock) == 800);
+    assert!(state(&daemon.socket).unsaved.is_empty());
+}
+
 #[test]
 fn a_save_over_the_cable_leaves_a_fast_polling_rate_for_the_dock() {
     let daemon = start("two-links");
     let socket = &daemon.socket;
-    let is_online = |link| state(socket).naga.presence == NagaPresence::Online { link };
-    let plug = |link, fake: &FakeMouseLink| {
-        let (notices, reader) = UnixStream::pair().unwrap();
-        let parts = LinkParts {
-            control: MouseControl::over(Transport::over(fake.clone())),
-            notices: reader,
-            find_keys: Box::new(|| anyhow::bail!("there is no keyboard")),
-            grab: input::grab,
-        };
-        let thread = MouseLinkThread::spawn(link, parts, daemon.engine_sender.clone());
-        wait_until("the mouse", || is_online(link));
-        (thread, notices)
-    };
     let send = |request: &Request| ask(socket, request).map(drop);
 
     let on_dock = FakeMouseLink::new();
-    let (_dock, mut notices) = plug(MouseLink::Dock, &on_dock);
+    let (_dock, mut notices) = plug_mouse(&daemon, MouseLink::Dock, &on_dock);
     let rate = StoredSetting::PollingRate { hertz: 4000 };
     let sleep = StoredSetting::SleepAfter { seconds: 600 };
     send(&Request::SetStored(rate.clone())).unwrap();
@@ -574,20 +625,17 @@ fn a_save_over_the_cable_leaves_a_fast_polling_rate_for_the_dock() {
     on_dock.fall_asleep();
     notices.write_all(&[5, 9, 2, 1]).unwrap();
     let on_cable = FakeMouseLink::on_cable();
-    let cable = plug(MouseLink::Cable, &on_cable);
+    let (cable, _notices) = plug_mouse(&daemon, MouseLink::Cable, &on_cable);
     send(&Request::Save).unwrap();
     assert_eq!(on_cable.changed_stored(), [SLEEP_AFTER]);
     let waiting = state(socket).naga.waiting;
     assert_eq!(waiting.len(), 1);
     assert_eq!((&waiting[0].setting, waiting[0].failure), (&rate, None));
 
-    drop(cable);
-    // The thread does not say that it has ended, the supervisor does.
-    let gone = EngineMessage::MouseLink(MouseLink::Cable, LinkEvent::Detached);
-    daemon.engine_sender.send(gone).unwrap();
+    unplug_mouse(&daemon, MouseLink::Cable, cable);
     on_dock.wake();
     notices.write_all(&[5, 9, 3, 1]).unwrap();
-    wait_until("the dock again", || is_online(MouseLink::Dock));
+    wait_until("the dock again", || is_online(&daemon, MouseLink::Dock));
     assert!(on_dock.has_stored_settings(), "that is no save");
     send(&Request::Save).unwrap();
     assert_eq!(on_dock.changed_stored(), [POLLING_RATE]);

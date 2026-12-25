@@ -45,6 +45,15 @@ impl ScrollMode {
     pub fn next(self) -> Self {
         Self::ALL[(self as usize + 1) % Self::ALL.len()]
     }
+
+    /// The one that the button of the mouse sets, which goes up to the last one and back down.
+    pub fn after_button(self, previous: ScrollMode) -> Self {
+        match (self, previous) {
+            (ScrollMode::FreeSpin, ScrollMode::PrecisionTactile) => ScrollMode::Tactile,
+            (ScrollMode::FreeSpin, _) => ScrollMode::PrecisionTactile,
+            _ => ScrollMode::FreeSpin,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -209,9 +218,12 @@ impl StoredSetting {
         };
         match self {
             StoredSetting::DpiStages { active, stages } => {
-                let mut reports = vec![write_stages(address, Store::Stored, *active, stages)];
-                reports.extend(select_dpi_stage(address, *active, stages));
-                reports
+                let start = stages[usize::from(*active) - 1];
+                vec![
+                    write_stages(address, Store::Stored, *active, stages),
+                    write_stages(address, Store::Live, *active, stages),
+                    set_dpi(address, start),
+                ]
             }
             StoredSetting::PollingRate { hertz } => {
                 in_both(0x02, &[(HIGHEST_POLLING_RATE / hertz) as u8])
@@ -244,15 +256,11 @@ fn write_stages(address: Address, store: Store, active: u8, stages: &[u16]) -> R
     command(address, 0x04, 0x06, 0x26, &arguments)
 }
 
-/// Makes one of the stages the one that the mouse uses, until it sleeps. What it has stored stays.
-/// `active` counts from 1.
-pub fn select_dpi_stage(address: Address, active: u8, stages: &[u16]) -> [RazerReport; 2] {
-    let [high, low] = stages[usize::from(active) - 1].to_be_bytes();
-    let dpi = [Store::Live as u8, high, low, high, low, 0, 0];
-    [
-        write_stages(address, Store::Live, active, stages),
-        command(address, 0x04, 0x05, 0x07, &dpi),
-    ]
+/// Until the mouse sleeps. What it has stored stays.
+pub fn set_dpi(address: Address, dpi: u16) -> RazerReport {
+    let [high, low] = dpi.to_be_bytes();
+    let arguments = [Store::Live as u8, high, low, high, low, 0, 0];
+    command(address, 0x04, 0x05, 0x07, &arguments)
 }
 
 pub fn get_dpi(address: Address) -> RazerReport {
@@ -355,14 +363,21 @@ mod tests {
     }
 
     #[test]
-    fn a_selected_stage_is_not_stored() {
-        let reports = select_dpi_stage(MOUSE, 2, &[400, 800]);
-        assert!(
-            reports
-                .iter()
-                .all(|report| report.arguments[0] == Store::Live as u8)
-        );
-        assert_eq!(parse_dpi(&reports[1]), 800);
+    fn a_dpi_is_not_stored() {
+        let report = set_dpi(MOUSE, 1600);
+        assert_eq!(report.arguments[..5], [0, 0x06, 0x40, 0x06, 0x40]);
+        assert_eq!(parse_dpi(&report), 1600);
+    }
+
+    /// As in the recording of four presses, and once more.
+    #[test]
+    fn the_scroll_mode_button_goes_up_and_down() {
+        let (mut mode, mut previous) = (ScrollMode::Tactile, ScrollMode::Tactile);
+        let presses = [(); 5].map(|()| {
+            (mode, previous) = (mode.after_button(previous), mode);
+            mode as u8
+        });
+        assert_eq!(presses, [1, 2, 1, 0, 1]);
     }
 
     #[test]

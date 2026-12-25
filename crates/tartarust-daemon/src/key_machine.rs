@@ -8,7 +8,7 @@ use evdev::{InputEvent, KeyCode, KeyEvent};
 use tartarust_ipc::config::{Config, SecondStep};
 use tartarust_ipc::model::{BindAction, DeviceAction, Macro, NagaProfile, Profile, ThumbAxisMode};
 use tartarust_ipc::names::{MacroName, ProfileName};
-use tartarust_protocol::control::{ControlId, RemappedDevice, ThumbDirection};
+use tartarust_protocol::control::{ControlId, NagaControl, RemappedDevice, ThumbDirection};
 
 use crate::controls::{ControlEvent, HoldKey, LinkKind, Stage, own_key};
 use crate::macros::{MacroEvent, Playback, Progress};
@@ -23,6 +23,24 @@ pub enum KeyCommand {
     SwitchProfile(RemappedDevice, ProfileName),
     LaunchProgram(Vec<String>),
     ChangeMouse(DeviceAction),
+    /// What the scroll mode button does by itself.
+    ChangeScrollModeLikeButton,
+}
+
+/// What a special button does without a bind. As soon as one of its layers has one, it only sends a key
+/// to the driver, which then has to do this for the other layer. The mouse has no commands for what the
+/// other buttons do.
+fn usual_work(control: ControlId) -> Option<KeyCommand> {
+    match control {
+        ControlId::Naga(NagaControl::DpiUp) => {
+            Some(KeyCommand::ChangeMouse(DeviceAction::DpiStageUp))
+        }
+        ControlId::Naga(NagaControl::DpiDown) => {
+            Some(KeyCommand::ChangeMouse(DeviceAction::DpiStageDown))
+        }
+        ControlId::Naga(NagaControl::ScrollMode) => Some(KeyCommand::ChangeScrollModeLikeButton),
+        _ => None,
+    }
 }
 
 #[derive(Debug, Default)]
@@ -281,7 +299,10 @@ impl KeyMachine {
                 outcome.commands.push(KeyCommand::ChangeMouse(*action));
             }
             Some(BindAction::Disable) => {}
-            Some(BindAction::Passthrough) | None => hold.outputs.extend(own_key(key.control)),
+            Some(BindAction::Passthrough) | None => {
+                hold.outputs.extend(own_key(key.control));
+                outcome.commands.extend(usual_work(key.control));
+            }
         }
         self.hold(key, hold, outcome);
     }
