@@ -46,11 +46,15 @@ enum Urgency {
     Critical = 2,
 }
 
-pub async fn notify(percent: u8) -> zbus::Result<()> {
-    let (urgency, icon) = match percent <= LEVELS[2] {
+fn look(percent: u8) -> (Urgency, &'static str) {
+    match percent <= LEVELS[2] {
         true => (Urgency::Critical, "battery-empty"),
         false => (Urgency::Normal, "battery-caution"),
-    };
+    }
+}
+
+pub async fn notify(percent: u8) -> zbus::Result<()> {
+    let (urgency, icon) = look(percent);
     let replaced: u32 = 0;
     let summary = format!("Naga V3 Pro battery at {percent}%");
     let actions: [&str; 0] = [];
@@ -94,6 +98,13 @@ mod tests {
         let mut watch = BatteryWatch::default();
         let falling = [30, 26, 25, 26, 25, 24, 11, 10, 11, 9, 6, 5, 4, 1];
         assert_eq!(told(&mut watch, &falling), [25, 10, 5]);
+    }
+
+    #[test]
+    fn only_the_last_level_stays_on_the_screen() {
+        let urgencies = LEVELS.map(|percent| look(percent).0);
+        let normal = Urgency::Normal;
+        assert_eq!(urgencies, [normal, normal, Urgency::Critical]);
     }
 
     #[test]

@@ -774,6 +774,17 @@ mod tests {
         }
     }
 
+    /// The mouse does not behave the same on each of them.
+    fn on_every_link(test: fn(MouseLink, &FakeMouseLink, Harness)) {
+        for link in [MouseLink::Cable, MouseLink::Dongle, MouseLink::Dock] {
+            let fake = match link {
+                MouseLink::Cable => FakeMouseLink::on_cable(),
+                MouseLink::Dongle | MouseLink::Dock => FakeMouseLink::new(),
+            };
+            test(link, &fake, Harness::of(link, &fake));
+        }
+    }
+
     fn green(brightness: Option<u8>) -> LiveLight {
         LiveLight {
             effect: Some(Effect::Static {
@@ -807,9 +818,7 @@ mod tests {
 
     #[test]
     fn devices_without_settings_are_left_alone() {
-        for link in [MouseLink::Cable, MouseLink::Dongle, MouseLink::Dock] {
-            let fake = FakeMouseLink::new();
-            let mut harness = Harness::of(link, &fake);
+        on_every_link(|link, fake, mut harness| {
             let messages = [
                 nothing(),
                 LinkMessage::KeysGrabbed,
@@ -820,9 +829,9 @@ mod tests {
                 nothing(),
             ];
             for message in messages {
-                assert_eq!(harness.writes_after(&fake, message), 0, "{link:?}");
+                assert_eq!(harness.writes_after(fake, message), 0, "{link:?}");
             }
-        }
+        });
     }
 
     #[test]
@@ -942,32 +951,32 @@ mod tests {
 
     #[test]
     fn a_sleeping_mouse_gets_its_settings_when_it_wakes() {
-        let fake = FakeMouseLink::new();
-        fake.fall_asleep();
-        let mut harness = Harness::new(&fake);
-        harness.send(LinkMessage::KeysGrabbed);
-        harness.send(mouse_wishes(green(Some(9)), &[NagaControl::DpiUp]));
-        assert_eq!(harness.reported_online(), [false]);
-        assert_eq!(fake.mouse_light(), (SPECTRUM, 0));
+        on_every_link(|_, fake, mut harness| {
+            fake.fall_asleep();
+            harness.send(LinkMessage::KeysGrabbed);
+            harness.send(mouse_wishes(green(Some(9)), &[NagaControl::DpiUp]));
+            assert_eq!(harness.reported_online(), [false]);
+            assert_eq!(fake.mouse_light(), (SPECTRUM, 0));
 
-        // It tells that it is there before it answers.
-        harness.notice(Notice::LinkUp);
-        assert!(harness.owner.mouse.as_ref().unwrap().deadline().is_some());
-        fake.wake();
-        harness
-            .owner
-            .run_due(Instant::now() + Duration::from_secs(1));
-        harness.send(LinkMessage::KeysGrabbed);
-        assert_eq!(harness.reported_online(), [true]);
-        assert_eq!(fake.mouse_light(), (STATIC, 9));
-        assert_eq!(fake.changed_buttons(), [DPI_UP]);
+            // It tells that it is there before it answers.
+            harness.notice(Notice::LinkUp);
+            assert!(harness.owner.mouse.as_ref().unwrap().deadline().is_some());
+            fake.wake();
+            harness
+                .owner
+                .run_due(Instant::now() + Duration::from_secs(1));
+            harness.send(LinkMessage::KeysGrabbed);
+            assert_eq!(harness.reported_online(), [true]);
+            assert_eq!(fake.mouse_light(), (STATIC, 9));
+            assert_eq!(fake.changed_buttons(), [DPI_UP]);
 
-        fake.fall_asleep();
-        fake.wake();
-        harness.notice(Notice::LinkUp);
-        assert_eq!(fake.mouse_light(), (STATIC, 9), "it had lost it");
-        assert_eq!(fake.changed_buttons(), [DPI_UP]);
-        assert!(fake.has_stored_settings());
+            fake.fall_asleep();
+            fake.wake();
+            harness.notice(Notice::LinkUp);
+            assert_eq!(fake.mouse_light(), (STATIC, 9), "it had lost it");
+            assert_eq!(fake.changed_buttons(), [DPI_UP]);
+            assert!(fake.has_stored_settings());
+        });
     }
 
     #[test]
@@ -1003,30 +1012,30 @@ mod tests {
 
     #[test]
     fn a_button_sends_a_key_only_while_it_is_bound_and_grabbed() {
-        let fake = FakeMouseLink::new();
-        let mut harness = Harness::new(&fake);
-        let both = [NagaControl::DpiUp, NagaControl::TiltLeft];
-        harness.send(mouse_wishes(LiveLight::default(), &both));
-        assert!(
-            fake.changed_buttons().is_empty(),
-            "its key would reach the focused window"
-        );
-        harness.send(LinkMessage::KeysGrabbed);
-        assert_eq!(fake.changed_buttons(), [DPI_UP, TILT_LEFT]);
+        on_every_link(|_, fake, mut harness| {
+            let both = [NagaControl::DpiUp, NagaControl::TiltLeft];
+            harness.send(mouse_wishes(LiveLight::default(), &both));
+            assert!(
+                fake.changed_buttons().is_empty(),
+                "its key would reach the focused window"
+            );
+            harness.send(LinkMessage::KeysGrabbed);
+            assert_eq!(fake.changed_buttons(), [DPI_UP, TILT_LEFT]);
 
-        harness.send(mouse_wishes(LiveLight::default(), &both[..1]));
-        assert_eq!(fake.changed_buttons(), [DPI_UP]);
-        let released: Vec<InputMessage> = harness.input.messages.try_iter().collect();
-        assert!(
-            released
-                .iter()
-                .any(|message| matches!(message, InputMessage::Release(KeyCode::KEY_F19))),
-            "it may have been held"
-        );
+            harness.send(mouse_wishes(LiveLight::default(), &both[..1]));
+            assert_eq!(fake.changed_buttons(), [DPI_UP]);
+            let released: Vec<InputMessage> = harness.input.messages.try_iter().collect();
+            assert!(
+                released
+                    .iter()
+                    .any(|message| matches!(message, InputMessage::Release(KeyCode::KEY_F19))),
+                "it may have been held"
+            );
 
-        assert!(harness.owner.handle(LinkMessage::Stop).is_break());
-        assert!(fake.changed_buttons().is_empty());
-        assert!(fake.has_stored_settings());
+            assert!(harness.owner.handle(LinkMessage::Stop).is_break());
+            assert!(fake.changed_buttons().is_empty());
+            assert!(fake.has_stored_settings());
+        });
     }
 
     #[test]
@@ -1071,58 +1080,63 @@ mod tests {
 
     #[test]
     fn a_save_writes_into_the_mouse_and_reads_back() {
-        let fake = FakeMouseLink::new();
-        let mut harness = Harness::new(&fake);
-        harness.send(nothing());
-        let mouse = |harness: &Harness| harness.owner.mouse.as_ref().unwrap().state.clone();
-        let one_stage = StoredSetting::DpiStages {
-            active: 1,
-            stages: vec![800],
-        };
-        assert!(mouse(&harness).stored.contains(&one_stage));
-        assert_eq!(mouse(&harness).stored.len(), 7);
-        assert_eq!(mouse(&harness).dpi, Some(800));
-        assert!(fake.has_stored_settings(), "reading changes nothing");
+        on_every_link(|link, fake, mut harness| {
+            harness.send(nothing());
+            let known_settings = match link {
+                // Without the polling rate.
+                MouseLink::Cable => 6,
+                MouseLink::Dongle | MouseLink::Dock => 7,
+            };
+            let mouse = |harness: &Harness| harness.owner.mouse.as_ref().unwrap().state.clone();
+            let one_stage = StoredSetting::DpiStages {
+                active: 1,
+                stages: vec![800],
+            };
+            assert!(mouse(&harness).stored.contains(&one_stage));
+            assert_eq!(mouse(&harness).stored.len(), known_settings);
+            assert_eq!(mouse(&harness).dpi, Some(800));
+            assert!(fake.has_stored_settings(), "reading changes nothing");
 
-        let two_stages = StoredSetting::DpiStages {
-            active: 2,
-            stages: vec![800, 1600],
-        };
-        let sleep = StoredSetting::SleepAfter { seconds: 600 };
-        let reel = StoredSetting::SmartReel { enabled: true };
-        fake.refuse_command(SMART_REEL);
-        let settings = [two_stages.clone(), reel.clone(), sleep.clone()];
-        assert_eq!(
-            store(&mut harness, &settings),
-            [
-                (two_stages.clone(), Ok(())),
-                (reel, Err(StoreFailure::Refused)),
-                (sleep, Ok(()))
-            ]
-        );
-        assert_eq!(fake.stored(SLEEP_AFTER), [0x02, 0x58]);
-        assert_eq!(fake.stored(DPI_STAGES)[..2], [2, 2]);
-        assert_eq!(fake.live(DPI)[..2], [0x06, 0x40], "it counts at once");
-        assert_eq!(mouse(&harness).dpi, Some(1600));
-        assert!(mouse(&harness).stored.contains(&two_stages));
-        assert_eq!(mouse(&harness).stored.len(), 7);
+            let two_stages = StoredSetting::DpiStages {
+                active: 2,
+                stages: vec![800, 1600],
+            };
+            let sleep = StoredSetting::SleepAfter { seconds: 600 };
+            let reel = StoredSetting::SmartReel { enabled: true };
+            fake.refuse_command(SMART_REEL);
+            let settings = [two_stages.clone(), reel.clone(), sleep.clone()];
+            assert_eq!(
+                store(&mut harness, &settings),
+                [
+                    (two_stages.clone(), Ok(())),
+                    (reel, Err(StoreFailure::Refused)),
+                    (sleep, Ok(()))
+                ]
+            );
+            assert_eq!(fake.stored(SLEEP_AFTER), [0x02, 0x58]);
+            assert_eq!(fake.stored(DPI_STAGES)[..2], [2, 2]);
+            assert_eq!(fake.live(DPI)[..2], [0x06, 0x40], "it counts at once");
+            assert_eq!(mouse(&harness).dpi, Some(1600));
+            assert!(mouse(&harness).stored.contains(&two_stages));
+            assert_eq!(mouse(&harness).stored.len(), known_settings);
 
-        let battery = StoredSetting::LowBattery { percent: 20 };
-        fake.ignore_command(LOW_BATTERY);
-        assert_eq!(
-            store(&mut harness, std::slice::from_ref(&battery)),
-            [(battery, Err(StoreFailure::Refused))],
-            "the mouse has said that it is done"
-        );
+            let battery = StoredSetting::LowBattery { percent: 20 };
+            fake.ignore_command(LOW_BATTERY);
+            assert_eq!(
+                store(&mut harness, std::slice::from_ref(&battery)),
+                [(battery, Err(StoreFailure::Refused))],
+                "the mouse has said that it is done"
+            );
 
-        fake.fall_asleep();
-        harness.notice(Notice::LinkDown);
-        let writes = fake.writes().len();
-        assert_eq!(
-            store(&mut harness, std::slice::from_ref(&one_stage)),
-            [(one_stage, Err(StoreFailure::NotOnline))]
-        );
-        assert_eq!(fake.writes().len(), writes);
+            fake.fall_asleep();
+            harness.notice(Notice::LinkDown);
+            let writes = fake.writes().len();
+            assert_eq!(
+                store(&mut harness, std::slice::from_ref(&one_stage)),
+                [(one_stage, Err(StoreFailure::NotOnline))]
+            );
+            assert_eq!(fake.writes().len(), writes);
+        });
     }
 
     #[test]
@@ -1203,51 +1217,81 @@ mod tests {
     }
 
     #[test]
-    fn a_key_changes_the_wheel_and_the_dpi() {
-        let fake = FakeMouseLink::new();
-        let mut harness = Harness::new(&fake);
-        harness.send(nothing());
-        let stages = StoredSetting::DpiStages {
-            active: 1,
-            stages: vec![400, 800, 1600],
-        };
-        store(&mut harness, &[stages]);
-        let stored_stages = fake.stored(DPI_STAGES);
-
-        let press = |harness: &mut Harness, action| {
+    fn a_key_stores_nothing_but_the_scroll_mode() {
+        let actions = [
+            DeviceAction::NextScrollMode,
+            DeviceAction::SetScrollMode {
+                mode: ScrollMode::PrecisionTactile,
+            },
+            DeviceAction::NextDpiStage,
+            DeviceAction::DpiStageUp,
+            DeviceAction::DpiStageDown,
+        ];
+        for action in actions {
+            // A new action also has to go into the list above.
+            let stored: &[(u8, u8)] = match action {
+                DeviceAction::NextScrollMode | DeviceAction::SetScrollMode { .. } => &[SCROLL_MODE],
+                DeviceAction::NextDpiStage
+                | DeviceAction::DpiStageUp
+                | DeviceAction::DpiStageDown => &[],
+            };
+            let fake = FakeMouseLink::new();
+            let mut harness = Harness::new(&fake);
+            harness.send(nothing());
             harness.send(LinkMessage::Change(action));
-            let state = &harness.owner.mouse.as_ref().unwrap().state;
-            let mut stored = state.stored.iter();
-            let mode = stored.find_map(|setting| match setting {
-                StoredSetting::ScrollMode { mode } => Some(*mode),
-                _ => None,
-            });
-            (mode.unwrap(), state.dpi.unwrap())
-        };
-        let next_modes =
-            [(); 4].map(|()| press(&mut harness, DeviceAction::NextScrollMode).0 as u8);
-        assert_eq!(next_modes, [1, 2, 0, 1]);
-        let mode = ScrollMode::PrecisionTactile;
-        press(&mut harness, DeviceAction::SetScrollMode { mode });
-        assert_eq!(fake.writes().last().unwrap().arguments[..2], [1, 2]);
+            assert!(!fake.writes().is_empty(), "{action:?} does something");
+            // The mouse needs a read before the mode counts.
+            harness.notice(Notice::LinkUp);
+            assert_eq!(fake.changed_stored(), stored, "{action:?}");
+        }
+    }
 
-        let mut dpi = |action| press(&mut harness, action).1;
-        assert_eq!(dpi(DeviceAction::DpiStageDown), 400, "it is the lowest");
-        assert_eq!(dpi(DeviceAction::DpiStageUp), 800);
-        assert_eq!(dpi(DeviceAction::DpiStageUp), 1600);
-        assert_eq!(dpi(DeviceAction::DpiStageUp), 1600, "it is the highest");
-        assert_eq!(dpi(DeviceAction::DpiStageDown), 800);
-        assert_eq!(dpi(DeviceAction::NextDpiStage), 1600);
-        assert_eq!(dpi(DeviceAction::NextDpiStage), 400);
-        assert_eq!(fake.live(DPI)[..2], [0x01, 0x90]);
-        assert_eq!(fake.stored(DPI_STAGES), stored_stages);
+    #[test]
+    fn a_key_changes_the_wheel_and_the_dpi() {
+        on_every_link(|_, fake, mut harness| {
+            harness.send(nothing());
+            let stages = StoredSetting::DpiStages {
+                active: 1,
+                stages: vec![400, 800, 1600],
+            };
+            store(&mut harness, &[stages]);
+            let stored_stages = fake.stored(DPI_STAGES);
 
-        fake.fall_asleep();
-        harness.notice(Notice::LinkDown);
-        let writes = fake.writes().len();
-        press(&mut harness, DeviceAction::NextScrollMode);
-        press(&mut harness, DeviceAction::NextDpiStage);
-        assert_eq!(fake.writes().len(), writes);
+            let press = |harness: &mut Harness, action| {
+                harness.send(LinkMessage::Change(action));
+                let state = &harness.owner.mouse.as_ref().unwrap().state;
+                let mut stored = state.stored.iter();
+                let mode = stored.find_map(|setting| match setting {
+                    StoredSetting::ScrollMode { mode } => Some(*mode),
+                    _ => None,
+                });
+                (mode.unwrap(), state.dpi.unwrap())
+            };
+            let next_modes =
+                [(); 4].map(|()| press(&mut harness, DeviceAction::NextScrollMode).0 as u8);
+            assert_eq!(next_modes, [1, 2, 0, 1]);
+            let mode = ScrollMode::PrecisionTactile;
+            press(&mut harness, DeviceAction::SetScrollMode { mode });
+            assert_eq!(fake.writes().last().unwrap().arguments[..2], [1, 2]);
+
+            let mut dpi = |action| press(&mut harness, action).1;
+            assert_eq!(dpi(DeviceAction::DpiStageDown), 400, "it is the lowest");
+            assert_eq!(dpi(DeviceAction::DpiStageUp), 800);
+            assert_eq!(dpi(DeviceAction::DpiStageUp), 1600);
+            assert_eq!(dpi(DeviceAction::DpiStageUp), 1600, "it is the highest");
+            assert_eq!(dpi(DeviceAction::DpiStageDown), 800);
+            assert_eq!(dpi(DeviceAction::NextDpiStage), 1600);
+            assert_eq!(dpi(DeviceAction::NextDpiStage), 400);
+            assert_eq!(fake.live(DPI)[..2], [0x01, 0x90]);
+            assert_eq!(fake.stored(DPI_STAGES), stored_stages);
+
+            fake.fall_asleep();
+            harness.notice(Notice::LinkDown);
+            let writes = fake.writes().len();
+            press(&mut harness, DeviceAction::NextScrollMode);
+            press(&mut harness, DeviceAction::NextDpiStage);
+            assert_eq!(fake.writes().len(), writes);
+        });
     }
 
     #[test]

@@ -13,16 +13,16 @@ use tartarust_daemon::input;
 use tartarust_daemon::ipc_server::EngineMessage;
 use tartarust_daemon::mouse_link::{LinkParts, MouseLinkThread};
 use tartarust_daemon::state::ConfigFile;
-use tartarust_hid::fake::{Condition, FakeKeypad, FakeMouseLink, SLEEP_AFTER};
+use tartarust_hid::fake::{Condition, FakeKeypad, FakeMouseLink, SCROLL_MODE, SLEEP_AFTER};
 use tartarust_hid::{MouseControl, Transport};
 use tartarust_ipc::client::Client;
 use tartarust_ipc::config::Config;
 use tartarust_ipc::{
-    BindAction, ControlId, Edit, Effect, GreetingReply, Layer, LiveLightTarget, MAX_LINE_BYTES,
-    MouseLink, NagaPresence, PROTOCOL_VERSION, Pairing, Problem, ProfileChange, Refusal,
-    RemappedDevice, Request, ServerMessage, Settings, StoreFailure, StoredSetting,
+    BindAction, ControlId, DeviceAction, Edit, Effect, GreetingReply, Layer, LiveLightTarget,
+    MAX_LINE_BYTES, MouseLink, NagaPresence, PROTOCOL_VERSION, Pairing, Problem, ProfileChange,
+    Refusal, RemappedDevice, Request, ServerMessage, Settings, StoreFailure, StoredSetting,
 };
-use tartarust_protocol::{device, lighting};
+use tartarust_protocol::{RazerReport, device, lighting};
 
 use support::{TestDaemon, ask, has_keypad, state, wait_until};
 
@@ -382,6 +382,46 @@ fn a_client_sets_the_light_of_the_dock_and_takes_it_back() {
         Err(Refusal::NoSuchMouse { mouse })
     );
     drop((notices, link));
+}
+
+#[test]
+fn a_key_of_the_keypad_changes_the_wheel_of_the_mouse() {
+    let daemon = start("wheel-key");
+    let fake = FakeMouseLink::new();
+    let (_notices, reader) = UnixStream::pair().unwrap();
+    let parts = LinkParts {
+        control: MouseControl::over(Transport::over(fake.clone())),
+        notices: reader,
+        keys: None,
+        grab: input::grab,
+    };
+    let _link = MouseLinkThread::spawn(MouseLink::Dock, parts, daemon.engine_sender.clone());
+    wait_until("the mouse", || {
+        matches!(
+            state(&daemon.socket).naga.presence,
+            NagaPresence::Online { .. }
+        )
+    });
+
+    let bind = Edit::SetBind {
+        profile: "default".into(),
+        layer: Layer::Base,
+        control: ControlId::ThumbButton,
+        action: Some(BindAction::Device(DeviceAction::NextScrollMode)),
+    };
+    ask(&daemon.socket, &Request::Edit(bind)).unwrap();
+    let is_scroll_mode =
+        |write: &RazerReport| (write.command_class, write.command_id) == SCROLL_MODE;
+    for is_down in [true, false] {
+        daemon.send_key(evdev::KeyCode::KEY_LEFTALT, is_down, Instant::now());
+    }
+    wait_until("the new mode", || {
+        fake.writes()
+            .iter()
+            .filter(|write| is_scroll_mode(write))
+            .count()
+            == 1
+    });
 }
 
 /// Save writes the config file even then.

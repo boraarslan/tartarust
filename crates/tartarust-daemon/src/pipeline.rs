@@ -345,21 +345,56 @@ impl EngineOutputs {
 mod tests {
     use super::*;
     use crate::controls::{ControlEvent, HoldKey};
+    use crate::mouse_link::MouseReport;
+    use tartarust_ipc::MouseState;
     use tartarust_ipc::config::Config;
     use tartarust_protocol::control::ControlId;
+
+    fn outputs(engine: &Engine, services: UnboundedSender<ServiceRequest>) -> EngineOutputs {
+        EngineOutputs {
+            write_frame: Some(Box::new(|_| panic!("a panic for the test"))),
+            device: None,
+            mouse_links: HashMap::new(),
+            wishes: Wishes::default(),
+            services,
+            state: watch::channel(Arc::new(engine.state())).0,
+        }
+    }
+
+    #[test]
+    fn a_low_battery_of_the_mouse_reaches_the_services() {
+        let (engine_sender, engine_receiver) = std::sync::mpsc::channel();
+        let (services, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let engine = Engine::new(Config::default_single());
+        let outputs = EngineOutputs {
+            write_frame: None,
+            ..outputs(&engine, services)
+        };
+        let _ended = spawn_engine(engine, engine_receiver, outputs);
+        for percent in [30, 26, 24, 23] {
+            let report = MouseReport {
+                is_online: true,
+                state: MouseState {
+                    battery_percent: Some(percent),
+                    ..MouseState::default()
+                },
+            };
+            let event = LinkEvent::Mouse(Some(report));
+            let message = EngineMessage::MouseLink(MouseLink::Dock, event);
+            engine_sender.send(message).unwrap();
+        }
+        let request = requests.blocking_recv();
+        let Some(ServiceRequest::TellLowBattery(percent)) = request else {
+            panic!("another request came first");
+        };
+        assert_eq!(percent, 24);
+    }
 
     #[test]
     fn a_panic_of_the_engine_is_noticed() {
         let (engine_sender, engine_receiver) = std::sync::mpsc::channel();
         let engine = Engine::new(Config::default_single());
-        let outputs = EngineOutputs {
-            write_frame: Some(Box::new(|_| panic!("a panic for the test"))),
-            device: None,
-            mouse_links: HashMap::new(),
-            wishes: Wishes::default(),
-            services: tokio::sync::mpsc::unbounded_channel().0,
-            state: watch::channel(Arc::new(engine.state())).0,
-        };
+        let outputs = outputs(&engine, tokio::sync::mpsc::unbounded_channel().0);
         let mut ended = spawn_engine(engine, engine_receiver, outputs);
         assert!(matches!(
             ended.try_recv(),

@@ -217,6 +217,7 @@ pub struct FakeMouseLink(Arc<Mutex<FakeMouseState>>);
 
 struct FakeMouseState {
     is_gone: bool,
+    is_on_cable: bool,
     is_refusing: bool,
     is_mouse_asleep: bool,
     is_charging: bool,
@@ -260,6 +261,7 @@ const READ_BIT: u8 = 0x80;
 pub const DPI: (u8, u8) = (0x04, 0x05);
 pub const DPI_STAGES: (u8, u8) = (0x04, 0x06);
 pub const POLLING_RATE: (u8, u8) = (0x00, 0x40);
+const READ_POLLING_RATE: (u8, u8) = (0x00, 0xC0);
 pub const SCROLL_MODE: (u8, u8) = (0x02, 0x30);
 pub const SCROLL_ACCELERATION: (u8, u8) = (0x02, 0x16);
 pub const SMART_REEL: (u8, u8) = (0x02, 0x17);
@@ -302,6 +304,7 @@ impl FakeMouseLink {
 
         FakeMouseLink(Arc::new(Mutex::new(FakeMouseState {
             is_gone: false,
+            is_on_cable: false,
             is_refusing: false,
             is_mouse_asleep: false,
             is_charging: false,
@@ -328,6 +331,14 @@ impl FakeMouseLink {
             writes: Vec::new(),
             answer: RazerReport::new(),
         })))
+    }
+
+    /// There the mouse refuses to tell its polling rate, and it shows no colour while it charges. The
+    /// latter was only seen with a full battery.
+    pub fn on_cable() -> Self {
+        let link = Self::new();
+        link.state().is_on_cable = true;
+        link
     }
 
     /// A dock that no mouse is paired to.
@@ -372,10 +383,13 @@ impl FakeMouseLink {
         }
     }
 
-    /// The mouse and the dock show the charge as a colour.
+    /// On the dock, both show the charge as a colour.
     pub fn charge(&self) {
         let mut state = self.state();
         state.is_charging = true;
+        if state.is_on_cable {
+            return;
+        }
         for (setting, values) in &mut state.settings {
             if (setting.class, setting.id) == (0x0F, 0x02) {
                 values.live = CHARGE_COLOR;
@@ -386,7 +400,9 @@ impl FakeMouseLink {
     pub fn end_charging(&self) {
         let mut state = self.state();
         state.is_charging = false;
-        state.forget_live(|setting| setting.class == 0x0F);
+        if !state.is_on_cable {
+            state.forget_live(|setting| setting.class == 0x0F);
+        }
     }
 
     /// `plate` is the number by which the mouse tells it.
@@ -438,13 +454,21 @@ impl FakeMouseLink {
         buttons
     }
 
-    pub fn has_stored_settings(&self) -> bool {
+    /// The write commands of the settings that the mouse has not stored as before.
+    pub fn changed_stored(&self) -> Vec<(u8, u8)> {
         let new = Self::new();
         let (state, new) = (self.state(), new.state());
-        let has_memory = state
-            .memory
-            .iter()
-            .all(|(command, [_, stored])| *stored == new.memory[command][1]);
+        let memory = state.memory.iter();
+        memory
+            .filter(|(command, [_, stored])| *stored != new.memory[*command][1])
+            .map(|(command, _)| *command)
+            .collect()
+    }
+
+    pub fn has_stored_settings(&self) -> bool {
+        let has_memory = self.changed_stored().is_empty();
+        let new = Self::new();
+        let (state, new) = (self.state(), new.state());
         has_memory
             && state
                 .settings
@@ -614,7 +638,8 @@ impl ControlNode for FakeMouseLink {
                 (0x00, 0x41..=0x46)
             );
         let command = (report.command_class, report.command_id);
-        let status = if state.is_refusing || state.refused.contains(&command) {
+        let is_unknown_here = state.is_on_cable && command == READ_POLLING_RATE;
+        let status = if state.is_refusing || is_unknown_here || state.refused.contains(&command) {
             Status::NotSupported
         } else if is_for_mouse && state.is_mouse_asleep {
             Status::Timeout
