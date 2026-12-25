@@ -9,7 +9,7 @@ mod profiles;
 use std::str::FromStr;
 
 use gpui::{AnyView, App, AppContext, Context, Entity, Window};
-use tartarust_ipc::RemappedDevice;
+use tartarust_ipc::{RemappedDevice, UnsavedPart};
 
 use crate::model::AppState;
 
@@ -59,6 +59,16 @@ impl Device {
                 Page::Profiles,
             ],
             Device::Dock => &[Page::Lighting, Page::Pairing],
+        }
+    }
+
+    /// Whether a page of the device edits this.
+    pub fn has(self, part: UnsavedPart) -> bool {
+        match part {
+            UnsavedPart::Keypad => self == Device::Tartarus,
+            UnsavedPart::Naga | UnsavedPart::MouseSettings => self == Device::Naga,
+            UnsavedPart::Dock => self == Device::Dock,
+            UnsavedPart::Macros | UnsavedPart::General => self.remapped().is_some(),
         }
     }
 

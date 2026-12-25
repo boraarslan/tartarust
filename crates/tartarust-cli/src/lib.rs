@@ -521,7 +521,7 @@ fn print_info() -> Result<()> {
         "dock": state.dock,
         "active_profile": state.active_profile,
         "focus": state.focus,
-        "unsaved": state.unsaved,
+        "unsaved": !state.unsaved.is_empty(),
         "config_error": config_error,
         "problems": problems,
         "key_delays": key_delays,
@@ -731,7 +731,7 @@ fn import_profiles(
 
     // A save writes the whole live config, including edits that the user has not saved.
     let mut daemon = Daemon::connect()?;
-    let had_unsaved = daemon.state()?.unsaved;
+    let had_unsaved = !daemon.state()?.unsaved.is_empty();
 
     // One refused profile does not keep the others out.
     let total = bundles.len();

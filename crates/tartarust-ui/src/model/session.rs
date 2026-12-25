@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use async_channel::Sender;
 use tartarust_ipc::{
     DaemonState, Edit, ProfileChange, Refusal, RemappedDevice, Request, ServerMessage, Settings,
-    StoredSetting, WaitingSetting,
+    StoredSetting, UnsavedPart, WaitingSetting,
 };
 
 use super::AppState;
@@ -103,7 +103,7 @@ impl AppState {
                     }
                 }
                 Edit::RenameMacro { name, new_name }
-                    if self.selected_macro.as_ref() == Some(name) =>
+                    if self.open_macro().is_some_and(|(open, _)| open == name) =>
                 {
                     self.selected_macro = Some(new_name.clone());
                 }
@@ -225,15 +225,16 @@ impl AppState {
         self.config = config.as_ref().clone();
         self.keypad_view.active_profile = daemon.active_profile.clone();
         self.naga_view.active_profile = daemon.naga.active_profile.clone();
-        self.unsaved = daemon.unsaved;
+        self.unsaved = daemon.unsaved.clone();
         let waiting = self.session.waiting.iter();
         let requests: Vec<Request> = waiting.map(|waiting| waiting.request.clone()).collect();
         for request in requests {
             match request {
                 Request::Edit(edit) => {
-                    self.unsaved = true;
+                    let before = self.config.clone();
                     // Refused if the daemon's state already contains it, which is fine.
                     let is_new = self.config.apply(edit.clone()).is_ok();
+                    self.unsaved.extend(self.config.differences(&before));
                     if let Edit::Profile {
                         device,
                         change: ProfileChange::Rename { name, new_name },
@@ -248,7 +249,7 @@ impl AppState {
                     self.view_mut(device).active_profile = profile;
                 }
                 Request::SetStored(setting) => {
-                    self.unsaved = true;
+                    self.unsaved.insert(UnsavedPart::MouseSettings);
                     wait_for_save(&mut self.naga.waiting, setting);
                 }
                 _ => {}
@@ -270,8 +271,9 @@ impl AppState {
         };
         match (request, &mut sample.settings) {
             (Request::Edit(edit), Settings::Loaded(config)) => {
+                let before = config.clone();
                 let _ = config.apply(edit);
-                sample.unsaved = true;
+                sample.unsaved.extend(config.differences(&before));
             }
             (Request::SelectProfile { device, profile }, _) => match device {
                 RemappedDevice::Tartarus => sample.active_profile = profile,
@@ -279,11 +281,11 @@ impl AppState {
             },
             (Request::SetStored(setting), _) => {
                 wait_for_save(&mut sample.naga.waiting, setting);
-                sample.unsaved = true;
+                sample.unsaved.insert(UnsavedPart::MouseSettings);
             }
             (Request::Save | Request::Discard, _) => {
                 sample.naga.waiting.clear();
-                sample.unsaved = false;
+                sample.unsaved.clear();
             }
             _ => {}
         }
@@ -347,6 +349,7 @@ fn replaces(request: &Request, earlier: &Request) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
     use tartarust_ipc::{
         Config, FocusState, GridKey, KeyActuation, KeypadState, NagaPresence, NagaState,
     };
@@ -368,7 +371,7 @@ mod tests {
         }
         DaemonState {
             settings: Settings::Loaded(Box::new(config)),
-            unsaved: false,
+            unsaved: BTreeSet::new(),
             active_profile: active_profile.into(),
             focus: FocusState::default(),
             keypad: KeypadState::default(),
@@ -429,7 +432,7 @@ mod tests {
         let mut state = connected("default");
         assert!(state.submit(brightness("default", 7), None));
         assert_eq!(shown_brightness(&state), 7);
-        assert!(state.unsaved);
+        assert_eq!(state.unsaved, BTreeSet::from([UnsavedPart::Keypad]));
 
         // Someone else's change arrives before the answer.
         receive_state(&mut state, daemon_state(&["game", "other"], "default"));
@@ -617,12 +620,32 @@ mod tests {
         assert!(state.config.has_profile(keypad, &"Default".into()));
     }
 
+    /// The Macros page shows the first macro until another one is picked.
+    #[test]
+    fn a_macro_that_is_only_shown_stays_open_when_it_is_renamed() {
+        let mut state = connected("default");
+        for name in ["Burst", "Combo"] {
+            let edit = Edit::SetMacro {
+                name: name.into(),
+                steps: Vec::new(),
+            };
+            assert!(state.submit(Request::Edit(edit), None));
+        }
+        assert_eq!(state.selected_macro, None);
+        let rename = Edit::RenameMacro {
+            name: "Burst".into(),
+            new_name: "Reload".into(),
+        };
+        assert!(state.submit(Request::Edit(rename), None));
+        assert_eq!(state.open_macro().unwrap().0, "Reload");
+    }
+
     #[test]
     fn settings_of_the_mouse_show_at_once_and_wait_for_the_save() {
         let mut state = connected("default");
         let sleep = |seconds| StoredSetting::SleepAfter { seconds };
         assert!(state.submit(Request::SetStored(sleep(600)), None));
-        assert!(state.unsaved);
+        assert_eq!(state.unsaved, BTreeSet::from([UnsavedPart::MouseSettings]));
         assert_eq!(state.stored_settings(), [sleep(600)]);
 
         // The first one is on its way already, so only the later ones are merged.

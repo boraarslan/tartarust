@@ -31,6 +31,8 @@ pub struct Shell {
     /// Created on the first visit, since most sessions never open every page.
     views: HashMap<Place, AnyView>,
     open_menu: Option<ShellMenu>,
+    /// Discard was pressed, but reaches further than the open device.
+    is_asking_to_discard: bool,
     last_header_press: Option<Instant>,
 }
 
@@ -46,6 +48,7 @@ impl Shell {
             pages: HashMap::new(),
             views: HashMap::new(),
             open_menu: None,
+            is_asking_to_discard: false,
             last_header_press: None,
         };
         // The headless harness cannot click, so it picks its start state here.
@@ -81,6 +84,7 @@ impl Shell {
         self.device = place.device;
         self.pages.insert(place.device, place.page);
         self.open_menu = None;
+        self.is_asking_to_discard = false;
         if !self.views.contains_key(&place)
             && let Some(view) = place.create_view(self.store.clone(), window, context)
         {

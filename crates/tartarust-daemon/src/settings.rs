@@ -1,6 +1,8 @@
 //! The config that runs now and the one on disk.
 
-use tartarust_ipc::config::Config;
+use std::collections::BTreeSet;
+
+use tartarust_ipc::config::{Config, UnsavedPart};
 use tartarust_ipc::{Edit, Refusal, Settings};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,8 +32,8 @@ impl SettingsStore {
         &self.live
     }
 
-    pub fn is_unsaved(&self) -> bool {
-        self.live != self.saved
+    pub fn unsaved(&self) -> BTreeSet<UnsavedPart> {
+        self.live.differences(&self.saved)
     }
 
     /// Returns the config before the edit. A refused edit changes nothing.

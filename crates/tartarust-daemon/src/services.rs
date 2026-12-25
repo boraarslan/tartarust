@@ -50,7 +50,7 @@ pub async fn run(
     unsaved_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     state.mark_changed();
     loop {
-        let is_unsaved = state.borrow().unsaved;
+        let is_unsaved = !state.borrow().unsaved.is_empty();
         let request = tokio::select! {
             request = requests.recv() => match request {
                 Some(request) => request,
@@ -61,7 +61,7 @@ pub async fn run(
                 continue;
             }
             Ok(()) = state.changed() => {
-                if !state.borrow_and_update().unsaved {
+                if state.borrow_and_update().unsaved.is_empty() {
                     keep_edits(&config_file, &state, &engine_sender).await;
                 }
                 continue;
@@ -122,7 +122,8 @@ async fn keep_edits(
     let Settings::Loaded(live) = &state.settings else {
         return;
     };
-    let edits = state.unsaved.then(|| UnsavedEdits {
+    let is_unsaved = !state.unsaved.is_empty();
+    let edits = is_unsaved.then(|| UnsavedEdits {
         live: (**live).clone(),
         waiting: {
             let waiting = state.naga.waiting.iter();
@@ -131,7 +132,6 @@ async fn keep_edits(
     });
 
     let file = config_file.clone();
-    let is_unsaved = state.unsaved;
     let work = tokio::task::spawn_blocking(move || {
         let mut file = file.lock().unwrap_or_else(PoisonError::into_inner);
         if let Err(error) = file.keep_edits(edits) {

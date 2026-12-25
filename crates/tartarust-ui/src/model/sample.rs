@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use tartarust_ipc::{
     Config, DaemonState, DockState, Effect, FocusState, KeypadPresence, KeypadState, LiveLight,
     MouseLink, MouseProduct, MouseState, NagaPresence, NagaState, PairedMouse, Pairing, ScrollMode,
@@ -39,7 +41,7 @@ pub fn sample_state() -> DaemonState {
 
     DaemonState {
         settings: Settings::Loaded(Box::new(config)),
-        unsaved: false,
+        unsaved: BTreeSet::new(),
         active_profile: "Shooter".into(),
         focus: FocusState::default(),
         keypad: KeypadState {

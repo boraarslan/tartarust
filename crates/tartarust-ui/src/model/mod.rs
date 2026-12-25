@@ -4,7 +4,7 @@ mod naming;
 mod sample;
 mod session;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use tartarust_ipc::client::RequestWriter;
@@ -15,7 +15,7 @@ pub use tartarust_ipc::model::{
 use tartarust_ipc::{
     Config, ControlId, DeviceAction, DockState, KeypadState, MacroName, NagaPresence, NagaState,
     Problem, ProfileName, Refusal, RemappedDevice, ScrollMode, ServerMessage, StoredSetting,
-    WindowClass,
+    UnsavedPart, WindowClass,
 };
 
 pub use controls::{Legend, LegendTone, control_name, factory_legend};
@@ -83,7 +83,7 @@ pub struct AppState {
     pub dock: Option<DockState>,
     pub problems: Vec<Problem>,
     pub config: Config,
-    pub unsaved: bool,
+    pub unsaved: BTreeSet<UnsavedPart>,
 
     keypad_view: DeviceView,
     naga_view: DeviceView,
@@ -121,7 +121,7 @@ impl AppState {
             keypad_view: view(RemappedDevice::Tartarus),
             naga_view: view(RemappedDevice::Naga),
             config,
-            unsaved: false,
+            unsaved: BTreeSet::new(),
             edit_layer: Layer::Base,
             selected_macro: None,
         }
@@ -150,7 +150,7 @@ impl AppState {
 
     /// A restart then uses the changed config file, and the edits go into a copy.
     pub fn restart_sets_edits_aside(&self) -> bool {
-        self.unsaved && self.problems.contains(&Problem::ConfigEditedByHand)
+        !self.unsaved.is_empty() && self.problems.contains(&Problem::ConfigEditedByHand)
     }
 
     /// The opened one of the keypad.

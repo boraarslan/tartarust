@@ -13,7 +13,8 @@ use tartarust_ipc::{Edit, EffectSpeed, LiveLightTarget, RemappedDevice};
 
 use self::color_picker::{ColorPicker, hex_code, parse_hex_code};
 use self::effect_kind::{
-    EffectKind, FIRST_COLOR, MEDIUM_SPEED, SECOND_COLOR, colors, speed, with_color, with_speed,
+    EffectKind, EffectMemory, FIRST_COLOR, MEDIUM_SPEED, SECOND_COLOR, colors, speed, with_color,
+    with_speed,
 };
 use self::preview::Light;
 use super::Device;
@@ -92,6 +93,7 @@ pub struct Lighting {
     speed: Entity<SliderState>,
     /// The colours of the open effect as text.
     color_fields: [Entity<InputState>; 2],
+    last_effects: EffectMemory,
 }
 
 impl Lighting {
@@ -168,6 +170,7 @@ impl Lighting {
             brightness,
             speed,
             color_fields,
+            last_effects: EffectMemory::default(),
         };
         lighting.follow_settings(window, context);
         lighting
@@ -178,8 +181,17 @@ impl Lighting {
     }
 
     /// An effect that the user picks has to be visible, so a dark light becomes a bright one.
-    fn pick_effect(&self, effect: Effect, app_context: &mut App) {
-        let is_dark = self.setting(app_context).brightness.unwrap_or(0) == 0;
+    fn pick_effect(&mut self, kind: EffectKind, app_context: &mut App) {
+        let setting = self.setting(app_context);
+        let is_dark = setting.brightness.unwrap_or(0) == 0;
+        let state = self.store.read(app_context);
+        let device = match self.device {
+            Device::Tartarus => Some(RemappedDevice::Tartarus),
+            Device::Naga => Some(RemappedDevice::Naga),
+            Device::Dock => None,
+        };
+        let profile = device.map(|device| state.view(device).opened_profile.clone());
+        let effect = self.last_effects.pick(profile, setting.effect, kind);
         let is_lit = effect != Effect::None;
         self.set_effect(Some(effect), app_context);
         if is_dark && is_lit {
@@ -396,7 +408,7 @@ impl Lighting {
                 .map(|kind| (*kind, kind.label())),
             kind,
             context.listener(|lighting, kind: &EffectKind, _, context| {
-                lighting.pick_effect(kind.default_effect(), context);
+                lighting.pick_effect(*kind, context);
             }),
         )
         .weight(FontWeight::MEDIUM);

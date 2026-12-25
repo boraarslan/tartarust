@@ -5,6 +5,7 @@
 //! [`Request::Subscribe`] the whole [`DaemonState`] also arrives on its own after every change, and
 //! always before the reply to the request that caused it.
 
+use std::collections::BTreeSet;
 use std::io;
 use std::path::PathBuf;
 
@@ -21,6 +22,7 @@ pub mod service;
 
 pub use config::{
     Config, DEFAULT_ACTUATION_POINT, DEFAULT_RELEASE_POINT, KeyActuation, LiveLight, SecondStep,
+    UnsavedPart,
 };
 pub use edit::{Edit, LiveLightTarget, ProfileChange, Refusal};
 pub use evdev::KeyCode;
@@ -41,7 +43,7 @@ pub use tartarust_protocol::stored::{ScrollMode, StoredSetting};
 pub const BUILD_VERSION: &str = env!("TARTARUST_BUILD_VERSION");
 
 /// Raise it with every change to a message. `samples/` has the messages of this number.
-pub const PROTOCOL_VERSION: u32 = 10;
+pub const PROTOCOL_VERSION: u32 = 11;
 
 /// Daemons from this number on keep unsaved edits over a restart.
 const KEEPS_EDITS_SINCE: u32 = 10;
@@ -138,8 +140,8 @@ pub enum ServerMessage {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DaemonState {
     pub settings: Settings,
-    /// The settings differ from the config file, or some wait to be written into the mouse.
-    pub unsaved: bool,
+    /// What differs from the config file or waits to be written into the mouse.
+    pub unsaved: BTreeSet<UnsavedPart>,
     /// Of the keypad.
     pub active_profile: ProfileName,
     pub focus: FocusState,
@@ -425,10 +427,15 @@ mod tests {
         let KnownVariants(names) = outcome.expect_err("no variant has this name");
         let written = |name: &&str| match tag {
             Some(tag) => format!(r#""{tag}":"{name}""#),
-            None => format!(r#":"{name}""#),
+            None => format!(r#""{name}""#),
+        };
+        let has_sample = |text: &String| {
+            let mut rests = samples.split(text).skip(1);
+            // With a colon after it, the text is the name of a field.
+            rests.any(|rest| !rest.starts_with(':'))
         };
         let written = names.iter().map(written);
-        written.filter(|text| !samples.contains(text)).collect()
+        written.filter(|text| !has_sample(text)).collect()
     }
 
     /// Everything that a config can hold.
@@ -755,7 +762,14 @@ mod tests {
         let state = |settings, presence, dock, problems| {
             ServerMessage::State(Box::new(DaemonState {
                 settings,
-                unsaved: true,
+                unsaved: BTreeSet::from([
+                    UnsavedPart::Keypad,
+                    UnsavedPart::Naga,
+                    UnsavedPart::MouseSettings,
+                    UnsavedPart::Dock,
+                    UnsavedPart::Macros,
+                    UnsavedPart::General,
+                ]),
                 active_profile: "default".into(),
                 focus: FocusState::Watching {
                     last_window: Some("game".into()),
@@ -926,6 +940,7 @@ mod tests {
             missing_variants::<Layer>(None, &rendered),
             missing_variants::<RemappedDevice>(None, &rendered),
             missing_variants::<InputMode>(None, &rendered),
+            missing_variants::<UnsavedPart>(None, &rendered),
         ]
         .concat();
         assert!(missing.is_empty(), "no sample has {missing:?}");

@@ -9,7 +9,7 @@ use tartarust_ipc::names::ProfileName;
 use tartarust_ipc::{
     DaemonState, DockState, Edit, FocusState, KeypadPresence, KeypadState, MouseLink, MouseState,
     NagaPresence, NagaState, Problem, ProfileChange, Refusal, RemappedDevice, StoreFailure,
-    StoredSetting, WaitingSetting,
+    StoredSetting, UnsavedPart, WaitingSetting,
 };
 use tartarust_protocol::control::{ControlId, GridKey};
 use tartarust_protocol::naga::SpecialButton;
@@ -486,10 +486,14 @@ impl Engine {
         if is_analog && is_attached && !has_pressure {
             problems.push(Problem::NoPressure);
         }
+        let mut unsaved = self.settings.unsaved();
+        if !self.waiting.is_empty() {
+            unsaved.insert(UnsavedPart::MouseSettings);
+        }
 
         DaemonState {
             settings: self.settings.state(),
-            unsaved: self.settings.is_unsaved() || !self.waiting.is_empty(),
+            unsaved,
             active_profile: self.keypad_profile.name.clone(),
             focus: self.keypad_profile.selection.focus().clone(),
             keypad: KeypadState {
@@ -522,8 +526,8 @@ mod tests {
     use evdev::{EventType, KeyCode};
     use std::collections::BTreeMap;
     use tartarust_ipc::{
-        BindAction, Effect, KeyActuation, Layer, LightingState, Macro, MacroName, MacroStep, Rgb,
-        SecondStep, Settings, ThumbAxisMode,
+        BindAction, Effect, KeyActuation, Layer, LightingState, LiveLightTarget, Macro, MacroName,
+        MacroStep, Rgb, SecondStep, Settings, ThumbAxisMode,
     };
     use tartarust_protocol::control::{NagaControl, ThumbDirection};
 
@@ -927,18 +931,18 @@ mod tests {
             Err(Refusal::BadStoredSetting),
             "less than a minute"
         );
-        assert!(!engine.state().unsaved);
+        assert_eq!(unsaved(&engine), []);
         engine.set_stored(sleep(600)).unwrap();
         engine.set_stored(sleep(900)).unwrap();
         assert_eq!(engine.waiting_settings(), [sleep(900)]);
-        assert!(engine.state().unsaved);
+        assert_eq!(unsaved(&engine), [UnsavedPart::MouseSettings]);
         engine.set_stored(sleep(300)).unwrap();
-        assert!(!engine.state().unsaved, "the mouse has this value already");
+        assert_eq!(unsaved(&engine), [], "the mouse has this value already");
 
         engine.set_stored(sleep(600)).unwrap();
         engine.set_stored(battery.clone()).unwrap();
         engine.discard().unwrap();
-        assert!(!engine.state().unsaved);
+        assert_eq!(unsaved(&engine), []);
 
         engine.set_stored(sleep(600)).unwrap();
         engine.set_stored(battery.clone()).unwrap();
@@ -1313,21 +1317,25 @@ mod tests {
         engine
             .select_profile(RemappedDevice::Tartarus, &"scratch".into())
             .unwrap();
-        assert!(engine.state().unsaved);
+        assert_eq!(unsaved(&engine), [UnsavedPart::Keypad]);
         assert_eq!(engine.discard().unwrap(), [saved_light]);
         assert_eq!(engine.state(), before);
+    }
+
+    fn unsaved(engine: &Engine) -> Vec<UnsavedPart> {
+        engine.state().unsaved.into_iter().collect()
     }
 
     #[test]
     fn unsaved_means_different_from_what_is_on_disk() {
         let mut engine = single_profile_engine();
-        assert!(!engine.state().unsaved);
+        assert_eq!(unsaved(&engine), []);
         engine
             .edit(set_bind("KEY_A", Some(BindAction::Disable)))
             .unwrap();
-        assert!(engine.state().unsaved);
+        assert_eq!(unsaved(&engine), [UnsavedPart::Keypad]);
         engine.edit(set_bind("KEY_A", None)).unwrap();
-        assert!(!engine.state().unsaved, "undone by hand");
+        assert_eq!(unsaved(&engine), [], "undone by hand");
 
         engine
             .edit(set_bind("KEY_A", Some(BindAction::Disable)))
@@ -1335,7 +1343,47 @@ mod tests {
         let written = engine.settings.to_save().unwrap();
         engine.edit(set_bind("KEY_A", None)).unwrap();
         engine.settings.mark_saved(written);
-        assert!(engine.state().unsaved, "edited while the save ran");
+        assert_eq!(
+            unsaved(&engine),
+            [UnsavedPart::Keypad],
+            "edited while the save ran"
+        );
+    }
+
+    #[test]
+    fn each_edit_leaves_its_own_part_unsaved() {
+        let edits = [
+            (create("other"), UnsavedPart::Keypad),
+            (
+                Edit::Profile {
+                    device: RemappedDevice::Naga,
+                    change: ProfileChange::Create {
+                        name: "other".into(),
+                    },
+                },
+                UnsavedPart::Naga,
+            ),
+            (
+                Edit::SetLiveBrightness {
+                    target: LiveLightTarget::Dock,
+                    brightness: Some(9),
+                },
+                UnsavedPart::Dock,
+            ),
+            (
+                Edit::SetMacro {
+                    name: "hi".into(),
+                    steps: Vec::new(),
+                },
+                UnsavedPart::Macros,
+            ),
+            (Edit::SetAutoSwitch { enabled: false }, UnsavedPart::General),
+        ];
+        for (edit, part) in edits {
+            let mut engine = single_profile_engine();
+            engine.edit(edit).unwrap();
+            assert_eq!(unsaved(&engine), [part]);
+        }
     }
 
     #[test]

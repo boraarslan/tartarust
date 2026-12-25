@@ -1,6 +1,6 @@
 //! What the daemon keeps in its config file. Clients get the same types.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::str::FromStr;
 
@@ -96,6 +96,21 @@ pub enum InputMode {
     #[default]
     Digital,
     Analog,
+}
+
+/// What a save writes, as the user knows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnsavedPart {
+    Keypad,
+    Naga,
+    /// What the mouse is to store itself.
+    MouseSettings,
+    Dock,
+    /// The keypad and the mouse share them.
+    Macros,
+    /// What belongs to no device.
+    General,
 }
 
 pub const DEFAULT_ACTUATION_POINT: u8 = 0x60;
@@ -228,6 +243,34 @@ impl Config {
     pub fn to_toml(&self) -> String {
         // Down to `[tartarus.profiles.name.base]`.
         write_toml(self, 4)
+    }
+
+    pub fn differences(&self, other: &Config) -> BTreeSet<UnsavedPart> {
+        let Config {
+            version,
+            auto_switch,
+            tray,
+            tartarus,
+            naga,
+            dock,
+            macros,
+        } = self;
+        let general = (version, auto_switch, tray);
+        let differences = [
+            (UnsavedPart::Keypad, *tartarus != other.tartarus),
+            (UnsavedPart::Naga, *naga != other.naga),
+            (UnsavedPart::Dock, *dock != other.dock),
+            (UnsavedPart::Macros, *macros != other.macros),
+            (
+                UnsavedPart::General,
+                general != (&other.version, &other.auto_switch, &other.tray),
+            ),
+        ];
+        let differences = differences.into_iter();
+        differences
+            .filter(|(_, is_different)| *is_different)
+            .map(|(part, _)| part)
+            .collect()
     }
 
     pub fn default_profile(&self, device: RemappedDevice) -> &ProfileName {

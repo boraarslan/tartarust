@@ -1,6 +1,6 @@
 use gpui::prelude::*;
-use gpui::{Context, Div, FontWeight, Stateful, div, transparent_black};
-use tartarust_ipc::RemappedDevice;
+use gpui::{AnyElement, Context, Div, FontWeight, Stateful, div, transparent_black};
+use tartarust_ipc::{RemappedDevice, UnsavedPart};
 
 use super::{Shell, ShellMenu, messages};
 use crate::elements::{
@@ -11,6 +11,17 @@ use crate::model::AppState;
 use crate::screens::{Page, Place};
 use crate::store;
 use crate::theme::{palette, scaled};
+
+fn part_name(part: UnsavedPart) -> &'static str {
+    match part {
+        UnsavedPart::Keypad => "the keypad",
+        UnsavedPart::Naga => "the Naga",
+        UnsavedPart::MouseSettings => "the Performance page",
+        UnsavedPart::Dock => "the dock",
+        UnsavedPart::Macros => "the macros",
+        UnsavedPart::General => "auto-switch",
+    }
+}
 
 impl Shell {
     /// The pages of the open device, and what belongs to all of them.
@@ -39,20 +50,10 @@ impl Shell {
                             .text_color(palette::amber())
                             .child(message)
                     }))
-                    .when(state.unsaved && state.is_editable(), |controls| {
-                        controls
-                            .child(status_led(Some(palette::amber())))
-                            .child(Button::quiet("discard-changes", "Discard").on_click(
-                                context.callback(|shell: &mut Self, _, context| {
-                                    store::discard_changes(&shell.store, context);
-                                }),
-                            ))
-                            .child(Button::primary("save-changes", "Save").on_click(
-                                context.callback(|shell: &mut Self, _, context| {
-                                    store::save_changes(&shell.store, context);
-                                }),
-                            ))
-                    })
+                    .when(
+                        !state.unsaved.is_empty() && state.is_editable(),
+                        |controls| controls.children(self.save_controls(state, context)),
+                    )
                     .children(
                         self.device
                             .remapped()
@@ -60,6 +61,59 @@ impl Shell {
                             .map(|device| self.profile_trigger(device, state, context)),
                     ),
             )
+    }
+
+    fn save_controls(&self, state: &AppState, context: &Context<Self>) -> Vec<AnyElement> {
+        let reaches_further = !state.unsaved.iter().all(|part| self.device.has(*part));
+        if self.is_asking_to_discard && reaches_further {
+            let mut parts: Vec<&str> = state.unsaved.iter().map(|part| part_name(*part)).collect();
+            let last_part = parts.pop().unwrap_or_default();
+            let edited = match parts.is_empty() {
+                true => last_part.into(),
+                false => format!("{} and {last_part}", parts.join(", ")),
+            };
+            let question = div()
+                .text_color(palette::ink())
+                .child(format!("Discard the edits of {edited}?"));
+            let keep = Button::quiet("discard-keep", "Keep").on_click(context.callback(
+                |shell: &mut Self, _, context| {
+                    shell.is_asking_to_discard = false;
+                    context.notify();
+                },
+            ));
+            let discard = Button::danger("discard-confirm", "Discard").on_click(context.callback(
+                |shell: &mut Self, _, context| {
+                    shell.is_asking_to_discard = false;
+                    store::discard_changes(&shell.store, context);
+                },
+            ));
+            return vec![
+                question.into_any_element(),
+                keep.into_any_element(),
+                discard.into_any_element(),
+            ];
+        }
+
+        let discard = Button::quiet("discard-changes", "Discard").on_click(context.callback(
+            move |shell: &mut Self, _, context| {
+                if reaches_further {
+                    shell.is_asking_to_discard = true;
+                    context.notify();
+                } else {
+                    store::discard_changes(&shell.store, context);
+                }
+            },
+        ));
+        let save = Button::primary("save-changes", "Save").on_click(context.callback(
+            |shell: &mut Self, _, context| {
+                store::save_changes(&shell.store, context);
+            },
+        ));
+        vec![
+            status_led(Some(palette::amber())).into_any_element(),
+            discard.into_any_element(),
+            save.into_any_element(),
+        ]
     }
 
     fn page_tab(&self, page: Page, context: &Context<Self>) -> Stateful<Div> {

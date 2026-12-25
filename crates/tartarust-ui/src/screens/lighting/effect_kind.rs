@@ -1,4 +1,6 @@
-use tartarust_ipc::EffectSpeed;
+use std::collections::HashMap;
+
+use tartarust_ipc::{EffectSpeed, ProfileName};
 
 use crate::model::{Effect, Rgb, WaveDirection};
 use crate::screens::Device;
@@ -13,7 +15,7 @@ const CUSTOM_FRAME_LENGTH: usize = 21;
 
 pub const MEDIUM_SPEED: u8 = 2;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EffectKind {
     Off,
     Static,
@@ -99,6 +101,28 @@ impl EffectKind {
     }
 }
 
+/// The last effect of each kind, so that trying another kind costs no painted keys and no colours.
+#[derive(Default)]
+pub struct EffectMemory(HashMap<(Option<ProfileName>, EffectKind), Effect>);
+
+impl EffectMemory {
+    /// The effect for the picked kind. `current` is the one that it replaces, and `profile` the one it
+    /// belongs to.
+    pub fn pick(
+        &mut self,
+        profile: Option<ProfileName>,
+        current: Option<Effect>,
+        kind: EffectKind,
+    ) -> Effect {
+        if let Some(current) = current {
+            let key = (profile.clone(), EffectKind::from_effect(&current));
+            self.0.insert(key, current);
+        }
+        let known = self.0.get(&(profile, kind)).cloned();
+        known.unwrap_or_else(|| kind.default_effect())
+    }
+}
+
 /// The colours that can be picked. `painted` is the light of a custom frame that is selected.
 pub fn colors(effect: &Effect, painted: Option<usize>) -> Vec<Rgb> {
     match effect {
@@ -163,6 +187,25 @@ pub fn with_color(mut effect: Effect, slot: usize, picked: Rgb, painted: Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trying_another_effect_costs_no_painted_keys() {
+        let mut memory = EffectMemory::default();
+        let mut painted = EffectKind::Custom.default_effect();
+        painted = with_color(painted, 0, SECOND_COLOR, Some(3));
+        let mut pick = |profile: &str, current: &Effect, kind| {
+            memory.pick(Some(profile.into()), Some(current.clone()), kind)
+        };
+        assert_eq!(pick("game", &painted, EffectKind::Custom), painted);
+        let wave = pick("game", &painted, EffectKind::Wave);
+        assert_eq!(wave, EffectKind::Wave.default_effect());
+
+        let fast = with_speed(wave, EffectSpeed::FASTEST);
+        assert_eq!(pick("game", &fast, EffectKind::Custom), painted);
+        assert_eq!(pick("game", &painted, EffectKind::Wave), fast);
+        let other = pick("work", &Effect::None, EffectKind::Custom);
+        assert_eq!(other, EffectKind::Custom.default_effect());
+    }
 
     const RED: Rgb = Rgb::new(255, 0, 0);
 

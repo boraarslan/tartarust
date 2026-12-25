@@ -90,9 +90,9 @@ fn summary(state: &DaemonState) -> String {
                 KeypadPresence::Attached => format!("Profile {}", state.active_profile),
                 KeypadPresence::KeyHeld | KeypadPresence::Absent => "No keypad".into(),
             };
-            match state.unsaved {
-                true => format!("{keypad}, unsaved edits"),
-                false => keypad,
+            match state.unsaved.is_empty() {
+                true => keypad,
+                false => format!("{keypad}, unsaved edits"),
             }
         }
     }

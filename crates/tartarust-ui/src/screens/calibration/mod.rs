@@ -278,7 +278,7 @@ impl Calibration {
             return None;
         }
         let (headline, detail) = match (state.config.tartarus.input_mode, state.keypad.presence) {
-            (InputMode::Digital, _) if state.unsaved => (
+            (InputMode::Digital, _) if !state.unsaved.is_empty() => (
                 "Analog mode is off",
                 " — press Save first. Then set input_mode = \"analog\" in the config file and restart the daemon.",
             ),

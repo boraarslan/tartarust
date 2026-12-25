@@ -34,7 +34,7 @@ pub fn run(command: ServiceCommand) -> Result<()> {
         Ok(mut daemon) => {
             let state = daemon.state()?;
             let is_edited = state.problems.contains(&Problem::ConfigEditedByHand);
-            (state.unsaved && is_edited).then_some(
+            (is_edited && !state.unsaved.is_empty()).then_some(
                 "The config file was changed by hand. A restart uses it and puts the unsaved edits \
                  into a copy.",
             )

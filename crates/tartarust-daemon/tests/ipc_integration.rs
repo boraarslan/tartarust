@@ -84,7 +84,7 @@ fn unsaved_edits_survive_the_end_of_the_daemon() {
         Some(Engine::with_edits(edits?, saved.unwrap()).state())
     };
     let after = restore().expect("there are edits");
-    assert!(after.unsaved);
+    assert!(!after.unsaved.is_empty());
     assert_eq!(after.settings, before.settings);
     assert_eq!(after.naga.waiting, before.naga.waiting);
 
@@ -111,7 +111,7 @@ fn a_config_changed_by_hand_is_told_and_not_overwritten_at_once() {
     assert_eq!(kept, by_hand);
     ask(&daemon.socket, &Request::Save).unwrap();
     assert!(!is_told());
-    assert!(!state(&daemon.socket).unsaved);
+    assert!(state(&daemon.socket).unsaved.is_empty());
 }
 
 #[test]
@@ -174,13 +174,13 @@ fn a_subscriber_hears_of_every_change_before_the_reply() {
     let [ServerMessage::State(state)] = &first[..] else {
         panic!("expected the state, got {first:?}");
     };
-    assert!(!state.unsaved);
+    assert!(state.unsaved.is_empty());
 
     let own_change = subscriber.request(&set_brightness(7)).unwrap().unwrap();
     let [ServerMessage::State(state)] = &own_change[..] else {
         panic!("expected the new state, got {own_change:?}");
     };
-    assert!(state.unsaved);
+    assert!(!state.unsaved.is_empty());
 
     let edit = Edit::Profile {
         device: RemappedDevice::Tartarus,
@@ -271,13 +271,13 @@ fn pressures_come_while_they_are_wanted() {
 fn a_save_is_on_disk_when_it_is_answered() {
     let daemon = start("save");
     ask(&daemon.socket, &disable_thumb_button()).unwrap();
-    assert!(support::state(&daemon.socket).unsaved);
+    assert!(!support::state(&daemon.socket).unsaved.is_empty());
 
     ask(&daemon.socket, &Request::Save).unwrap();
     let (_, saved) = ConfigFile::open(daemon.config_path());
     let profile = &saved.expect("saved config").tartarus.profiles["default"];
     assert_eq!(profile.base[&ControlId::ThumbButton], BindAction::Disable);
-    assert!(!support::state(&daemon.socket).unsaved);
+    assert!(support::state(&daemon.socket).unsaved.is_empty());
 }
 
 #[test]
@@ -291,7 +291,7 @@ fn a_failed_save_says_why_and_stays_unsaved() {
         matches!(&refusal, Refusal::SaveFailed { detail } if detail.contains("config.toml")),
         "{refusal}"
     );
-    assert!(support::state(&daemon.socket).unsaved);
+    assert!(!support::state(&daemon.socket).unsaved.is_empty());
 }
 
 #[test]
@@ -303,7 +303,7 @@ fn everything_else_goes_on_while_a_save_and_the_device_hang() {
     let socket = daemon.socket.clone();
     let save = std::thread::spawn(move || ask(&socket, &Request::Save));
     ask(&daemon.socket, &set_brightness(7)).unwrap();
-    assert!(support::state(&daemon.socket).unsaved);
+    assert!(!support::state(&daemon.socket).unsaved.is_empty());
     daemon.key_delay(evdev::KeyCode::KEY_X);
     assert!(!save.is_finished());
 
@@ -368,7 +368,7 @@ fn a_client_sets_the_light_of_the_dock_and_takes_it_back() {
         effect,
     });
     ask(&daemon.socket, &edit).unwrap();
-    assert!(state(&daemon.socket).unsaved);
+    assert!(!state(&daemon.socket).unsaved.is_empty());
     wait_until("no light", || fake.dock_light() == (0, 0xFF));
     ask(&daemon.socket, &Request::Discard).unwrap();
     wait_until("the light from before", || fake.dock_light() == (3, 0xFF));
@@ -403,7 +403,7 @@ fn a_save_for_a_sleeping_mouse_waits_for_the_next_one() {
     let send = |request: &Request| ask(socket, request).map(drop);
 
     send(&Request::SelectDpiStage { stage: 1 }).unwrap();
-    assert!(!state(socket).unsaved, "that is not a setting");
+    assert!(state(socket).unsaved.is_empty(), "that is not a setting");
 
     let sleep = StoredSetting::SleepAfter { seconds: 600 };
     send(&Request::SetStored(sleep.clone())).unwrap();
@@ -430,5 +430,5 @@ fn a_save_for_a_sleeping_mouse_waits_for_the_next_one() {
     assert!(fake.has_stored_settings(), "a wake is no save");
     send(&Request::Save).unwrap();
     assert_eq!(fake.stored(SLEEP_AFTER), [0x02, 0x58]);
-    assert!(!state(socket).unsaved);
+    assert!(state(socket).unsaved.is_empty());
 }
