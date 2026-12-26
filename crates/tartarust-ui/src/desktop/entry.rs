@@ -141,7 +141,6 @@ fn desktop_entry(executable: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use super::*;
@@ -240,16 +239,11 @@ mod tests {
     }
 
     #[test]
-    fn a_read_only_directory_is_an_error() {
+    fn a_directory_that_cannot_be_created_is_an_error() {
         let directory = TemporaryDirectory::new();
-        let read_only = directory.path().join("readonly");
-        fs::create_dir(&read_only).unwrap();
-        fs::set_permissions(&read_only, fs::Permissions::from_mode(0o555)).unwrap();
-        let result = install(&read_only, Path::new(EXECUTABLE));
-
-        // Restored before the assertion, or a failure would leave the directory behind.
-        fs::set_permissions(&read_only, fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(result.is_err());
+        // Not a read-only directory, because the CI runs this as root, who may write there.
+        let file = directory.create_executable("file");
+        assert!(install(&file, Path::new(EXECUTABLE)).is_err());
     }
 
     #[test]
