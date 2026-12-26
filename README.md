@@ -34,7 +34,8 @@ socket.
 - **Mouse Dock Pro** — its light, and pairing a mouse to it.
   The driver changes what the mouse and the dock do now, not what they have stored.
   DPI stages, polling rate, lift-off distance and the like are stored in the mouse, and only
-  by a save.
+  by a save. A save also stores the light of the mouse's default profile there, which the
+  mouse then shows after a sleep and without the driver.
   The scroll mode is the exception: the mouse has a single value for it, so a key that is
   bound to it changes that one, as the mouse's own button does.
 - **Analog actuation** — per-key actuation points / dual-step, working out of

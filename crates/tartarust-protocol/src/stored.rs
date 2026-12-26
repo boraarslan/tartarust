@@ -136,6 +136,14 @@ pub enum StoredSetting {
     },
 }
 
+/// Makes a command for a live light store it instead. The mouse then shows what it has stored, so a live
+/// light has to be written again.
+pub fn store_light(mut live: RazerReport) -> RazerReport {
+    live.arguments[0] = Store::Stored as u8;
+    live.update_crc();
+    live
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StoredKind {
     DpiStages,
@@ -382,6 +390,7 @@ pub fn parse_dpi(answer: &RazerReport) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{lighting, mouse_link};
 
     const MOUSE: Address = Address::FirstMouse;
 
@@ -552,6 +561,27 @@ mod tests {
         };
         assert_eq!(read([1, 4, 4, 0], [1, 4, 1, 0x13, 4]), Some(separate));
         assert_eq!(read([1, 4, 3, 5], usual), None, "calibrated for a mat");
+    }
+
+    /// The bytes that the user's mouse took, for the effect Off and for a dark light.
+    #[test]
+    fn a_light_is_stored_with_the_command_of_a_live_one() {
+        let effect = mouse_link::set_effect(MOUSE, lighting::effect_none());
+        let brightness = mouse_link::set_brightness(MOUSE, 0);
+        for (live, id, arguments) in [
+            (effect, 0x02, &[1, 0, 0, 0, 0, 0][..]),
+            (brightness, 0x04, &[1, 0, 0]),
+        ] {
+            let stored = store_light(live);
+            assert_eq!((stored.command_class, stored.command_id), (0x0F, id));
+            assert_eq!(
+                stored.arguments[..usize::from(stored.data_size)],
+                *arguments
+            );
+            let mut same = stored.clone();
+            same.update_crc();
+            assert_eq!(stored, same, "the checksum fits");
+        }
     }
 
     #[test]

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use evdev::KeyCode;
 
 use tartarust_hid::{ControlNode, HidError, MouseControl};
-use tartarust_ipc::{MouseState, StoreFailure};
+use tartarust_ipc::{LiveLight, MouseState, StoreFailure};
 use tartarust_protocol::mouse_link::{self, Address, Store};
 use tartarust_protocol::naga::{self, SpecialButton};
 use tartarust_protocol::stored::{self, ScrollMode, StoredKind, StoredSetting};
@@ -295,10 +295,7 @@ impl MousePart {
         for report in setting.store(self.address) {
             if let Err(error) = control.command(report) {
                 tracing::warn!(%error, ?setting, "the mouse did not take a setting");
-                return Err(match error.is_rejection() {
-                    true => StoreFailure::Refused,
-                    false => StoreFailure::NotOnline,
-                });
+                return Err(store_failure(&error));
             }
         }
 
@@ -322,6 +319,23 @@ impl MousePart {
         }
         tracing::warn!(?setting, ?stored, "the mouse kept another value");
         Err(StoreFailure::Refused)
+    }
+
+    /// The mouse shows it after every wake and without the driver.
+    pub fn store_light<Node: ControlNode>(
+        &mut self,
+        light: &LiveLight,
+        control: &mut MouseControl<Node>,
+    ) -> Result<(), StoreFailure> {
+        if !self.is_online {
+            return Err(StoreFailure::NotOnline);
+        }
+        let outcome = self.light.store(light, control);
+        self.state.stored_light = self.light.read_stored(control);
+        outcome.map_err(|error| {
+            tracing::warn!(%error, ?light, "the mouse did not store a light");
+            store_failure(&error)
+        })
     }
 
     /// Does what the user has pressed a key for.
@@ -492,6 +506,13 @@ fn is_settled(outcome: &Result<RazerReport, HidError>) -> bool {
     match outcome {
         Ok(_) => true,
         Err(error) => error.is_rejection(),
+    }
+}
+
+fn store_failure(error: &HidError) -> StoreFailure {
+    match error.is_rejection() {
+        true => StoreFailure::Refused,
+        false => StoreFailure::NotOnline,
     }
 }
 

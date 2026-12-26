@@ -32,6 +32,10 @@ impl SettingsStore {
         &self.live
     }
 
+    pub fn saved(&self) -> &Config {
+        &self.saved
+    }
+
     pub fn unsaved(&self) -> BTreeSet<UnsavedPart> {
         self.live.differences(&self.saved)
     }

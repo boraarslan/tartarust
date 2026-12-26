@@ -69,7 +69,8 @@ pressure are not in the files, because the app draws them.
 
 - A device only offers the effects that it knows: no Starlight on the Naga and the dock, and no
   Reactive on the dock.
-- The light of the Naga and the dock can be left to what they have stored. Reset does that.
+- The light of the Naga and the dock can be left to what they have stored. Reset does that. A save stores
+  the light of the Naga's default profile in the mouse, so there Reset shows the last saved one.
 - Unpairing a mouse asks once more, because the dock forgets it at once.
 - The drawings have 75 % of the size in the demo. Text in fields and panels has not changed.
 - Import and export are only for the Tartarus.

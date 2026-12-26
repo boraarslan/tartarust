@@ -73,8 +73,8 @@ impl Default for NagaConfig {
     }
 }
 
-/// The light of a device that has stored one itself. That one shows where nothing is given here, and
-/// the driver never changes it.
+/// The light of a device that has stored one itself. That one shows where nothing is given here. Only the
+/// mouse gets another one to store, by a save.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LiveLight {

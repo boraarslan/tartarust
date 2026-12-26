@@ -430,26 +430,30 @@ impl FakeMouseLink {
 
     /// The number of the effect that shows, and the brightness.
     pub fn dock_light(&self) -> (u8, u8) {
-        self.light(DOCK_ADDRESS, 0x0F)
+        self.light(DOCK_ADDRESS, 0x0F, |values| values.live)
     }
 
     /// That of the logo.
     pub fn mouse_light(&self) -> (u8, u8) {
-        self.light(MOUSE_ADDRESS, 0x04)
+        self.light(MOUSE_ADDRESS, 0x04, |values| values.live)
     }
 
-    fn light(&self, address: u8, part: u8) -> (u8, u8) {
+    pub fn stored_mouse_light(&self) -> (u8, u8) {
+        self.light(MOUSE_ADDRESS, 0x04, |values| values.stored)
+    }
+
+    fn light(&self, address: u8, part: u8, store: fn(&FakeValues) -> [u8; 10]) -> (u8, u8) {
         let state = self.state();
-        let live = |id| {
+        let value = |id| {
             let setting = FakeSetting {
                 address,
                 class: 0x0F,
                 id,
                 part,
             };
-            state.settings[&setting].live[0]
+            store(&state.settings[&setting])[0]
         };
-        (live(0x02), live(0x04))
+        (value(0x02), value(0x04))
     }
 
     /// Without a notice. 255 is full.
@@ -639,6 +643,11 @@ impl FakeMouseState {
                         }
                         (false, _) => {}
                     }
+                }
+                // A light that is stored also shows, together with the stored other half.
+                if is_write && class == 0x0F && store == 1 {
+                    let address = report.transaction_id & ADDRESS_BITS;
+                    self.forget_live(|setting| (setting.address, setting.class) == (address, 0x0F));
                 }
             }
             _ => {}

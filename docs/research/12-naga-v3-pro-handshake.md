@@ -268,6 +268,18 @@ The first argument of a setting is the store: `00` live, `01` stored. Both can b
 - The live brightness of the mouse read `3f` right after the scroll mode was changed, `ff` before. Why
   is unknown.
 
+## A stored light, and the light after a wake
+
+Seen on 2026-12-26 through the dock.
+
+- `0f/02` size 06 `[01 00 00 00 00 00]` stores the effect Off for all zones. It could be read at once. Whether
+  the mouse then stays dark after a sleep was not checked yet, and neither was an effect with a speed.
+- After that write, the live effect was Off and the live brightness `00`, the stored one. So a stored light
+  also shows at once, and a live one has to be sent again.
+- Before it, with spectrum and brightness `00` stored, the mouse lit up after a sleep although the driver had
+  sent Off and `ff` right after its first answer. The live values were then spectrum and `3f`. So the mouse
+  replaces what it gets that early. When it is ready for a live light was not measured.
+
 ## Special buttons without driver mode
 
 Checked on 2026-12-23 through the dock with `~/.cache/tartarust/naga-buttons.py`.

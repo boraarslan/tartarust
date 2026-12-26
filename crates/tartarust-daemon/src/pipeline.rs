@@ -10,7 +10,9 @@ use evdev::InputEvent;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::{oneshot, watch};
 
-use tartarust_ipc::{DaemonState, MouseLink, Problem, Refusal, StoreFailure, StoredSetting};
+use tartarust_ipc::{
+    DaemonState, LiveLight, MouseLink, Problem, Refusal, StoreFailure, StoredSetting,
+};
 
 use crate::controls::LinkKind;
 use crate::device::DeviceCommand;
@@ -123,8 +125,9 @@ pub fn spawn_engine(
                             });
                         }
                         let settings = engine.settings_to_store();
-                        if outcome.is_ok() && !settings.is_empty() {
-                            outputs.store_in_mouse(&mut engine, settings, reply_sender);
+                        let light = engine.light_to_store();
+                        if outcome.is_ok() && !(settings.is_empty() && light.is_none()) {
+                            outputs.store_in_mouse(&mut engine, settings, light, reply_sender);
                         } else {
                             outputs.publish(&engine);
                             let _ = reply_sender.send(outcome);
@@ -160,9 +163,10 @@ pub fn spawn_engine(
                     }
                     EngineMessage::Stored {
                         results,
+                        light,
                         reply_sender,
                     } => {
-                        let outcome = engine.on_stored(results);
+                        let outcome = engine.on_stored(results, light);
                         outputs.publish(&engine);
                         let _ = reply_sender.send(outcome);
                     }
@@ -279,15 +283,24 @@ impl EngineOutputs {
         &mut self,
         engine: &mut Engine,
         settings: Vec<StoredSetting>,
+        light: Option<LiveLight>,
         reply_sender: Reply,
     ) {
-        let message = LinkMessage::Store(settings, reply_sender);
-        if let Some(LinkMessage::Store(settings, reply_sender)) =
-            self.send_to_link(engine.online_link(), message)
+        let message = LinkMessage::Store {
+            settings,
+            light,
+            reply_sender,
+        };
+        if let Some(LinkMessage::Store {
+            settings,
+            light,
+            reply_sender,
+        }) = self.send_to_link(engine.online_link(), message)
         {
             let results = settings.into_iter();
             let results = results.map(|setting| (setting, Err(StoreFailure::NotOnline)));
-            let outcome = engine.on_stored(results.collect());
+            let light = light.map(|_| Err(StoreFailure::NotOnline));
+            let outcome = engine.on_stored(results.collect(), light);
             self.publish(engine);
             let _ = reply_sender.send(outcome);
         }

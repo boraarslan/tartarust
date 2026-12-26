@@ -63,6 +63,8 @@ pub enum EngineMessage {
     /// What a save has written into the mouse, and what not.
     Stored {
         results: Vec<(StoredSetting, Result<(), StoreFailure>)>,
+        /// `None` if the save had no light for it.
+        light: Option<Result<(), StoreFailure>>,
         reply_sender: Reply,
     },
     PairMouse(Reply),

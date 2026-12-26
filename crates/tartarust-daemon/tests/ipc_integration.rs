@@ -642,6 +642,45 @@ fn a_save_over_the_cable_leaves_a_fast_polling_rate_for_the_dock() {
     assert!(state(socket).unsaved.is_empty());
 }
 
+#[test]
+fn a_save_stores_the_light_in_the_mouse() {
+    let daemon = start("stored-light");
+    let socket = &daemon.socket;
+    let send = |request: &Request| ask(socket, request).map(drop);
+    let fake = FakeMouseLink::new();
+    let (_dock, mut notices) = plug_mouse(&daemon, MouseLink::Dock, &fake);
+    let pick = |effect| {
+        send(&Request::Edit(Edit::SetLiveEffect {
+            target: LiveLightTarget::Naga {
+                profile: "default".into(),
+            },
+            effect: Some(effect),
+        }))
+    };
+    let spectrum = fake.stored_mouse_light();
+    pick(Effect::None).unwrap();
+    wait_until("the live light", || fake.mouse_light().0 == 0);
+    assert!(fake.has_stored_settings(), "that is no save");
+    send(&Request::Save).unwrap();
+    assert_eq!(fake.stored_mouse_light(), (0, spectrum.1));
+    assert!(state(socket).unsaved.is_empty());
+
+    pick(Effect::default()).unwrap();
+    fake.fall_asleep();
+    notices.write_all(&[5, 9, 2, 1]).unwrap();
+    wait_until("sleep", || !is_online(&daemon, MouseLink::Dock));
+    assert_eq!(send(&Request::Save), Err(Refusal::SettingsWait));
+    assert!(!state(socket).unsaved.is_empty());
+
+    fake.wake();
+    notices.write_all(&[5, 9, 3, 1]).unwrap();
+    wait_until("the wake", || is_online(&daemon, MouseLink::Dock));
+    assert_eq!(fake.stored_mouse_light().0, 0, "a wake is no save");
+    send(&Request::Save).unwrap();
+    assert_eq!(fake.stored_mouse_light(), spectrum);
+    assert!(state(socket).unsaved.is_empty());
+}
+
 /// Save writes the config file even then.
 #[test]
 fn a_save_for_a_sleeping_mouse_waits_for_the_next_one() {

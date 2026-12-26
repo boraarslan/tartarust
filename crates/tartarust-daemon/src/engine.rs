@@ -7,9 +7,9 @@ use tartarust_ipc::config::{Config, InputMode};
 use tartarust_ipc::model::{BindAction, DeviceAction, Profile};
 use tartarust_ipc::names::ProfileName;
 use tartarust_ipc::{
-    DaemonState, DockState, Edit, FocusState, KeypadPresence, KeypadState, LiveLightTarget,
-    MouseLink, MouseState, NagaPresence, NagaState, Problem, ProfileChange, Refusal,
-    RemappedDevice, StoreFailure, StoredSetting, UnsavedPart, WaitingSetting,
+    DaemonState, DockState, Edit, Effect, FocusState, KeypadPresence, KeypadState, LiveLight,
+    LiveLightTarget, MouseLink, MouseState, NagaPresence, NagaState, Problem, ProfileChange,
+    Refusal, RemappedDevice, StoreFailure, StoredSetting, UnsavedPart, WaitingSetting,
 };
 use tartarust_protocol::control::{ControlId, GridKey};
 use tartarust_protocol::naga::SpecialButton;
@@ -106,6 +106,8 @@ pub struct Engine {
     battery: BatteryWatch,
     /// For the next save.
     waiting: Vec<WaitingSetting>,
+    /// The last save could not store the light.
+    is_light_waiting: bool,
     /// Kept here and not by a link, so that it stays when the mouse goes from one to another.
     picked_stage: Option<PickedStage>,
     /// See [`WantedLight::picks`].
@@ -130,6 +132,7 @@ impl Engine {
             last_mouse: None,
             battery: BatteryWatch::default(),
             waiting: Vec::new(),
+            is_light_waiting: false,
             picked_stage: None,
             dock_light_picks: 0,
             naga_light_picks: 0,
@@ -351,12 +354,36 @@ impl Engine {
         settings.cloned().collect()
     }
 
+    /// The saved light of the default profile, without what the mouse has stored already. After a wake the
+    /// mouse shows its own one, even over a light that the driver has just sent.
+    pub fn light_to_store(&self) -> Option<LiveLight> {
+        let naga = &self.settings.saved().naga;
+        let saved = &naga.profiles[&naga.default_profile].lighting;
+        let stored = &self.last_mouse.as_ref()?.stored_light;
+        let effect = saved.effect.as_ref().filter(|effect| {
+            // The mouse cannot store a frame.
+            !matches!(effect, Effect::Custom { .. }) && stored.effect.as_ref() != Some(effect)
+        });
+        let light = LiveLight {
+            effect: effect.cloned(),
+            brightness: saved
+                .brightness
+                .filter(|_| saved.brightness != stored.brightness),
+        };
+        (!light.is_empty()).then_some(light)
+    }
+
     /// What was written waits no longer, unless the user has changed it again in the meantime.
     pub fn on_stored(
         &mut self,
         results: Vec<(StoredSetting, Result<(), StoreFailure>)>,
+        light: Option<Result<(), StoreFailure>>,
     ) -> Result<(), Refusal> {
-        let mut outcome = Ok(());
+        self.is_light_waiting = light.is_some_and(|result| result.is_err());
+        let mut outcome = match self.is_light_waiting {
+            true => Err(Refusal::SettingsWait),
+            false => Ok(()),
+        };
         for (setting, result) in results {
             match result {
                 Ok(()) => {
@@ -652,6 +679,7 @@ impl Engine {
     pub fn discard(&mut self) -> Result<Vec<DeviceCommand>, Refusal> {
         let previous = self.settings.discard()?;
         self.waiting.clear();
+        self.is_light_waiting = false;
         let previous = &previous.tartarus.profiles[&self.keypad_profile.name];
         self.follow_selections(previous);
         // The keypad may still show a discarded colour.
@@ -682,6 +710,9 @@ impl Engine {
         let mut unsaved = self.settings.unsaved();
         if !self.waiting.is_empty() {
             unsaved.insert(UnsavedPart::MouseSettings);
+        }
+        if self.is_light_waiting {
+            unsaved.insert(UnsavedPart::Naga);
         }
 
         DaemonState {
@@ -719,7 +750,7 @@ mod tests {
     use evdev::{EventType, KeyCode};
     use std::collections::BTreeMap;
     use tartarust_ipc::{
-        BindAction, Effect, KeyActuation, Layer, LightingState, Macro, MacroName, MacroStep, Rgb,
+        BindAction, KeyActuation, Layer, LightingState, Macro, MacroName, MacroStep, Rgb,
         ScrollMode, SecondStep, Settings, ThumbAxisMode,
     };
     use tartarust_protocol::control::{NagaControl, ThumbDirection};
@@ -1145,7 +1176,7 @@ mod tests {
             (sleep(600), Ok(())),
             (battery.clone(), Err(StoreFailure::Refused)),
         ];
-        assert_eq!(engine.on_stored(results), Err(Refusal::SettingsWait));
+        assert_eq!(engine.on_stored(results, None), Err(Refusal::SettingsWait));
         let waiting = |setting, failure| WaitingSetting { setting, failure };
         assert_eq!(
             engine.state().naga.waiting,
@@ -1154,6 +1185,83 @@ mod tests {
                 waiting(sleep(900), None)
             ]
         );
+    }
+
+    #[test]
+    fn a_save_stores_the_light_of_the_default_profile() {
+        let mut engine = single_profile_engine();
+        let light = |effect, brightness| LiveLight { effect, brightness };
+        let report = |engine: &mut Engine, stored_light| {
+            let state = MouseState {
+                stored_light,
+                ..MouseState::default()
+            };
+            let is_online = true;
+            let report = MouseReport { is_online, state };
+            engine.on_mouse_link(MouseLink::Dock, LinkEvent::Mouse(Some(report)));
+        };
+        let save = |engine: &mut Engine, profile: &str, lighting: LiveLight| {
+            let mut config = engine.settings.live().clone();
+            let mut naga_profile = config.naga.profiles[&config.naga.default_profile].clone();
+            naga_profile.lighting = lighting;
+            config.naga.profiles.insert(profile.into(), naga_profile);
+            engine.settings.mark_saved(config);
+            engine.light_to_store()
+        };
+
+        let off = light(Some(Effect::None), Some(255));
+        assert_eq!(
+            save(&mut engine, "default", off.clone()),
+            None,
+            "no mouse yet"
+        );
+        report(&mut engine, light(Some(Effect::default()), Some(0)));
+        assert_eq!(engine.light_to_store(), Some(off.clone()));
+        assert_eq!(save(&mut engine, "default", LiveLight::default()), None);
+        assert_eq!(save(&mut engine, "other", off.clone()), None);
+        let create_other = Edit::Profile {
+            device: RemappedDevice::Naga,
+            change: ProfileChange::Create {
+                name: "other".into(),
+            },
+        };
+        engine.edit(create_other).unwrap();
+        engine
+            .select_profile(RemappedDevice::Naga, &"other".into())
+            .unwrap();
+        assert_eq!(engine.light_to_store(), None, "that of the active profile");
+        let frame = Effect::Custom { frame: vec![] };
+        let bright = light(None, Some(9));
+        assert_eq!(
+            save(&mut engine, "default", light(Some(frame), Some(9))),
+            Some(bright)
+        );
+
+        save(&mut engine, "default", off.clone());
+        report(&mut engine, light(Some(Effect::default()), Some(255)));
+        assert_eq!(
+            engine.light_to_store(),
+            Some(light(Some(Effect::None), None))
+        );
+        report(&mut engine, off);
+        assert_eq!(engine.light_to_store(), None);
+    }
+
+    #[test]
+    fn a_light_that_the_mouse_has_not_stored_is_unsaved() {
+        let mut engine = single_profile_engine();
+        let asleep = || Some(Err(StoreFailure::NotOnline));
+        assert_eq!(
+            engine.on_stored(vec![], asleep()),
+            Err(Refusal::SettingsWait)
+        );
+        assert_eq!(unsaved(&engine), [UnsavedPart::Naga]);
+        engine.on_stored(vec![], Some(Ok(()))).unwrap();
+        assert_eq!(unsaved(&engine), []);
+
+        let _ = engine.on_stored(vec![], asleep());
+        engine.discard().unwrap();
+        assert_eq!(unsaved(&engine), []);
     }
 
     #[test]
@@ -1188,7 +1296,9 @@ mod tests {
         // The report after a save is no key, so it leaves a choice that was made in the meantime.
         engine.set_stored(free_spin.clone()).unwrap();
         engine.set_stored(tactile.clone()).unwrap();
-        engine.on_stored(vec![(free_spin.clone(), Ok(()))]).unwrap();
+        engine
+            .on_stored(vec![(free_spin.clone(), Ok(()))], None)
+            .unwrap();
         report(&mut engine, &[&free_spin]);
         assert_eq!(engine.settings_to_store(), [tactile]);
     }
@@ -1352,7 +1462,7 @@ mod tests {
                 active: 1,
                 stages: stages.to_vec(),
             };
-            engine.on_stored(vec![(setting, Ok(()))]).unwrap();
+            engine.on_stored(vec![(setting, Ok(()))], None).unwrap();
             engine.picked_stage.map(|picked| (picked.index, picked.dpi))
         };
         assert_eq!(save(&[400, 800, 1600]), Some((2, 1600)));

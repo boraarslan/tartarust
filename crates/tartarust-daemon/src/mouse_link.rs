@@ -16,7 +16,7 @@ use tokio::sync::oneshot;
 
 use tartarust_hid::{ControlNode, HidError, MouseControl, open_notices};
 use tartarust_ipc::{
-    DockState, MouseLink, MouseProduct, MouseState, Refusal, StoreFailure, StoredSetting,
+    DockState, LiveLight, MouseLink, MouseProduct, MouseState, Refusal, StoreFailure, StoredSetting,
 };
 use tartarust_protocol::mouse_link::{
     Address, DOCK_PRODUCT_ID, NAGA_CABLE_PRODUCT_ID, NAGA_DONGLE_PRODUCT_ID, Notice,
@@ -95,7 +95,11 @@ pub enum LinkMessage {
     /// The user has pressed a key for it.
     ChangeWheel(WheelChange),
     /// Only for a save of the user.
-    Store(Vec<StoredSetting>, Reply),
+    Store {
+        settings: Vec<StoredSetting>,
+        light: Option<LiveLight>,
+        reply_sender: Reply,
+    },
     Notice(Notice),
     /// A node of some device has appeared.
     DevicesChanged,
@@ -111,7 +115,7 @@ impl LinkMessage {
     pub fn refuse(self, refusal: Refusal) {
         if let LinkMessage::Pair(reply_sender)
         | LinkMessage::Unpair(_, reply_sender)
-        | LinkMessage::Store(_, reply_sender) = self
+        | LinkMessage::Store { reply_sender, .. } = self
         {
             let _ = reply_sender.send(Err(refusal));
         }
@@ -494,7 +498,11 @@ impl<Node: ControlNode> Owner<Node> {
                     mouse.change_wheel(change, &mut self.control);
                 }
             }
-            LinkMessage::Store(settings, reply_sender) => self.store(settings, reply_sender),
+            LinkMessage::Store {
+                settings,
+                light,
+                reply_sender,
+            } => self.store(settings, light, reply_sender),
             LinkMessage::Notice(notice) => self.on_notice(notice),
             LinkMessage::DevicesChanged => {
                 if self.keys.thread.is_none() {
@@ -782,7 +790,12 @@ impl<Node: ControlNode> Owner<Node> {
         Some(written.map(drop))
     }
 
-    fn store(&mut self, settings: Vec<StoredSetting>, reply_sender: Reply) {
+    fn store(
+        &mut self,
+        settings: Vec<StoredSetting>,
+        light: Option<LiveLight>,
+        reply_sender: Reply,
+    ) {
         let mut results = Vec::new();
         for setting in settings {
             let result = match &mut self.mouse {
@@ -791,10 +804,15 @@ impl<Node: ControlNode> Owner<Node> {
             };
             results.push((setting, result));
         }
+        let light = light.map(|light| match &mut self.mouse {
+            Some(mouse) => mouse.store_light(&light, &mut self.control),
+            None => Err(StoreFailure::NotOnline),
+        });
 
         // Before the report, so that the engine can tell the save from a key that sets the scroll mode.
         let _ = self.engine_sender.send(EngineMessage::Stored {
             results,
+            light,
             reply_sender,
         });
         self.report();
@@ -1163,6 +1181,55 @@ mod tests {
     }
 
     #[test]
+    fn a_stored_light_shows_after_a_wake_and_leaves_the_wanted_one() {
+        on_every_link(|_, fake, mut harness| {
+            let dark = LiveLight {
+                effect: Some(Effect::None),
+                brightness: Some(200),
+            };
+            let store = |harness: &mut Harness| {
+                let (reply_sender, _reply) = oneshot::channel();
+                harness.send(LinkMessage::Store {
+                    settings: vec![],
+                    light: Some(dark.clone()),
+                    reply_sender,
+                });
+                harness.engine.try_iter().find_map(|message| match message {
+                    EngineMessage::Stored { light, .. } => light,
+                    _ => None,
+                })
+            };
+            harness.send(mouse_wishes(green(Some(9)), &[]));
+            assert_eq!(store(&mut harness), Some(Ok(())));
+            assert_eq!(fake.stored_mouse_light(), (0, 200));
+            assert_eq!(
+                fake.mouse_light(),
+                (STATIC, 9),
+                "that of the active profile"
+            );
+            assert_eq!(
+                harness.owner.mouse.as_ref().unwrap().state.stored_light,
+                dark
+            );
+
+            fake.fall_asleep();
+            fake.wake();
+            assert_eq!(
+                fake.mouse_light(),
+                (0, 200),
+                "before the driver knows of it"
+            );
+            fake.fall_asleep();
+            harness.notice(Notice::LinkDown);
+            assert_eq!(store(&mut harness), Some(Err(StoreFailure::NotOnline)));
+            fake.wake();
+            harness.notice(Notice::LinkUp);
+            fake.refuse_command((0x0F, 0x02));
+            assert_eq!(store(&mut harness), Some(Err(StoreFailure::Refused)));
+        });
+    }
+
+    #[test]
     fn a_refused_setting_is_not_sent_again_and_again() {
         let fake = FakeMouseLink::new();
         let mut harness = Harness::new(&fake);
@@ -1391,7 +1458,11 @@ mod tests {
         settings: &[StoredSetting],
     ) -> Vec<(StoredSetting, Result<(), StoreFailure>)> {
         let (reply_sender, _reply) = oneshot::channel();
-        harness.send(LinkMessage::Store(settings.to_vec(), reply_sender));
+        harness.send(LinkMessage::Store {
+            settings: settings.to_vec(),
+            light: None,
+            reply_sender,
+        });
         let stored = harness.engine.try_iter().find_map(|message| match message {
             EngineMessage::Stored { results, .. } => Some(results),
             _ => None,

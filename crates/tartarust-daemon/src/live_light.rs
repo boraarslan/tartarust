@@ -1,11 +1,12 @@
 //! The light of a device that has stored one itself. The driver shows another one while the user wants
-//! it, and never changes the stored one.
+//! it. Only a save changes the stored one, and only that of the mouse.
 
 use tartarust_hid::{ControlNode, HidError, MouseControl};
 use tartarust_ipc::config::LiveLight;
 use tartarust_protocol::RazerReport;
 use tartarust_protocol::device::parse_brightness;
 use tartarust_protocol::mouse_link::{self, Address, LightSetting, LightZone, Store};
+use tartarust_protocol::stored::store_light;
 
 use crate::device::{effect_of, effect_reports};
 
@@ -65,6 +66,22 @@ impl LightWriter {
     pub fn on_live_light_lost(&mut self) {
         self.has_to_write_effect = self.wanted.light.effect.is_some();
         self.has_to_write_brightness = self.wanted.light.brightness.is_some();
+    }
+
+    /// Only for a save of the user. The wanted light has to be written again after it.
+    pub fn store<Node: ControlNode>(
+        &mut self,
+        light: &LiveLight,
+        control: &mut MouseControl<Node>,
+    ) -> Result<(), HidError> {
+        self.on_live_light_lost();
+        let effect = light.effect.iter().flat_map(effect_reports);
+        let effect = effect.map(|report| mouse_link::set_effect(self.address, report));
+        let brightness = light.brightness.iter();
+        let brightness = brightness.map(|level| mouse_link::set_brightness(self.address, *level));
+
+        let mut reports = effect.chain(brightness).map(store_light);
+        reports.try_for_each(|report| control.command(report).map(drop))
     }
 
     /// An earlier daemon may have left a light behind that nobody wants any more. What somebody wants is
