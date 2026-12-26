@@ -1,225 +1,167 @@
 # tartarust
 
-A from-scratch Linux driver and control app for the **Razer Tartarus Pro** keypad
-(`USB 1532:0244`), written in Rust, with a [GPUI](https://gpui.rs) desktop UI
-styled after Razer Synapse (an original design — not a clone). The name is just
-*Tartarus* + *Rust*.
+A Linux driver and desktop app for the Razer Tartarus Pro keypad, the Naga V3 Pro mouse and the
+Mouse Dock Pro. Bind keys, set the lighting and tune the devices from a desktop app or the
+command line.
 
-No kernel module, no OpenRazer. A userspace daemon owns the device over `hidraw`
-feature reports + `evdev`/`uinput`, and the UI/CLI drive it over a local IPC
-socket.
+It runs as a normal user program: no kernel module, no OpenRazer, no root after the setup.
 
-> Status: early development. See **Status** below for what is built and verified
-> vs. in progress. Reverse-engineered from the OpenRazer protocol + on-device
-> validation; see [`docs/research/`](docs/research/).
+![The keypad page, with a macro on key 15](docs/images/keypad.png)
 
-## Features (target = Synapse parity)
+This project has nothing to do with Razer. What it knows about the devices comes from
+[OpenRazer](https://github.com/openrazer/openrazer) and from recordings of real devices.
 
-- **Remapping + Hypershift** — grab the keypad and remap every input to keys,
-  mouse buttons, macros, profile switches, program launches, etc., with a
-  hold-to-shift secondary layer.
-- **Chroma lighting** — brightness, speed and effects (static / breathing / spectrum /
-  wave / reactive / starlight) and per-key custom frames.
-- **Profiles** — multiple software profiles (the Pro has no onboard profile
-  memory), plus portable export/import (CLI or UI) for moving profiles between
-  machines. A profile linked to an application is active while that application
-  has the focus; after that, the profile you chose last is active again.
-- **Macros** — recorded key/button/delay sequences.
-- **Naga V3 Pro** — bind the 6 and 12 button side plates and eight more buttons, set
-  its light, and see battery and side plate, over cable, dongle or Mouse Dock Pro.
-  Any key, also one of the keypad, can change its scroll mode and its DPI stage. A picked
-  stage stays after a sleep of the mouse and on every connection, until the daemon ends.
-  The desktop shows a notification when its battery falls to 25, 10 and 5 percent.
-  Pointer, wheel and the main buttons stay with the desktop.
-- **Mouse Dock Pro** — its light, and pairing a mouse to it.
-  The driver changes what the mouse and the dock do now, not what they have stored.
-  DPI stages, polling rate, lift-off distance and the like are stored in the mouse, and only
-  by a save. A save also stores the light of the mouse's default profile there, which the
-  mouse then shows after a sleep and without the driver.
-  The scroll mode is the exception: the mouse has a single value for it, so a key that is
-  bound to it changes that one, as the mouse's own button does.
-- **Analog actuation** — per-key actuation points / dual-step, working out of
-  the box: the byte→key map is a device-family constant and ships built into
-  the daemon (see [`docs/research/03-analog-actuation.md`](docs/research/03-analog-actuation.md)).
+## Devices
 
-The keypad can be plugged in, unplugged and replugged while the daemon runs.
+| Device | USB ID | Connection |
+|---|---|---|
+| Tartarus Pro | `1532:0244` | cable |
+| Naga V3 Pro | `1532:00e7`, `1532:00e8` | cable, its own dongle, or the Mouse Dock Pro. Not Bluetooth |
+| Mouse Dock Pro | `1532:00a4` | cable |
 
-## Architecture
+You don't need all of them. Each one can be plugged in and out while tartarust runs.
 
-A Cargo workspace; core is cleanly split from UI.
+It is developed with one of each. The mouse is mostly used through the dock, so its cable and dongle
+have had less testing.
 
-| Crate | Role |
-|---|---|
-| `tartarust-protocol` | The 90-byte Razer HID report (`deku`) + typed command set (device info, lighting). No I/O. `#![forbid(unsafe_code)]`. |
-| `tartarust-hid` | `hidraw` transport — `SET`/`GET` feature reports with the busy/EPIPE retry handshake. |
-| `tartarust-ipc` | The daemon↔client messages (newline-delimited JSON), the config types, and the client that the CLI and the UI share. |
-| `tartarust-daemon` | The background service: **sole device owner**. Runs the `evdev`→`uinput` remap engine and serves the IPC socket. |
-| `tartarust-cli` | `tartarust` — scriptable client + diagnostics. |
-| `tartarust-ui` | The GPUI desktop app — a thin IPC client. |
+## Features
 
-Exactly one process (the daemon) holds the device; the UI and CLI never touch it
-directly. The daemon exposes its state over a Unix socket at
-`$XDG_RUNTIME_DIR/tartarust.sock`. A client says which version of the protocol it
-speaks, subscribes, and then gets the whole state after every change.
+**All devices**
 
-If the config file is broken, the daemon still runs, but it leaves the keypad and the
-file alone. The UI and `tartarust info` show the line. Repair the file and run
-`tartarust service restart`.
+- Lighting: static, breathing, spectrum, wave, reactive and starlight, as far as the device knows them.
 
-## Build
+**Keypad and mouse**
 
-```sh
-cargo build --release        # all three binaries
-cargo test --workspace       # unit + integration tests
-cargo install --path .       # installs tartarust-daemon, tartarust, tartarust-ui
-```
+- Bind a key to a key combination, a mouse button, a macro, a program or another profile. Any key can
+  also change the DPI stage or the scroll mode of the mouse.
+- Hypershift: while you hold one key, all others have a second set of binds.
+- Profiles, which can switch by themselves with the focused window (on Hyprland and X11).
 
-The bin targets live in the root `tartarust` package (thin shims over the member
-crates), so a single `cargo install` ships all three binaries.
+**Tartarus Pro**
 
-System deps (Arch): `libxkbcommon fontconfig` (linked by the GPUI UI) and
-`systemd-libs` (libudev, linked by the daemon), usually already installed, and a
-Vulkan driver at runtime, plus `cage` + `grim` for headless UI dev.
+- Analog mode: set how deep each key has to be pressed, and give it a second action further down.
+- A colour for each key.
+- Export and import of profiles.
+
+**Naga V3 Pro**
+
+- Binds for the 6 and 12 button side plates and for eight more buttons. Left, right, middle click and
+  the wheel stay as they are.
+- DPI stages, polling rate (up to 8000 Hz through the dock), lift-off distance, scroll mode and sleep time.
+- A desktop notification when the battery falls to 25, 10 and 5 percent.
+
+**Mouse Dock Pro**
+
+- Pairing a mouse to it.
+
+![The mouse page, with a bind on side button 1](docs/images/mouse.png)
 
 ## Install
 
+You need a Linux desktop with systemd, a Vulkan driver, and Rust 1.95 or newer.
+
 ```sh
-cargo install --path .              # installs tartarust-daemon, tartarust, tartarust-ui
-sudo ./scripts/install-udev.sh      # access to the keypad, see Device access
-tartarust service install           # starts the daemon now and at every login
+# Arch
+sudo pacman -S --needed base-devel libxkbcommon libxkbcommon-x11 fontconfig freetype2 systemd-libs
+
+# Ubuntu
+sudo apt install build-essential pkg-config libxkbcommon-dev libxkbcommon-x11-dev \
+  libfontconfig1-dev libfreetype-dev libudev-dev
 ```
 
-After an update, run the first and the last command again. The service is
-`~/.config/systemd/user/tartarust.service`. If the daemon is killed, systemd takes
-the keypad out of analog mode, so that it types, and starts the daemon again.
+Then:
 
 ```sh
-journalctl --user -u tartarust                 # its log
-tartarust service restart
-systemctl --user disable --now tartarust       # stop it and do not start it again
+git clone https://github.com/boraarslan/tartarust
+cd tartarust
+cargo install --path .            # the daemon, the command line tool and the app
+sudo ./scripts/install-udev.sh    # lets your user access the devices
+tartarust service install         # starts the daemon now and at every login
+tartarust-ui
 ```
 
-The installed `tartarust-ui` integrates itself with the desktop on launch:
+The first start of the app adds it to your application menu.
 
-- **Desktop entry + icon** — the first launch writes
-  `~/.local/share/applications/tartarust-ui.desktop` (named after the binary so
-  window managers match the window to the entry) and a scalable icon
-  (refreshed automatically if the binary moves). To (re)install explicitly
-  without opening a window: `tartarust-ui install-desktop`.
-- **Daemon start** — if no daemon answers on the control socket, the UI asks
-  systemd to start the service. If that fails, the window says why.
+The udev rule gives the user at the screen access to the devices and to `/dev/uinput`. Any program
+of that user can then create key presses, too.
 
-Opt-outs (set to `1`): `TARTARUST_UI_NO_DESKTOP_INSTALL` skips the entry/icon
-install, `TARTARUST_UI_NO_AUTOSTART` skips the daemon start (the headless screenshot
-harness sets both).
+To update, pull and run the same three install commands again.
 
-## Device access
+## Use
 
-The control `hidraw` node, the keypad's `/dev/input/event*` nodes, and
-`/dev/uinput` are root-owned by default. Install the shipped udev rule to grant
-the user at the screen access. Any program of that user can then create key presses, too:
+A change counts at once. **Save** writes it to the config file. Changes that you haven't saved are
+kept when the daemon restarts, and **Discard** goes back to the last save.
 
-```sh
-sudo ./scripts/install-udev.sh     # installs docs/packaging/70-tartarust.rules
-```
+Some settings of the mouse are stored in the mouse itself: DPI stages, polling rate, lift-off
+distance, sleep time and the light of its default profile. tartarust writes those only when you
+save, and they then also count without tartarust. The scroll mode is the exception: a key that
+changes it also changes what the mouse has stored.
 
-On some systems `systemd-logind` already grants the seat user an ACL on these
-nodes, in which case the daemon runs without the rule.
+### Command line
 
-## Usage
+Most of it also works from a terminal. Macros, the depth of the keys and a colour for each key need
+the app or the config file. `tartarust --help` lists all commands.
 
 ```sh
-# Inspect (safe — does not grab the device)
-tartarust discover            # list the Tartarus input nodes
-tartarust info                # daemon version, keypad, focused window, problems, key delays (JSON)
-
-# Find the name of a control for the config file
-tartarust discover-keys       # grabs the keypad; prints each key and its place; Ctrl-C
-
-# Find the window class for a profile's linked app: focus the app within 5 seconds
-sleep 5; tartarust info       # printed as `last_window`
-
-# Make the keypad type again after the daemon was killed in analog mode
-tartarust restore-normal
-
-# Run the daemon in this terminal, after stopping the service
-tartarust run [--config PATH] # config defaults to $XDG_CONFIG_HOME/tartarust/config.toml
-
-# Drive a running daemon
-tartarust profile list
-tartarust profile switch "MMO Grind"
-tartarust brightness 200
-tartarust lighting set static --color 00ff00
-tartarust auto-switch on
+tartarust info                                 # devices, active profile, problems
 tartarust bind key-01 KEY_LEFTCTRL KEY_C       # in the active profile
-tartarust unbind key-01
-tartarust profile save                         # or the changes end with the daemon
+tartarust bind key-02 --hypershift KEY_F5
+tartarust lighting set static --color 00ff00
+tartarust profile create Work
+tartarust profile link Work firefox            # active while Firefox has the focus
+tartarust profile save
 
-# The Naga V3 Pro. It has profiles of its own: add --device mouse
-# Controls: plate12-01 to -12, plate6-01 to -06, dpi-up, dpi-down, scroll-mode, ai-prompt,
-# ring-finger, profile-button, tilt-left, tilt-right
-tartarust bind plate12-01 KEY_F5
-tartarust bind dpi-up --action '{ type = "macro", name = "hello" }'
-tartarust unbind dpi-up                        # it changes the DPI again
-tartarust profile create Work --device mouse
-tartarust profile link Work firefox --device mouse
-tartarust lighting set static --color 0000ff --device mouse
-tartarust mouse get                            # battery, side plate, what it has stored
-tartarust mouse dpi 800 1600 --active 1        # waits for `profile save`, which writes it
-                                               # into the mouse; see `mouse --help` for more
-
-# The Mouse Dock Pro: its light, and the mice paired to it
-tartarust lighting set static --color 00ff00 --device dock
-tartarust brightness 120 --device dock
-tartarust lighting reset --device dock     # show the light that the dock has stored
-tartarust dock pair           # with the mouse on 2.4 GHz and one of its buttons held
-tartarust dock unpair
-
-# Move profiles between machines / installs (bundles include referenced macros)
-tartarust profile export "MMO Grind" -o grind.toml
-tartarust profile import grind.toml            # add --force to overwrite
-tartarust profile import other-config.toml     # every keypad profile of a config file
-# An import lists the programs that its keys start and asks. Without a terminal, add --yes.
+tartarust bind plate12-01 KEY_F5               # the mouse
+tartarust lighting set none --device mouse
+tartarust mouse dpi 800 1600
+tartarust dock pair                            # mouse on 2.4 GHz, one of its buttons held
 ```
 
-See [`docs/examples/config.toml`](docs/examples/config.toml) for the config
-format (binds, a Hypershift layer, macros, lighting).
+### Config file
 
-## UI development — headless only
+The config is `~/.config/tartarust/config.toml`. [This example](docs/examples/config.toml) shows every
+kind of bind and the names of all keys, and [this one](docs/examples/config-analog.toml) the analog
+mode. After an edit by hand, run `tartarust service restart`.
 
-**The UI must never spawn a window on your physical displays during development.**
-It is run exclusively inside a headless [`cage`](https://github.com/cage-kiosk/cage)
-compositor and screenshotted with `grim`:
+## If something doesn't work
+
+- `tartarust info` lists known problems, such as a broken line in the config file. The app shows them, too.
+- `journalctl --user -u tartarust` shows the log.
+- `tartarust restore-normal` makes the keypad type again if the daemon was killed in analog mode.
+- `systemctl --user disable --now tartarust` stops the daemon and keeps it off.
+
+## Development
+
+| Crate | What it does |
+|---|---|
+| `tartarust-protocol` | Builds and reads the device commands. No I/O |
+| `tartarust-hid` | Sends them over `hidraw` |
+| `tartarust-ipc` | Messages between the daemon and its clients, and the config format |
+| `tartarust-daemon` | Owns the devices, reads their keys and types through a virtual keyboard |
+| `tartarust-cli` | The `tartarust` command |
+| `tartarust-ui` | The app, built with [GPUI](https://gpui.rs) |
+
+Only the daemon talks to the devices. The app and the command line tool reach it through a Unix
+socket.
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace            # skips tests that need /dev/uinput if you have no access to it
+```
+
+During development, run the app only in the headless harness, which needs `cage` and `grim`. It shows
+sample data and writes a picture to `screenshots/ui.png`:
 
 ```sh
 cargo build --bin tartarust-ui
-./scripts/headless-screenshot.sh ./target/debug/tartarust-ui   # -> screenshots/ui.png
 TARTARUST_SCREEN=naga-lighting ./scripts/headless-screenshot.sh ./target/debug/tartarust-ui
 ```
 
-`TARTARUST_SCREEN` is a device (`tartarus`, `naga`, `dock`) and one of its pages.
-`TARTARUST_LAYER=hypershift` opens the other layer. The approved design is in
-[`docs/design/v6-multi-device`](docs/design/v6-multi-device/README.md).
-
-Never run the UI binary bare. See
-[`docs/research/04-headless.md`](docs/research/04-headless.md).
-
-## Versioning
-
-The whole workspace ships one version, defined once in `[workspace.package]` in
-the root `Cargo.toml`; the root package and all six member crates inherit it via
-`version.workspace = true`. Bump that single field to move everything together.
-See [`CLAUDE.md`](CLAUDE.md) for the policy.
-
-## Status
-
-Built & hardware-validated: the protocol/HID layer (firmware read + all Chroma
-effects accepted by the device), the daemon as device-owner + IPC server, and the
-full UI wired to the daemon (with a graceful "daemon offline" path).
-
-In progress: end-to-end validation of the remap pipeline, and hardening. Analog actuation ships with the built-in byte→key map
-(hardware-confirmed, identical across units).
+- [`docs/research`](docs/research): what is known about the devices and their commands
+- [`docs/design/v6-multi-device`](docs/design/v6-multi-device/README.md): the design of the app
+- [`CLAUDE.md`](CLAUDE.md): rules for the code, versions and the protocol
 
 ## License
 
-GPL-3.0-or-later.
+GPL-3.0-or-later
